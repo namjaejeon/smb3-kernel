@@ -1321,7 +1321,7 @@ static int load_and_check_logfile(struct ntfs_volume *vol,
 		/* Caller will display error message. */
 		return -ENOENT;
 	}
-	if (!ntfs_check_logfile(tmp_ino, rp))
+	if (!ntfs_check_logfile(tmp_ino, rp, NULL))
 		err = -EINVAL;
 	NInoSetSparseDisabled(NTFS_I(tmp_ino));
 	vol->logfile_ino = tmp_ino;

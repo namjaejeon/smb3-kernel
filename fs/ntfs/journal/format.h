@@ -665,5 +665,16 @@ bool ntfs_log_validate_restart_table(const struct ntfs_log_restart_table *table,
 		size_t bytes);
 bool ntfs_log_validate_record(const struct ntfs_log_rec_hdr *lrh, u32 bytes,
 		u32 transact_id, __le16 flags);
+int ntfs_log_load_tail_copies(struct inode *log_vi,
+		struct ntfs_logfile_layout *layout);
+int ntfs_log_read_client_record(struct inode *log_vi,
+		const struct ntfs_logfile_layout *layout, u64 lsn,
+		struct ntfs_lfs_record_hdr *hdr, void **payload, u32 *payload_len);
+int ntfs_log_next_lsn(struct inode *log_vi,
+		const struct ntfs_logfile_layout *layout, u64 lsn,
+		const struct ntfs_lfs_record_hdr *hdr, u64 *next_lsn);
+int ntfs_log_checkpoint_dump_data(const struct ntfs_lfs_record_hdr *hdr,
+		const void *payload, u32 payload_len, u16 expected_op,
+		u32 expected_len, const void **data, u32 *data_len);
 
 #endif /* _LINUX_NTFS_JOURNAL_FORMAT_H */
