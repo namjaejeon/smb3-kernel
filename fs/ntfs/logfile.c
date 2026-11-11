@@ -755,6 +755,17 @@ map_vcn:
 			start += vol->cluster_size;
 		} while (start < end);
 	} while ((++rl)->vcn < end_vcn);
+	/*
+	 * With clusters smaller than a page, a dirtied block device folio also
+	 * holds neighbouring clusters as they were read above.  Write it back
+	 * before the volume becomes writable, so that it cannot later overwrite
+	 * newer data written to a neighbour through its owner's mapping, and
+	 * drop the cached copies of the neighbours, which would then be stale.
+	 */
+	err = sync_blockdev(sb->s_bdev);
+	if (err)
+		goto io_err;
+	invalidate_bdev(sb->s_bdev);
 	up_write(&log_ni->runlist.lock);
 	kvfree(empty_buf);
 	kfree(ra);
