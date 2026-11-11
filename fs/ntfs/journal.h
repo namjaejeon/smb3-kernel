@@ -1,0 +1,35 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* NTFS journal interface for metadata updates, writeback and recovery. */
+#ifndef _LINUX_NTFS_JOURNAL_H
+#define _LINUX_NTFS_JOURNAL_H
+
+#include <linux/types.h>
+
+struct attr_record;
+struct index_block;
+struct index_entry;
+struct inode;
+struct iomap_writepage_ctx;
+struct mft_record;
+struct ntfs_log;
+struct ntfs_log_handle;
+struct ntfs_ordered_io;
+struct ntfs_volume;
+struct restart_page_header;
+struct runlist_element;
+
+/* Mount, recovery and shutdown. */
+bool ntfs_check_logfile(struct inode *log_vi,
+		struct restart_page_header **rp);
+bool ntfs_empty_logfile(struct inode *log_vi);
+
+/* MFT records and attributes. */
+/* On-disk payload used by SetNewAttributeSizes redo/undo records. */
+struct ntfs_new_attribute_sizes {
+	__le64 alloc_size;
+	__le64 valid_size;
+	__le64 data_size;
+	__le64 total_size;
+} __packed;
+
+#endif /* _LINUX_NTFS_JOURNAL_H */
