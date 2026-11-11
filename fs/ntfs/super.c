@@ -16,7 +16,7 @@
 #include <linux/fs_parser.h>
 
 #include "sysctl.h"
-#include "logfile.h"
+#include "journal.h"
 #include "index.h"
 #include "mft.h"
 #include "ntfs.h"
