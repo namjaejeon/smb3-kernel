@@ -10,6 +10,13 @@
 
 #include "layout.h"
 
+struct ntfs_volume;
+struct ntfs_log;
+struct ntfs_log_handle;
+struct ntfs_ordered_io;
+struct inode;
+struct runlist_element;
+
 /*
  * Journal (LogFile) organization:
  *
@@ -91,6 +98,7 @@ struct restart_page_header {
  * gcc: Force enum bit width to 16.
  */
 enum {
+	RESTART_SINGLE_PAGE_IO	= cpu_to_le16(0x0001),
 	RESTART_VOLUME_IS_CLEAN	= cpu_to_le16(0x0002),
 	RESTART_SPACE_FILLER	= cpu_to_le16(0xffff),
 } __packed;
@@ -127,9 +135,10 @@ enum {
  *   should be 0, i.e. the first (and only) client record is in use.  On
  *   WinXP and presumably later, the logfile is always open, even on clean
  *   shutdown so this should always be 0.
- * @flags: Flags modifying LFS behaviour.  On Win2k and presumably earlier
- *   this is always 0.  On WinXP and presumably later, if the logfile was
- *   shutdown cleanly, the second bit, RESTART_VOLUME_IS_CLEAN, is set.
+ * @flags: Flags modifying LFS behaviour.  RESTART_SINGLE_PAGE_IO indicates
+ *   that log pages are written with single-page I/O.  On WinXP and presumably
+ *   later, if the logfile was shutdown cleanly, the second bit,
+ *   RESTART_VOLUME_IS_CLEAN, is set.
  *   This bit is cleared when the volume is mounted by WinXP and set when
  *   the volume is dismounted, thus if the logfile is dirty, this bit is
  *   clear.  Thus we don't need to check the Windows version to determine
@@ -237,6 +246,14 @@ struct log_client_record {
 	u8 reserved[6];
 	__le32 client_name_length;
 	__le16 client_name[64];
+} __packed;
+
+/* On-disk payload used by SetNewAttributeSizes redo/undo records. */
+struct ntfs_new_attribute_sizes {
+	__le64 alloc_size;
+	__le64 valid_size;
+	__le64 data_size;
+	__le64 total_size;
 } __packed;
 
 bool ntfs_check_logfile(struct inode *log_vi,
