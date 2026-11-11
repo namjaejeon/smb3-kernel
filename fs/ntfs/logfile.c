@@ -6,10 +6,22 @@
  */
 
 #include <linux/blkdev.h>
+#include <linux/debugfs.h>
+#include <linux/list.h>
+#include <linux/module.h>
+#include <linux/rbtree.h>
+#include <linux/seq_file.h>
+#include <linux/version.h>
+#include <linux/unaligned.h>
 
 #include "attrib.h"
+#include "inode.h"
 #include "logfile.h"
+#include "logfile_internal.h"
+#include "mft.h"
 #include "ntfs.h"
+#include "runlist.h"
+
 
 /*
  * ntfs_check_restart_page_header - check the page header for consistency
@@ -53,11 +65,13 @@ static bool ntfs_check_restart_page_header(struct inode *vi,
 		ntfs_error(vi->i_sb, "Found restart area in incorrect position in LogFile.");
 		return false;
 	}
-	/* We only know how to handle version 1.1. */
-	if (le16_to_cpu(rp->major_ver) != 1 ||
-	    le16_to_cpu(rp->minor_ver) != 1) {
+	/* Replay supports the same on-disk log versions as ntfs3. */
+	if (!((le16_to_cpu(rp->major_ver) == 1 &&
+	       le16_to_cpu(rp->minor_ver) <= 1) ||
+	      (le16_to_cpu(rp->major_ver) == 2 &&
+	       le16_to_cpu(rp->minor_ver) == 0))) {
 		ntfs_error(vi->i_sb,
-			"LogFile version %i.%i is not supported.  (This driver supports version 1.1 only.)",
+			"LogFile version %i.%i is not supported.",
 			(int)le16_to_cpu(rp->major_ver),
 			(int)le16_to_cpu(rp->minor_ver));
 		return false;
@@ -245,13 +259,13 @@ static bool ntfs_check_log_client_array(struct inode *vi,
 		struct restart_page_header *rp)
 {
 	struct restart_area *ra;
-	struct log_client_record *ca, *cr;
+	struct log_client_record *client_array, *client_record;
 	u16 nr_clients, idx;
 	bool in_free_list, idx_is_first;
 
 	ntfs_debug("Entering.");
 	ra = (struct restart_area *)((u8 *)rp + le16_to_cpu(rp->restart_area_offset));
-	ca = (struct log_client_record *)((u8 *)ra +
+	client_array = (struct log_client_record *)((u8 *)ra +
 			le16_to_cpu(ra->client_array_offset));
 	/*
 	 * Check the ra->client_free_list first and then check the
@@ -266,14 +280,14 @@ static bool ntfs_check_log_client_array(struct inode *vi,
 	in_free_list = true;
 check_list:
 	for (idx_is_first = true; idx != LOGFILE_NO_CLIENT_CPU; nr_clients--,
-			idx = le16_to_cpu(cr->next_client)) {
+			idx = le16_to_cpu(client_record->next_client)) {
 		if (!nr_clients || idx >= le16_to_cpu(ra->log_clients))
 			goto err_out;
-		/* Set @cr to the current log client record. */
-		cr = ca + idx;
+		/* Set @client_record to the current log client record. */
+		client_record = client_array + idx;
 		/* The first log client record must not have a prev_client. */
 		if (idx_is_first) {
-			if (cr->prev_client != LOGFILE_NO_CLIENT)
+			if (client_record->prev_client != LOGFILE_NO_CLIENT)
 				goto err_out;
 			idx_is_first = false;
 		}
@@ -434,9 +448,99 @@ err_out:
 }
 
 /*
+ * ntfs_restart_record_is_durable - is a restart page's checkpoint on disk?
+ * @log_vi:	LogFile inode the restart page belongs to
+ * @rp:		restart page whose client restart record should be probed
+ *
+ * A volume can crash after NTFS has written a fresh restart page that points at
+ * a new checkpoint but before that checkpoint record (and the log pages leading
+ * up to it) have been flushed.  The newer restart page then references a
+ * client_restart_lsn that sits past the durable tail of the log, so the record
+ * it names simply is not there.  Recovery must fall back to the older restart
+ * page in that case, and this probe lets ntfs_check_logfile() detect it: read
+ * the client restart record the same way the replay analysis will.
+ *
+ * Returns true if the record is present (or if there is nothing to replay for
+ * this client), false if it is missing/unreadable.  Any failure to build a
+ * usable layout is treated as "durable" so this probe never refuses a page the
+ * caller would otherwise have accepted.
+ */
+static bool ntfs_restart_record_is_durable(struct inode *log_vi,
+		const struct restart_page_header *rp)
+{
+	const struct restart_area *ra;
+	const struct log_client_record *client_array;
+	const struct log_client_record *client_record;
+	struct ntfs_logfile_layout layout;
+	struct ntfs_lfs_record_hdr hdr;
+	void *payload = NULL;
+	u32 payload_len = 0;
+	u16 client_idx;
+	u64 lsn;
+	int err;
+
+	if (!log_vi || !rp || !ntfs_is_rstr_record(rp->magic))
+		return true;
+
+	memset(&layout, 0, sizeof(layout));
+	ra = (const struct restart_area *)((const u8 *)rp +
+			le16_to_cpu(rp->restart_area_offset));
+
+	layout.page_size = le32_to_cpu(rp->log_page_size);
+	if (!is_power_of_2(layout.page_size) ||
+	    layout.page_size < NTFS_BLOCK_SIZE)
+		return true;
+	layout.page_mask = layout.page_size - 1;
+	layout.log_size = le64_to_cpu(ra->file_size);
+	layout.first_page = le16_to_cpu(rp->major_ver) >= 2 ?
+		0x22ULL * layout.page_size : 4ULL * layout.page_size;
+	layout.seq_num_bits = le32_to_cpu(ra->seq_number_bits);
+	if (!layout.seq_num_bits || layout.seq_num_bits >= 64)
+		return true;
+	layout.file_data_bits = 64 - layout.seq_num_bits;
+	layout.record_header_len = le16_to_cpu(ra->log_record_header_length);
+	layout.data_off = le16_to_cpu(ra->log_page_data_offset);
+	layout.current_lsn = le64_to_cpu(ra->current_lsn);
+
+	if (!layout.log_size || layout.log_size > i_size_read(log_vi) ||
+	    layout.first_page >= layout.log_size ||
+	    layout.record_header_len < sizeof(struct ntfs_lfs_record_hdr) ||
+	    layout.data_off >= layout.page_size)
+		return true;
+
+	client_array = (const struct log_client_record *)((const u8 *)ra +
+			le16_to_cpu(ra->client_array_offset));
+	client_idx = le16_to_cpu(ra->client_in_use_list);
+	if (client_idx == LOGFILE_NO_CLIENT_CPU)
+		return true;
+	if (client_idx >= le16_to_cpu(ra->log_clients))
+		return true;
+
+	client_record = client_array + client_idx;
+	layout.oldest_lsn = le64_to_cpu(client_record->oldest_lsn);
+	layout.client_seq = le16_to_cpu(client_record->seq_number);
+	layout.client_idx = client_idx;
+	lsn = le64_to_cpu(client_record->client_restart_lsn);
+	if (!lsn)
+		return true;
+
+	err = ntfs_log_load_tail_copies(log_vi, &layout);
+	if (err)
+		return false;
+
+	err = ntfs_log_read_client_record(log_vi, &layout, lsn, &hdr,
+			&payload, &payload_len);
+	if (err)
+		return false;
+	kfree(payload);
+	return true;
+}
+
+/*
  * ntfs_check_logfile - check the journal for consistency
  * @log_vi:	struct inode of loaded journal LogFile to check
  * @rp:		[OUT] on success this is a copy of the current restart page
+ * @restart_pos:	[OUT] offset of the selected restart page, or NULL
  *
  * Check the LogFile journal for consistency and return 'true' if it is
  * consistent and 'false' if not.  On success, the current restart page is
@@ -450,10 +554,12 @@ err_out:
  * if the LogFile was created on a system with a different page size to ours
  * yet and mst deprotection would fail if our page size is smaller.
  */
-bool ntfs_check_logfile(struct inode *log_vi, struct restart_page_header **rp)
+bool ntfs_check_logfile(struct inode *log_vi, struct restart_page_header **rp,
+		u64 *restart_pos)
 {
 	s64 size, pos;
 	s64 rstr1_lsn, rstr2_lsn;
+	u64 selected_pos = 0;
 	struct ntfs_volume *vol = NTFS_SB(log_vi->i_sb);
 	struct address_space *mapping = log_vi->i_mapping;
 	struct folio *folio = NULL;
@@ -555,6 +661,8 @@ bool ntfs_check_logfile(struct inode *log_vi, struct restart_page_header **rp)
 				!rstr1_ph ? &rstr1_ph : &rstr2_ph,
 				!rstr1_ph ? &rstr1_lsn : &rstr2_lsn);
 		if (!err) {
+			if (!rstr2_ph)
+				selected_pos = pos;
 			/*
 			 * If we have now found the first (modified by chkdsk)
 			 * restart page, continue looking for the second one.
@@ -598,24 +706,38 @@ is_empty:
 			"Did not find any restart pages in LogFile and it was not empty.");
 		return false;
 	}
-	/* If both restart pages were found, use the more recent one. */
+	/*
+	 * If both restart pages were found, use the more recent one -- but only
+	 * if its checkpoint actually reached the disk.  A volume that crashed
+	 * after the newer restart page was written but before its checkpoint
+	 * record was flushed leaves that page referencing an LSN past the
+	 * durable tail of the log. Recovery must then fall back to the older
+	 * restart page, whose checkpoint is still present.
+	 */
 	if (rstr2_ph) {
-		/*
-		 * If the second restart area is more recent, switch to it.
-		 * Otherwise just throw it away.
-		 */
+		struct restart_page_header *newer, *older;
+
 		if (rstr2_lsn > rstr1_lsn) {
-			ntfs_debug("Using second restart page as it is more recent.");
-			kvfree(rstr1_ph);
-			rstr1_ph = rstr2_ph;
-			/* rstr1_lsn = rstr2_lsn; */
+			newer = rstr2_ph;
+			older = rstr1_ph;
 		} else {
-			ntfs_debug("Using first restart page as it is more recent.");
-			kvfree(rstr2_ph);
+			newer = rstr1_ph;
+			older = rstr2_ph;
 		}
-		rstr2_ph = NULL;
+
+		if (!ntfs_restart_record_is_durable(log_vi, newer) &&
+		    ntfs_restart_record_is_durable(log_vi, older)) {
+			ntfs_debug("More recent restart page is not durable; falling back to the older one.");
+			swap(newer, older);
+		}
+		if (newer == rstr2_ph)
+			selected_pos = pos;
+		rstr1_ph = newer;
+		kvfree(older);
 	}
 	/* All consistency checks passed. */
+	if (restart_pos)
+		*restart_pos = selected_pos;
 	if (rp)
 		*rp = rstr1_ph;
 	else
@@ -634,9 +756,10 @@ err_out:
  * Empty the contents of the LogFile journal @log_vi and return 'true' on
  * success and 'false' on error.
  *
- * This function assumes that the LogFile journal has already been consistency
- * checked by a call to ntfs_check_logfile() and that ntfs_is_logfile_clean()
- * has been used to ensure that the LogFile is clean.
+ * The caller must have checked the journal with ntfs_check_logfile().  A dirty
+ * journal may only be discarded at the user's explicit request. In that case
+ * the caller must keep the volume dirty so that it is not mistaken for a
+ * successfully recovered filesystem.
  */
 bool ntfs_empty_logfile(struct inode *log_vi)
 {
