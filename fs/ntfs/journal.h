@@ -20,7 +20,7 @@ struct runlist_element;
 
 /* Mount, recovery and shutdown. */
 bool ntfs_check_logfile(struct inode *log_vi,
-		struct restart_page_header **rp);
+		struct restart_page_header **rp, u64 *restart_pos);
 bool ntfs_empty_logfile(struct inode *log_vi);
 
 /* MFT records and attributes. */

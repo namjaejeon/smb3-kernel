@@ -508,6 +508,394 @@ bool ntfs_log_validate_record(const struct ntfs_log_rec_hdr *lrh, u32 bytes,
 	return target_attr >= sizeof(struct ntfs_log_restart_table);
 }
 
+static bool ntfs_log_read_layout_valid(const struct ntfs_logfile_layout *layout)
+{
+	if (!layout || !is_power_of_2(layout->page_size) ||
+	    layout->page_size < NTFS_BLOCK_SIZE ||
+	    layout->page_mask != layout->page_size - 1 ||
+	    layout->seq_num_bits <= 3 || layout->seq_num_bits >= 64 ||
+	    layout->seq_num_bits != 67 - fls64(layout->log_size) ||
+	    layout->file_data_bits != 64 - layout->seq_num_bits ||
+	    !IS_ALIGNED(layout->first_page, layout->page_size) ||
+	    layout->first_page >= layout->log_size ||
+	    layout->page_size > layout->log_size - layout->first_page ||
+	    layout->data_off < sizeof(struct ntfs_record_page_hdr) ||
+	    !IS_ALIGNED(layout->data_off, 8) ||
+	    layout->data_off >= layout->page_size ||
+	    layout->record_header_len < sizeof(struct ntfs_lfs_record_hdr) ||
+	    !IS_ALIGNED(layout->record_header_len, 8) ||
+	    layout->record_header_len > layout->page_size - layout->data_off)
+		return false;
+	return true;
+}
+
+static int ntfs_log_read_rcrd(struct inode *log_vi,
+		const struct ntfs_logfile_layout *layout, u64 page_off, void *page)
+{
+	struct ntfs_record_page_hdr *hdr = page;
+	u32 usa_off, usa_count, usa_end;
+	s64 got;
+
+	if (page_off > S64_MAX || page_off > layout->log_size - layout->page_size)
+		return -EINVAL;
+	got = ntfs_inode_mapping_pread(log_vi, page_off, layout->page_size, page);
+	if (got != layout->page_size)
+		return got < 0 ? (int)got : -EIO;
+	if (!ntfs_is_rcrd_recordp((__le32 *)page))
+		return -EINVAL;
+	usa_off = le16_to_cpu(hdr->rhdr.usa_ofs);
+	usa_count = le16_to_cpu(hdr->rhdr.usa_count);
+	usa_end = usa_off + usa_count * sizeof(__le16);
+	if (usa_off < sizeof(*hdr) || !IS_ALIGNED(usa_off, sizeof(__le16)) ||
+	    usa_count != 1 + layout->page_size / NTFS_BLOCK_SIZE ||
+	    usa_end > layout->data_off ||
+	    usa_end > NTFS_BLOCK_SIZE - sizeof(__le16) ||
+	    post_read_mst_fixup((struct ntfs_record *)page, layout->page_size))
+		return -EINVAL;
+	return 0;
+}
+
+int ntfs_log_load_tail_copies(struct inode *log_vi,
+		struct ntfs_logfile_layout *layout)
+{
+	struct ntfs_record_page_hdr *page;
+	unsigned int i;
+	int err = 0;
+
+	if (!ntfs_log_read_layout_valid(layout))
+		return -EINVAL;
+	memset(layout->tail_copies, 0, sizeof(layout->tail_copies));
+	if (layout->first_page != NTFS_LOG_V1_FIRST_PAGE * (u64)layout->page_size)
+		return 0;
+
+	page = kmalloc(layout->page_size, GFP_NOFS);
+	if (!page)
+		return -ENOMEM;
+
+	/* LFS 1.x keeps two copies of partial pages after the restart pages. */
+	for (i = 0; i < NTFS_LOG_V1_TAIL_COPIES; i++) {
+		u64 off = (2ULL + i) * layout->page_size;
+		u64 file_off, lsn, end_off;
+		u16 next_off;
+
+		err = ntfs_log_read_rcrd(log_vi, layout, off, page);
+		if (err == -EINVAL) {
+			err = 0;
+			continue;
+		}
+		if (err)
+			break;
+
+		/* On a tail copy the usual page LSN field holds its ring offset. */
+		file_off = le64_to_cpu(page->rhdr.lsn);
+		lsn = le64_to_cpu(page->record_hdr.last_end_lsn);
+		next_off = le16_to_cpu(page->record_hdr.next_record_off);
+		if (file_off < layout->first_page ||
+		    file_off > layout->log_size - layout->page_size ||
+		    !IS_ALIGNED(file_off, layout->page_size) ||
+		    !(page->rflags & LOG_PAGE_LOG_RECORD_END) ||
+		    next_off <= layout->data_off || next_off > layout->page_size ||
+		    !lsn || lsn < layout->oldest_lsn ||
+		    ntfs_lsn_to_byte_off(layout, lsn, &end_off) ||
+		    (end_off & ~((u64)layout->page_mask)) != file_off)
+			continue;
+
+		layout->tail_copies[i].file_off = file_off;
+		layout->tail_copies[i].last_end_lsn = lsn;
+	}
+	kfree(page);
+	return err;
+}
+
+static int ntfs_log_read_page(struct inode *log_vi,
+		const struct ntfs_logfile_layout *layout, u64 page_off, void *buf)
+{
+	struct ntfs_record_page_hdr *page = buf;
+	u64 best_lsn, copy_off = 0;
+	unsigned int i;
+	int err;
+
+	if (page_off < layout->first_page)
+		return -EINVAL;
+	err = ntfs_log_read_rcrd(log_vi, layout, page_off, page);
+	if (err && err != -EINVAL)
+		return err;
+
+	best_lsn = err ? 0 : le64_to_cpu(page->record_hdr.last_end_lsn);
+	for (i = 0; i < NTFS_LOG_V1_TAIL_COPIES; i++) {
+		const struct ntfs_log_tail_copy *copy = &layout->tail_copies[i];
+
+		if (copy->file_off != page_off || copy->last_end_lsn <= best_lsn)
+			continue;
+		best_lsn = copy->last_end_lsn;
+		copy_off = (2ULL + i) * layout->page_size;
+	}
+	if (!copy_off)
+		return err;
+
+	err = ntfs_log_read_rcrd(log_vi, layout, copy_off, page);
+	if (!err)
+		page->rhdr.lsn = page->record_hdr.last_end_lsn;
+	return err;
+}
+
+static int ntfs_log_record_position(const struct ntfs_logfile_layout *layout,
+		u64 lsn, u64 *byte_off, u64 *page_off, u32 *off)
+{
+	int err;
+
+	err = ntfs_lsn_to_byte_off(layout, lsn, byte_off);
+	if (err)
+		return err;
+	*page_off = *byte_off & ~((u64)layout->page_mask);
+	*off = *byte_off & layout->page_mask;
+	if (*page_off < layout->first_page || *page_off >= layout->log_size ||
+	    *off < layout->data_off ||
+	    layout->record_header_len > layout->page_size - *off)
+		return -EINVAL;
+	return 0;
+}
+
+static int ntfs_log_read_payload(struct inode *log_vi,
+		const struct ntfs_logfile_layout *layout, u64 lsn,
+		const struct ntfs_lfs_record_hdr *hdr, u64 page_off, u32 off,
+		void *payload)
+{
+	struct ntfs_record_page_hdr *page;
+	u8 *dst = payload;
+	u32 remaining = le32_to_cpu(hdr->client_data_len);
+	int err;
+
+	page = kmalloc(layout->page_size, GFP_NOFS);
+	if (!page)
+		return -ENOMEM;
+	off += layout->record_header_len;
+	for (;;) {
+		u32 len = min(remaining, layout->page_size - off);
+
+		err = ntfs_log_read_page(log_vi, layout, page_off, page);
+		if (err)
+			break;
+		if (lsn > le64_to_cpu(page->rhdr.lsn)) {
+			err = -EINVAL;
+			break;
+		}
+		memcpy(dst, (u8 *)page + off, len);
+		dst += len;
+		remaining -= len;
+		if (!remaining) {
+			if (!(page->rflags & LOG_PAGE_LOG_RECORD_END) ||
+			    lsn > le64_to_cpu(page->record_hdr.last_end_lsn))
+				err = -EINVAL;
+			break;
+		}
+		if (!(hdr->flags & LOG_RECORD_MULTI_PAGE) ||
+		    page->rhdr.lsn == page->record_hdr.last_end_lsn) {
+			err = -EINVAL;
+			break;
+		}
+		page_off = ntfs_next_page_off(layout, page_off);
+		off = layout->data_off;
+	}
+	kfree(page);
+	return err;
+}
+
+int ntfs_log_read_client_record(struct inode *log_vi,
+		const struct ntfs_logfile_layout *layout, u64 lsn,
+		struct ntfs_lfs_record_hdr *hdr, void **payload, u32 *payload_len)
+{
+	struct ntfs_record_page_hdr *page;
+	u64 byte_off, page_off, record_bytes;
+	void *data;
+	u32 off, len;
+	int err;
+
+	if (!log_vi || !hdr || !payload || !payload_len ||
+	    !ntfs_log_read_layout_valid(layout))
+		return -EINVAL;
+	*payload = NULL;
+	*payload_len = 0;
+	if (!lsn || lsn < layout->oldest_lsn || lsn > layout->current_lsn)
+		return -EINVAL;
+	err = ntfs_log_record_position(layout, lsn, &byte_off, &page_off, &off);
+	if (err)
+		return err;
+	page = kmalloc(layout->page_size, GFP_NOFS);
+	if (!page)
+		return -ENOMEM;
+	err = ntfs_log_read_page(log_vi, layout, page_off, page);
+	if (err)
+		goto out_page;
+	memcpy(hdr, (u8 *)page + off, sizeof(*hdr));
+	if (le64_to_cpu(hdr->this_lsn) != lsn ||
+	    le16_to_cpu(hdr->client_seq) != layout->client_seq ||
+	    le16_to_cpu(hdr->client_idx) != layout->client_idx) {
+		err = -EINVAL;
+		goto out_page;
+	}
+	len = le32_to_cpu(hdr->client_data_len);
+	record_bytes = (u64)layout->record_header_len + len;
+	if (!len || record_bytes >= ntfs_log_total_avail(layout) ||
+	    (!(hdr->flags & LOG_RECORD_MULTI_PAGE) &&
+	     record_bytes > layout->page_size - off)) {
+		err = -EINVAL;
+		goto out_page;
+	}
+	data = kmalloc(len, GFP_NOFS);
+	if (!data) {
+		err = -ENOMEM;
+		goto out_page;
+	}
+	err = ntfs_log_read_payload(log_vi, layout, lsn, hdr, page_off, off, data);
+	if (err)
+		kfree(data);
+	else {
+		*payload = data;
+		*payload_len = len;
+	}
+out_page:
+	kfree(page);
+	return err;
+}
+
+static void ntfs_log_record_end(const struct ntfs_logfile_layout *layout,
+		u64 page_off, u32 off, u32 data_len, u64 *end_page, u64 *end_off)
+{
+	u64 remaining = (u64)layout->record_header_len + data_len;
+	u32 capacity = layout->page_size - off;
+
+	if (remaining > capacity) {
+		remaining -= capacity;
+		capacity = layout->page_size - layout->data_off;
+		do {
+			page_off = ntfs_next_page_off(layout, page_off);
+			off = layout->data_off;
+			if (remaining <= capacity)
+				break;
+			remaining -= capacity;
+		} while (true);
+	}
+	*end_page = page_off;
+	*end_off = page_off + off + remaining;
+}
+
+static bool ntfs_log_next_on_page(const struct ntfs_logfile_layout *layout,
+				  const struct ntfs_record_page_hdr *page,
+				  u32 off, u64 next_lsn)
+{
+	const struct ntfs_lfs_record_hdr *next;
+	u16 end = le16_to_cpu(page->record_hdr.next_record_off);
+
+	if (off > layout->page_size - layout->record_header_len)
+		return false;
+	if (!(page->rflags & LOG_PAGE_LOG_RECORD_END) || off < end)
+		return true;
+	if (off > end)
+		return false;
+
+	/*
+	 * Windows can start a multi-page record at next_record_off, just
+	 * after the last record that ends on this page.  Older fs/ntfs
+	 * writers also set the page LSN to this slot when it was empty.
+	 */
+	next = (const void *)page + off;
+	return next->this_lsn == page->rhdr.lsn &&
+	       le64_to_cpu(next->this_lsn) == next_lsn &&
+	       (next->flags & LOG_RECORD_MULTI_PAGE);
+}
+
+int ntfs_log_next_lsn(struct inode *log_vi,
+		const struct ntfs_logfile_layout *layout, u64 lsn,
+		const struct ntfs_lfs_record_hdr *hdr, u64 *next_lsn)
+{
+	struct ntfs_record_page_hdr *page;
+	u64 byte_off, page_off, end_page, end_off, next_off, seq;
+	u32 off, len;
+	int err;
+
+	if (!log_vi || !hdr || !next_lsn ||
+	    !ntfs_log_read_layout_valid(layout))
+		return -EINVAL;
+	*next_lsn = 0;
+	if (!lsn || lsn < layout->oldest_lsn || lsn > layout->current_lsn ||
+	    le64_to_cpu(hdr->this_lsn) != lsn)
+		return -EINVAL;
+	err = ntfs_log_record_position(layout, lsn, &byte_off, &page_off, &off);
+	if (err)
+		return err;
+	len = le32_to_cpu(hdr->client_data_len);
+	if (!len || (u64)layout->record_header_len + len >=
+	    ntfs_log_total_avail(layout))
+		return -EINVAL;
+	ntfs_log_record_end(layout, page_off, off, len, &end_page, &end_off);
+	page = kmalloc(layout->page_size, GFP_NOFS);
+	if (!page)
+		return -ENOMEM;
+	err = ntfs_log_read_page(log_vi, layout, end_page, page);
+	if (err)
+		goto out;
+	seq = lsn >> layout->file_data_bits;
+	if (end_off <= byte_off)
+		seq++;
+	next_off = ALIGN(end_off, 8);
+	off = next_off - end_page;
+	if (lsn == le64_to_cpu(page->rhdr.lsn) ||
+	    !ntfs_log_next_on_page(layout, page, off,
+				   ntfs_byte_off_to_lsn(layout, next_off, seq))) {
+		next_off = ntfs_next_page_off(layout, end_page);
+		if (next_off == layout->first_page)
+			seq++;
+		next_off += layout->data_off;
+	}
+	if (seq > (U64_MAX >> layout->file_data_bits)) {
+		err = -EINVAL;
+		goto out;
+	}
+	*next_lsn = ntfs_byte_off_to_lsn(layout, next_off, seq);
+	if (*next_lsn > layout->current_lsn)
+		*next_lsn = 0;
+	else if (*next_lsn <= lsn || *next_lsn < layout->oldest_lsn) {
+		*next_lsn = 0;
+		err = -EINVAL;
+	}
+out:
+	kfree(page);
+	return err;
+}
+
+int ntfs_log_checkpoint_dump_data(const struct ntfs_lfs_record_hdr *hdr,
+		const void *payload, u32 payload_len, u16 expected_op,
+		u32 expected_len, const void **data, u32 *data_len)
+{
+	const struct ntfs_log_rec_hdr *lrh = payload;
+	u32 redo_off, actual_len;
+
+	if (!hdr || !payload || !data || !data_len ||
+	    hdr->record_type != LFS_CLIENT_RECORD ||
+	    payload_len < sizeof(*lrh) ||
+	    !ntfs_log_validate_record(lrh, payload_len,
+		    le32_to_cpu(hdr->transact_id), hdr->flags))
+		return -EINVAL;
+
+	redo_off = le16_to_cpu(lrh->redo_off);
+	actual_len = payload_len - redo_off;
+	/* Older carriers may omit the final quadword padding. */
+	if (le16_to_cpu(lrh->redo_op) != expected_op ||
+	    le16_to_cpu(lrh->undo_op) != Noop ||
+	    le16_to_cpu(lrh->undo_len) ||
+	    le16_to_cpu(lrh->lcns_follow) ||
+	    actual_len < expected_len ||
+	    (actual_len != expected_len &&
+	     (!IS_ALIGNED(payload_len, 8) || actual_len - expected_len >= 8)) ||
+	    le16_to_cpu(lrh->redo_len) != min_t(u32, expected_len, U16_MAX))
+		return -EINVAL;
+
+	*data = (const u8 *)payload + redo_off;
+	*data_len = expected_len;
+	return 0;
+}
+
 /*
  * ntfs_check_restart_page_header - check the page header for consistency
  * @vi:		LogFile inode to which the restart page header belongs
@@ -550,11 +938,13 @@ static bool ntfs_check_restart_page_header(struct inode *vi,
 		ntfs_error(vi->i_sb, "Found restart area in incorrect position in LogFile.");
 		return false;
 	}
-	/* We only know how to handle version 1.1. */
-	if (le16_to_cpu(rp->major_ver) != 1 ||
-	    le16_to_cpu(rp->minor_ver) != 1) {
+	/* Replay supports the same on-disk log versions as ntfs3. */
+	if (!((le16_to_cpu(rp->major_ver) == 1 &&
+	       le16_to_cpu(rp->minor_ver) <= 1) ||
+	      (le16_to_cpu(rp->major_ver) == 2 &&
+	       le16_to_cpu(rp->minor_ver) == 0))) {
 		ntfs_error(vi->i_sb,
-			"LogFile version %i.%i is not supported.  (This driver supports version 1.1 only.)",
+			"LogFile version %i.%i is not supported.",
 			(int)le16_to_cpu(rp->major_ver),
 			(int)le16_to_cpu(rp->minor_ver));
 		return false;
@@ -742,13 +1132,13 @@ static bool ntfs_check_log_client_array(struct inode *vi,
 		struct restart_page_header *rp)
 {
 	struct restart_area *ra;
-	struct log_client_record *ca, *cr;
+	struct log_client_record *client_array, *client_record;
 	u16 nr_clients, idx;
 	bool in_free_list, idx_is_first;
 
 	ntfs_debug("Entering.");
 	ra = (struct restart_area *)((u8 *)rp + le16_to_cpu(rp->restart_area_offset));
-	ca = (struct log_client_record *)((u8 *)ra +
+	client_array = (struct log_client_record *)((u8 *)ra +
 			le16_to_cpu(ra->client_array_offset));
 	/*
 	 * Check the ra->client_free_list first and then check the
@@ -763,14 +1153,14 @@ static bool ntfs_check_log_client_array(struct inode *vi,
 	in_free_list = true;
 check_list:
 	for (idx_is_first = true; idx != LOGFILE_NO_CLIENT_CPU; nr_clients--,
-			idx = le16_to_cpu(cr->next_client)) {
+			idx = le16_to_cpu(client_record->next_client)) {
 		if (!nr_clients || idx >= le16_to_cpu(ra->log_clients))
 			goto err_out;
-		/* Set @cr to the current log client record. */
-		cr = ca + idx;
+		/* Set @client_record to the current log client record. */
+		client_record = client_array + idx;
 		/* The first log client record must not have a prev_client. */
 		if (idx_is_first) {
-			if (cr->prev_client != LOGFILE_NO_CLIENT)
+			if (client_record->prev_client != LOGFILE_NO_CLIENT)
 				goto err_out;
 			idx_is_first = false;
 		}
@@ -931,9 +1321,99 @@ err_out:
 }
 
 /*
+ * ntfs_restart_record_is_durable - is a restart page's checkpoint on disk?
+ * @log_vi:	LogFile inode the restart page belongs to
+ * @rp:		restart page whose client restart record should be probed
+ *
+ * A volume can crash after NTFS has written a fresh restart page that points at
+ * a new checkpoint but before that checkpoint record (and the log pages leading
+ * up to it) have been flushed.  The newer restart page then references a
+ * client_restart_lsn that sits past the durable tail of the log, so the record
+ * it names simply is not there.  Recovery must fall back to the older restart
+ * page in that case, and this probe lets ntfs_check_logfile() detect it: read
+ * the client restart record the same way the replay analysis will.
+ *
+ * Returns true if the record is present (or if there is nothing to replay for
+ * this client), false if it is missing/unreadable.  Any failure to build a
+ * usable layout is treated as "durable" so this probe never refuses a page the
+ * caller would otherwise have accepted.
+ */
+static bool ntfs_restart_record_is_durable(struct inode *log_vi,
+		const struct restart_page_header *rp)
+{
+	const struct restart_area *ra;
+	const struct log_client_record *client_array;
+	const struct log_client_record *client_record;
+	struct ntfs_logfile_layout layout;
+	struct ntfs_lfs_record_hdr hdr;
+	void *payload = NULL;
+	u32 payload_len = 0;
+	u16 client_idx;
+	u64 lsn;
+	int err;
+
+	if (!log_vi || !rp || !ntfs_is_rstr_record(rp->magic))
+		return true;
+
+	memset(&layout, 0, sizeof(layout));
+	ra = (const struct restart_area *)((const u8 *)rp +
+			le16_to_cpu(rp->restart_area_offset));
+
+	layout.page_size = le32_to_cpu(rp->log_page_size);
+	if (!is_power_of_2(layout.page_size) ||
+	    layout.page_size < NTFS_BLOCK_SIZE)
+		return true;
+	layout.page_mask = layout.page_size - 1;
+	layout.log_size = le64_to_cpu(ra->file_size);
+	layout.first_page = le16_to_cpu(rp->major_ver) >= 2 ?
+		0x22ULL * layout.page_size : 4ULL * layout.page_size;
+	layout.seq_num_bits = le32_to_cpu(ra->seq_number_bits);
+	if (!layout.seq_num_bits || layout.seq_num_bits >= 64)
+		return true;
+	layout.file_data_bits = 64 - layout.seq_num_bits;
+	layout.record_header_len = le16_to_cpu(ra->log_record_header_length);
+	layout.data_off = le16_to_cpu(ra->log_page_data_offset);
+	layout.current_lsn = le64_to_cpu(ra->current_lsn);
+
+	if (!layout.log_size || layout.log_size > i_size_read(log_vi) ||
+	    layout.first_page >= layout.log_size ||
+	    layout.record_header_len < sizeof(struct ntfs_lfs_record_hdr) ||
+	    layout.data_off >= layout.page_size)
+		return true;
+
+	client_array = (const struct log_client_record *)((const u8 *)ra +
+			le16_to_cpu(ra->client_array_offset));
+	client_idx = le16_to_cpu(ra->client_in_use_list);
+	if (client_idx == LOGFILE_NO_CLIENT_CPU)
+		return true;
+	if (client_idx >= le16_to_cpu(ra->log_clients))
+		return true;
+
+	client_record = client_array + client_idx;
+	layout.oldest_lsn = le64_to_cpu(client_record->oldest_lsn);
+	layout.client_seq = le16_to_cpu(client_record->seq_number);
+	layout.client_idx = client_idx;
+	lsn = le64_to_cpu(client_record->client_restart_lsn);
+	if (!lsn)
+		return true;
+
+	err = ntfs_log_load_tail_copies(log_vi, &layout);
+	if (err)
+		return false;
+
+	err = ntfs_log_read_client_record(log_vi, &layout, lsn, &hdr,
+			&payload, &payload_len);
+	if (err)
+		return false;
+	kfree(payload);
+	return true;
+}
+
+/*
  * ntfs_check_logfile - check the journal for consistency
  * @log_vi:	struct inode of loaded journal LogFile to check
  * @rp:		[OUT] on success this is a copy of the current restart page
+ * @restart_pos:	[OUT] offset of the selected restart page, or NULL
  *
  * Check the LogFile journal for consistency and return 'true' if it is
  * consistent and 'false' if not.  On success, the current restart page is
@@ -947,10 +1427,12 @@ err_out:
  * if the LogFile was created on a system with a different page size to ours
  * yet and mst deprotection would fail if our page size is smaller.
  */
-bool ntfs_check_logfile(struct inode *log_vi, struct restart_page_header **rp)
+bool ntfs_check_logfile(struct inode *log_vi, struct restart_page_header **rp,
+		u64 *restart_pos)
 {
 	s64 size, pos;
 	s64 rstr1_lsn, rstr2_lsn;
+	u64 selected_pos = 0;
 	struct ntfs_volume *vol = NTFS_SB(log_vi->i_sb);
 	struct address_space *mapping = log_vi->i_mapping;
 	struct folio *folio = NULL;
@@ -1052,6 +1534,8 @@ bool ntfs_check_logfile(struct inode *log_vi, struct restart_page_header **rp)
 				!rstr1_ph ? &rstr1_ph : &rstr2_ph,
 				!rstr1_ph ? &rstr1_lsn : &rstr2_lsn);
 		if (!err) {
+			if (!rstr2_ph)
+				selected_pos = pos;
 			/*
 			 * If we have now found the first (modified by chkdsk)
 			 * restart page, continue looking for the second one.
@@ -1095,24 +1579,38 @@ is_empty:
 			"Did not find any restart pages in LogFile and it was not empty.");
 		return false;
 	}
-	/* If both restart pages were found, use the more recent one. */
+	/*
+	 * If both restart pages were found, use the more recent one -- but only
+	 * if its checkpoint actually reached the disk.  A volume that crashed
+	 * after the newer restart page was written but before its checkpoint
+	 * record was flushed leaves that page referencing an LSN past the
+	 * durable tail of the log. Recovery must then fall back to the older
+	 * restart page, whose checkpoint is still present.
+	 */
 	if (rstr2_ph) {
-		/*
-		 * If the second restart area is more recent, switch to it.
-		 * Otherwise just throw it away.
-		 */
+		struct restart_page_header *newer, *older;
+
 		if (rstr2_lsn > rstr1_lsn) {
-			ntfs_debug("Using second restart page as it is more recent.");
-			kvfree(rstr1_ph);
-			rstr1_ph = rstr2_ph;
-			/* rstr1_lsn = rstr2_lsn; */
+			newer = rstr2_ph;
+			older = rstr1_ph;
 		} else {
-			ntfs_debug("Using first restart page as it is more recent.");
-			kvfree(rstr2_ph);
+			newer = rstr1_ph;
+			older = rstr2_ph;
 		}
-		rstr2_ph = NULL;
+
+		if (!ntfs_restart_record_is_durable(log_vi, newer) &&
+		    ntfs_restart_record_is_durable(log_vi, older)) {
+			ntfs_debug("More recent restart page is not durable; falling back to the older one.");
+			swap(newer, older);
+		}
+		if (newer == rstr2_ph)
+			selected_pos = pos;
+		rstr1_ph = newer;
+		kvfree(older);
 	}
 	/* All consistency checks passed. */
+	if (restart_pos)
+		*restart_pos = selected_pos;
 	if (rp)
 		*rp = rstr1_ph;
 	else
@@ -1131,9 +1629,10 @@ err_out:
  * Empty the contents of the LogFile journal @log_vi and return 'true' on
  * success and 'false' on error.
  *
- * This function assumes that the LogFile journal has already been consistency
- * checked by a call to ntfs_check_logfile() and that ntfs_is_logfile_clean()
- * has been used to ensure that the LogFile is clean.
+ * The caller must have checked the journal with ntfs_check_logfile().  A dirty
+ * journal may only be discarded at the user's explicit request. In that case
+ * the caller must keep the volume dirty so that it is not mistaken for a
+ * successfully recovered filesystem.
  */
 bool ntfs_empty_logfile(struct inode *log_vi)
 {
