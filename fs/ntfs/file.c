@@ -1464,13 +1464,17 @@ static int ntfs_allocate_range(struct ntfs_inode *ni, int mode, loff_t offset,
 	struct ntfs_volume *vol = ni->vol;
 	s64 need_space;
 	loff_t old_size, new_size;
+	loff_t range_end;
 	s64 start_vcn, end_vcn;
 	int err;
 
+	if (offset < 0 || len <= 0 ||
+	    check_add_overflow(offset, len, &range_end))
+		return -EINVAL;
 	old_size = i_size_read(vi);
-	new_size = max_t(loff_t, old_size, offset + len);
+	new_size = max_t(loff_t, old_size, range_end);
 	start_vcn = ntfs_bytes_to_cluster(vol, offset);
-	end_vcn = ntfs_bytes_to_cluster(vol, offset + len - 1) + 1;
+	end_vcn = ntfs_bytes_to_cluster(vol, range_end - 1) + 1;
 
 	err = inode_newsize_ok(vi, new_size);
 	if (err)
