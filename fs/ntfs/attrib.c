@@ -16,6 +16,11 @@
  * Copyright (c) 2010 Erik Larsson
  */
 
+#include <linux/sched/signal.h>
+#include <linux/sizes.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/vmalloc.h>
 #include <linux/string_choices.h>
 #include <linux/writeback.h>
 #include <linux/iomap.h>
@@ -24,9 +29,13 @@
 #include "attrlist.h"
 #include "lcnalloc.h"
 #include "debug.h"
+#include "logfile.h"
 #include "mft.h"
 #include "ntfs.h"
 #include "iomap.h"
+#include "inode.h"
+
+#define ntfs_attrib_kvmemdup kvmemdup
 
 __le16 AT_UNNAMED[] = { cpu_to_le16('\0') };
 
@@ -1025,6 +1034,11 @@ static int ntfs_attr_find(const __le32 type, const __le16 *name,
 		   (long long)ctx->ntfs_ino->mft_no, le32_to_cpu(type));
 	NVolSetErrors(vol);
 	return -EIO;
+}
+
+int ntfs_attrs_walk_mft_record(struct ntfs_attr_search_ctx *ctx)
+{
+	return ntfs_attr_find(AT_UNUSED, NULL, 0, 0, NULL, 0, ctx);
 }
 
 void ntfs_attr_name_free(unsigned char **name)
@@ -2435,6 +2449,8 @@ int ntfs_attr_set_initialized_size(struct ntfs_inode *ni, loff_t new_size)
 		goto out_ctx;
 
 	ctx->attr->data.non_resident.initialized_size = cpu_to_le64(new_size);
+	if (new_size < ni->initialized_size || new_size > ni->zeroed_size)
+		ni->zeroed_size = new_size;
 	ni->initialized_size = new_size;
 	mark_mft_record_dirty(ctx->ntfs_ino);
 out_ctx:
@@ -3820,6 +3836,387 @@ out:
 }
 
 #define NTFS_VCN_DELETE_MARK -2
+struct ntfs_attr_mft_home_undo {
+	struct ntfs_inode *ni;
+	u8 *mrec;
+	bool mft_dirty;
+};
+
+struct ntfs_attr_size_home_undo {
+	struct inode *vi;
+	bool vi_held;
+	s64 allocated_size;
+	s64 data_size;
+	s64 initialized_size;
+	s64 zeroed_size;
+	s64 compressed_size;
+	loff_t i_size;
+	bool filename_dirty;
+	bool has_compressed_size;
+	bool pending_empty_eof;
+};
+
+struct ntfs_attr_append_home_undo {
+	struct ntfs_attr_size_home_undo size;
+	struct ntfs_new_attribute_sizes sizes;
+	__le64 lsn;
+	u16 record_off;
+	__le16 instance;
+	__le16 sequence_number;
+	bool mft_dirty;
+};
+
+struct ntfs_attr_value_home_undo {
+	struct inode *vi;
+	bool vi_held;
+	u8 *value;
+	u64 pos;
+	u32 bytes;
+};
+
+struct ntfs_attr_allocation_home_undo {
+	struct inode *vi;
+	struct inode *base_vi;
+	bool vi_held;
+	bool base_vi_held;
+	struct runlist_element *runlist;
+	size_t runlist_count;
+	/* Only rl[runlist_keep..runlist_count) was saved in @runlist. */
+	size_t runlist_keep;
+	struct runlist_element runlist_boundary;
+	int runlist_hint;
+	s64 allocated_size;
+	s64 data_size;
+	s64 initialized_size;
+	s64 zeroed_size;
+	s64 compressed_size;
+	u32 compression_block_size;
+	u8 compression_block_size_bits;
+	u8 compression_block_clusters;
+	__le32 sparse_flag;
+	unsigned int delayed_clusters;
+	unsigned int truncated_delayed_clusters;
+	unsigned int delalloc_runs;
+	s64 metadata_delta;
+	loff_t i_size;
+	blkcnt_t vi_i_blocks;
+	blkcnt_t base_i_blocks;
+	bool filename_dirty;
+	bool runlist_dirty;
+	bool nonresident;
+	bool fully_mapped;
+	bool sparse;
+	bool pending_empty_eof;
+};
+
+static int ntfs_attr_mft_home_restore(void *data)
+{
+	struct ntfs_attr_mft_home_undo *undo = data;
+	struct mft_record *mrec;
+	int err;
+
+	mrec = map_mft_record(undo->ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	memcpy(mrec, undo->mrec, undo->ni->vol->mft_record_size);
+	err = ntfs_prepare_mft_record_write(undo->ni);
+	if (err)
+		goto out_unmap;
+	NInoSetDirty(undo->ni);
+	err = write_mft_record(undo->ni, mrec, 1);
+	if (!err && undo->mft_dirty)
+		NInoSetDirty(undo->ni);
+out_unmap:
+	unmap_mft_record(undo->ni);
+	return err;
+}
+
+static void ntfs_attr_mft_home_release(void *data)
+{
+	struct ntfs_attr_mft_home_undo *undo = data;
+
+	kfree(undo->mrec);
+	kfree(undo);
+}
+
+int ntfs_attr_mft_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
+		const struct mft_record *mrec)
+{
+	struct ntfs_attr_mft_home_undo *undo;
+	int err;
+
+	if (!handle || !ni || !mrec)
+		return -EINVAL;
+	undo = kzalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	undo->mrec = kmemdup(mrec, ni->vol->mft_record_size, GFP_NOFS);
+	if (!undo->mrec) {
+		kfree(undo);
+		return -ENOMEM;
+	}
+	undo->ni = ni;
+	undo->mft_dirty = NInoDirty(ni);
+	err = ntfs_log_register_home_undo(handle, ntfs_attr_mft_home_restore,
+			ntfs_attr_mft_home_release, undo);
+	if (err)
+		ntfs_attr_mft_home_release(undo);
+	return err;
+}
+
+static int ntfs_attr_size_home_restore(void *data)
+{
+	struct ntfs_attr_size_home_undo *undo = data;
+	struct ntfs_inode *ni = NTFS_I(undo->vi);
+
+	ni->allocated_size = undo->allocated_size;
+	ni->data_size = undo->data_size;
+	ni->initialized_size = undo->initialized_size;
+	ni->zeroed_size = undo->zeroed_size;
+	if (undo->has_compressed_size)
+		ni->itype.compressed.size = undo->compressed_size;
+	i_size_write(undo->vi, undo->i_size);
+	if (undo->filename_dirty)
+		NInoSetFileNameDirty(ni);
+	else
+		NInoClearFileNameDirty(ni);
+	if (undo->pending_empty_eof)
+		NInoSetPendingEmptyEof(ni);
+	else
+		NInoClearPendingEmptyEof(ni);
+	return 0;
+}
+
+static void ntfs_attr_size_home_release(void *data)
+{
+	struct ntfs_attr_size_home_undo *undo = data;
+
+	ntfs_home_undo_iput(undo->vi, undo->vi_held);
+	kfree(undo);
+}
+
+int ntfs_attr_size_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
+{
+	struct ntfs_attr_size_home_undo *undo;
+	struct inode *vi;
+	int err;
+
+	if (!handle || !ni)
+		return -EINVAL;
+	undo = kmalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	vi = VFS_I(ni);
+	undo->vi_held = ntfs_home_undo_igrab(vi);
+	undo->vi = vi;
+	undo->allocated_size = ni->allocated_size;
+	undo->data_size = ni->data_size;
+	undo->initialized_size = ni->initialized_size;
+	undo->zeroed_size = ni->zeroed_size;
+	undo->has_compressed_size = NInoCompressed(ni) || NInoSparse(ni);
+	if (undo->has_compressed_size)
+		undo->compressed_size = ni->itype.compressed.size;
+	undo->i_size = i_size_read(vi);
+	undo->filename_dirty = NInoFileNameDirty(ni);
+	undo->pending_empty_eof = NInoPendingEmptyEof(ni);
+	err = ntfs_log_register_home_undo(handle,
+			ntfs_attr_size_home_restore,
+			ntfs_attr_size_home_release, undo);
+	if (err)
+		ntfs_attr_size_home_release(undo);
+	return err;
+}
+
+static int ntfs_attr_allocation_home_restore(void *data)
+{
+	struct ntfs_attr_allocation_home_undo *undo = data;
+	struct ntfs_inode *ni = NTFS_I(undo->vi);
+	size_t keep = undo->runlist_keep;
+
+	down_write(&ni->runlist.lock);
+	if (keep) {
+		struct runlist_element *rl = ni->runlist.rl;
+		const struct runlist_element *b = &undo->runlist_boundary;
+
+		/* Later changes must have left rl[0..keep) untouched. */
+		if (WARN_ON_ONCE(!rl || ni->runlist.count < keep ||
+				 rl[keep - 1].vcn != b->vcn ||
+				 rl[keep - 1].lcn != b->lcn ||
+				 rl[keep - 1].length != b->length)) {
+			up_write(&ni->runlist.lock);
+			return -EIO;
+		}
+		rl = kvrealloc(rl, undo->runlist_count * sizeof(*rl),
+				GFP_NOFS | __GFP_NOFAIL);
+		memcpy(rl + keep, undo->runlist,
+				(undo->runlist_count - keep) * sizeof(*rl));
+		kvfree(undo->runlist);
+		undo->runlist = NULL;
+		ni->runlist.rl = rl;
+	} else {
+		kvfree(ni->runlist.rl);
+		ni->runlist.rl = undo->runlist;
+		undo->runlist = NULL;
+	}
+	ni->runlist.count = undo->runlist_count;
+	ni->runlist.rl_hint = undo->runlist_hint;
+	if (undo->nonresident)
+		NInoSetNonResident(ni);
+	else
+		NInoClearNonResident(ni);
+	if (undo->fully_mapped)
+		NInoSetFullyMapped(ni);
+	else
+		NInoClearFullyMapped(ni);
+	ni->allocated_size = undo->allocated_size;
+	ni->data_size = undo->data_size;
+	ni->initialized_size = undo->initialized_size;
+	ni->zeroed_size = undo->zeroed_size;
+	ni->itype.compressed.size = undo->compressed_size;
+	ni->itype.compressed.block_size = undo->compression_block_size;
+	ni->itype.compressed.block_size_bits = undo->compression_block_size_bits;
+	ni->itype.compressed.block_clusters = undo->compression_block_clusters;
+	if (undo->sparse)
+		NInoSetSparse(ni);
+	else
+		NInoClearSparse(ni);
+	ni->flags = (ni->flags & ~FILE_ATTR_SPARSE_FILE) | undo->sparse_flag;
+	ni->i_dealloc_clusters = undo->delayed_clusters;
+	ni->delalloc_runs = undo->delalloc_runs;
+	ni->delalloc_metadata -= undo->metadata_delta;
+	if (undo->metadata_delta > 0)
+		atomic64_sub(undo->metadata_delta, &ni->vol->delalloc_metadata);
+	undo->metadata_delta = 0;
+	undo->truncated_delayed_clusters = 0;
+	i_size_write(undo->vi, undo->i_size);
+	undo->vi->i_blocks = undo->vi_i_blocks;
+	undo->base_vi->i_blocks = undo->base_i_blocks;
+	if (undo->filename_dirty)
+		NInoSetFileNameDirty(ni);
+	else
+		NInoClearFileNameDirty(ni);
+	if (undo->runlist_dirty)
+		NInoSetRunlistDirty(ni);
+	else
+		NInoClearRunlistDirty(ni);
+	if (undo->pending_empty_eof)
+		NInoSetPendingEmptyEof(ni);
+	else
+		NInoClearPendingEmptyEof(ni);
+	up_write(&ni->runlist.lock);
+	return 0;
+}
+
+static void ntfs_attr_allocation_home_release(void *data)
+{
+	struct ntfs_attr_allocation_home_undo *undo = data;
+
+	/* Abort keeps the reservation for the restored DELALLOC runlist. */
+	if (undo->truncated_delayed_clusters)
+		ntfs_release_dirty_clusters(NTFS_I(undo->vi)->vol,
+				undo->truncated_delayed_clusters);
+	if (undo->metadata_delta < 0)
+		atomic64_add(undo->metadata_delta, &NTFS_I(undo->vi)->vol->delalloc_metadata);
+	kvfree(undo->runlist);
+	ntfs_home_undo_iput(undo->base_vi, undo->base_vi_held);
+	ntfs_home_undo_iput(undo->vi, undo->vi_held);
+	kfree(undo);
+}
+
+/*
+ * Caller holds ni->runlist.lock for write.
+ *
+ * If @from_vcn is not negative, the caller promises that the runlist is only
+ * modified at or after the element containing @from_vcn (a runlist merge may
+ * also extend the element before it), so only that tail of a fully mapped
+ * runlist is saved.  This keeps appending to a heavily fragmented file from
+ * copying the whole runlist in every transaction.
+ */
+static int ntfs_attr_allocation_register_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
+		s64 from_vcn, struct ntfs_attr_allocation_home_undo **undo_out)
+{
+	struct ntfs_attr_allocation_home_undo *undo;
+	struct ntfs_inode *base_ni;
+	struct inode *base_vi;
+	struct inode *vi;
+	size_t keep = 0;
+	size_t bytes;
+	int err;
+
+	if (!handle || !ni || (!ni->runlist.rl != !ni->runlist.count))
+		return -EINVAL;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return -EINVAL;
+	if (from_vcn >= 0 && NInoFullyMapped(ni) && ni->runlist.count &&
+	    !ni->runlist.rl[ni->runlist.count - 1].length) {
+		keep = ntfs_rl_seek(&ni->runlist, from_vcn) - ni->runlist.rl;
+		keep = keep > 1 ? keep - 1 : 0;
+	}
+	if (check_mul_overflow(ni->runlist.count - keep,
+			sizeof(*ni->runlist.rl), &bytes))
+		return -EOVERFLOW;
+	undo = kzalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	if (bytes) {
+		undo->runlist = ntfs_attrib_kvmemdup(ni->runlist.rl + keep,
+				bytes, GFP_NOFS);
+		if (!undo->runlist) {
+			kfree(undo);
+			return -ENOMEM;
+		}
+	}
+	undo->runlist_keep = keep;
+	if (keep)
+		undo->runlist_boundary = ni->runlist.rl[keep - 1];
+	vi = VFS_I(ni);
+	base_vi = VFS_I(base_ni);
+	undo->vi_held = ntfs_home_undo_igrab(vi);
+	undo->base_vi_held = ntfs_home_undo_igrab(base_vi);
+	undo->vi = vi;
+	undo->base_vi = base_vi;
+	undo->runlist_count = ni->runlist.count;
+	undo->runlist_hint = ni->runlist.rl_hint;
+	undo->allocated_size = ni->allocated_size;
+	undo->data_size = ni->data_size;
+	undo->initialized_size = ni->initialized_size;
+	undo->zeroed_size = ni->zeroed_size;
+	undo->compressed_size = ni->itype.compressed.size;
+	undo->compression_block_size = ni->itype.compressed.block_size;
+	undo->compression_block_size_bits = ni->itype.compressed.block_size_bits;
+	undo->compression_block_clusters = ni->itype.compressed.block_clusters;
+	undo->sparse_flag = ni->flags & FILE_ATTR_SPARSE_FILE;
+	undo->delayed_clusters = ni->i_dealloc_clusters;
+	undo->delalloc_runs = ni->delalloc_runs;
+	undo->i_size = i_size_read(vi);
+	undo->vi_i_blocks = vi->i_blocks;
+	undo->base_i_blocks = base_vi->i_blocks;
+	undo->filename_dirty = NInoFileNameDirty(ni);
+	undo->runlist_dirty = NInoRunlistDirty(ni);
+	undo->nonresident = NInoNonResident(ni);
+	undo->fully_mapped = NInoFullyMapped(ni);
+	undo->sparse = NInoSparse(ni);
+	undo->pending_empty_eof = NInoPendingEmptyEof(ni);
+	err = ntfs_log_register_home_undo(handle,
+			ntfs_attr_allocation_home_restore,
+			ntfs_attr_allocation_home_release, undo);
+	if (err)
+		ntfs_attr_allocation_home_release(undo);
+	else if (undo_out)
+		*undo_out = undo;
+	return err;
+}
+
+int ntfs_attr_allocation_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
+{
+	return ntfs_attr_allocation_register_undo(handle, ni, -1, NULL);
+}
+
 /*
  * ntfs_attr_update_mapping_pairs - update mapping pairs for ntfs attribute
  * @ni:		non-resident ntfs inode for which we need update
