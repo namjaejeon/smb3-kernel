@@ -176,6 +176,21 @@ int ntfs_log_reclaim_deferred(struct ntfs_volume *vol,
 int ntfs_log_get_free_counts(struct ntfs_volume *vol, s64 *clusters,
 		s64 *mft_records);
 
+/* Nonresident attributes and bitmaps. */
+int ntfs_log_bitmap_update_credits(s64 start_bit, s64 count);
+int ntfs_log_bitmap_packed_credits(struct ntfs_volume *vol,
+		unsigned int records);
+int ntfs_log_bitmap_update(struct ntfs_log_handle *handle, struct inode *vi,
+		s64 start_bit, s64 count, u8 value);
+int ntfs_log_bitmap_clear_runs(struct ntfs_log_handle *handle,
+		struct inode *vi, const struct runlist_element *runs,
+		unsigned int nr_runs);
+int ntfs_log_nonresident_value_update(struct ntfs_log_handle *handle,
+		struct inode *vi, u64 byte_pos, const u8 *old_data,
+		const u8 *new_data, u32 bytes, u64 *lsn_out);
+int ntfs_log_nonresident_value_undo(struct ntfs_log_handle *handle,
+		struct inode *vi, u64 byte_pos, const u8 *old_data, u32 bytes);
+
 /* MFT records and attributes. */
 /* On-disk payload used by SetNewAttributeSizes redo/undo records. */
 struct ntfs_new_attribute_sizes {
