@@ -289,6 +289,56 @@ static int ntfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 }
 
 
+static int ntfs_persist_volume_flags(struct ntfs_volume *vol, bool fallback)
+{
+	u64 started;
+	int err, flush_err;
+
+	err = __ntfs_write_inode(vol->vol_ino, 1);
+	if (!err && NInoDirty(NTFS_I(vol->vol_ino)))
+		err = -EAGAIN;
+	if (err)
+		ntfs_error(vol->sb, "Failed to write the volume flags (%d).",
+			   -err);
+	started = ktime_get_ns();
+	flush_err = blkdev_issue_flush(vol->sb->s_bdev);
+	if (fallback)
+		ntfs_log_account_lifecycle_fallback_flush(ktime_get_ns() - started);
+	if (flush_err)
+		ntfs_error(vol->sb, "Failed to flush the volume flags (%d).",
+			   -flush_err);
+	return err ? err : flush_err;
+}
+
+static int ntfs_finish_unjournaled(struct ntfs_volume *vol)
+{
+	int err, dirty_err;
+
+	/* Home writes must be durable before the dirty flag is cleared. */
+	err = sync_blockdev(vol->sb->s_bdev);
+	if (!err)
+		err = blkdev_issue_flush(vol->sb->s_bdev);
+	if (err) {
+		ntfs_error(vol->sb,
+			   "Failed to flush unjournaled metadata (%d).", -err);
+		return err;
+	}
+
+	err = ntfs_sync_volume_dirty_state(vol);
+	if (!err)
+		err = ntfs_persist_volume_flags(vol, false);
+	if (err) {
+		dirty_err = ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
+		if (!dirty_err)
+			dirty_err = ntfs_persist_volume_flags(vol, false);
+		if (dirty_err)
+			ntfs_error(vol->sb,
+				   "Failed to restore the volume dirty flag (%d).",
+				   -dirty_err);
+	}
+	return err;
+}
+
 static int ntfs_reconfigure(struct fs_context *fc)
 {
 	struct super_block *sb = fc->root->d_sb;
@@ -2062,6 +2112,38 @@ static void ntfs_volume_free(struct ntfs_volume *vol)
 	kfree(vol);
 }
 
+static int ntfs_commit_inode_unmount(struct ntfs_volume *vol,
+		struct inode *vi)
+{
+	int err;
+
+	if (!vi || NVolShutdown(vol))
+		return 0;
+	err = ntfs_commit_inode(vi);
+	if (err == -EAGAIN && vol->journal) {
+		err = ntfs_log_reclaim_locked(vol);
+		if (!err)
+			err = ntfs_commit_inode(vi);
+	}
+	if (err) {
+		NVolSetErrors(vol);
+		ntfs_error(vol->sb,
+			   "Failed to commit inode 0x%llx during unmount (error %d).",
+			   (unsigned long long)NTFS_I(vi)->mft_no, err);
+	}
+	return err;
+}
+
+static void ntfs_unmount_io_error(struct ntfs_volume *vol,
+		const char *operation, int err)
+{
+	if (!err)
+		return;
+	NVolSetErrors(vol);
+	ntfs_error(vol->sb, "Failed to %s during unmount (error %d).",
+		   operation, err);
+}
+
 /*
  * ntfs_put_super - called by the vfs to unmount a volume
  * @sb:		vfs superblock of volume to unmount
@@ -2069,8 +2151,10 @@ static void ntfs_volume_free(struct ntfs_volume *vol)
 static void ntfs_put_super(struct super_block *sb)
 {
 	struct ntfs_volume *vol = NTFS_SB(sb);
-
-	pr_info("Entering %s, dev %s\n", __func__, sb->s_id);
+	bool had_journal;
+	bool dirty_state_persisted = false;
+	u64 started;
+	int err;
 
 	/* A free cluster scan of a large $Bitmap must not delay unmount. */
 	NVolSetUnmounting(vol);
@@ -2080,47 +2164,54 @@ static void ntfs_put_super(struct super_block *sb)
 	 * Commit all inodes while they are still open in case some of them
 	 * cause others to be dirtied.
 	 */
-	ntfs_commit_inode(vol->vol_ino);
+	ntfs_commit_inode_unmount(vol, vol->vol_ino);
 
 	/* NTFS 3.0+ specific. */
 	if (vol->major_ver >= 3) {
 		if (vol->extend_ino)
-			ntfs_commit_inode(vol->extend_ino);
+			ntfs_commit_inode_unmount(vol, vol->extend_ino);
 		if (vol->secure_ino)
-			ntfs_commit_inode(vol->secure_ino);
+			ntfs_commit_inode_unmount(vol, vol->secure_ino);
 	}
 
-	ntfs_commit_inode(vol->root_ino);
+	ntfs_commit_inode_unmount(vol, vol->root_ino);
 
-	ntfs_commit_inode(vol->lcnbmp_ino);
-
-	/*
-	 * the GFP_NOFS scope is not needed because ntfs_commit_inode
-	 * does nothing
-	 */
-	ntfs_commit_inode(vol->mftbmp_ino);
+	ntfs_commit_inode_unmount(vol, vol->lcnbmp_ino);
+	ntfs_commit_inode_unmount(vol, vol->mftbmp_ino);
 
 	if (vol->logfile_ino)
-		ntfs_commit_inode(vol->logfile_ino);
+		ntfs_commit_inode_unmount(vol, vol->logfile_ino);
 
 	if (vol->mftmirr_ino)
-		ntfs_commit_inode(vol->mftmirr_ino);
-	ntfs_commit_inode(vol->mft_ino);
-
+		ntfs_commit_inode_unmount(vol, vol->mftmirr_ino);
+	ntfs_commit_inode_unmount(vol, vol->mft_ino);
 	/*
-	 * If a read-write mount, re-commit all affected inodes once more.
-	 * The dirty state itself is persisted at the end of ntfs_put_super(),
-	 * after the last commits and the final write_inode_now(): those can
-	 * still record errors via __ntfs_write_inode(), and the sync must
-	 * evaluate NVolErrors() with the last setter already run.
+	 * MFT record writeback owns private BIO snapshots and may unlock the
+	 * page-cache folio before those BIOs complete.  Drain the mapping before
+	 * stopping the journal so bitmap home updates cannot become visible while
+	 * a freed MFT record is still only dirty in memory.
 	 */
-	if (!sb_rdonly(sb)) {
-		if (!NVolErrors(vol)) {
-			ntfs_commit_inode(vol->root_ino);
-			if (vol->mftmirr_ino)
-				ntfs_commit_inode(vol->mftmirr_ino);
-			ntfs_commit_inode(vol->mft_ino);
-		}
+	err = filemap_write_and_wait(vol->mft_ino->i_mapping);
+	if (!NVolShutdown(vol))
+		ntfs_unmount_io_error(vol,
+				"write back the $MFT mapping before journal stop", err);
+
+	had_journal = !!vol->journal;
+	if (had_journal) {
+		err = ntfs_log_stop(vol, !NVolErrors(vol) && !NVolShutdown(vol) &&
+				   !NVolRecoveryNeeded(vol));
+		if (!NVolShutdown(vol) || err != -EROFS)
+			ntfs_unmount_io_error(vol, "stop the journal", err);
+	}
+
+	/* Journal clean-stop already collected these home writes. */
+	if (!sb_rdonly(sb) && !NVolShutdown(vol) && !NVolErrors(vol) &&
+	    !had_journal) {
+		ntfs_commit_inode_unmount(vol, vol->vol_ino);
+		ntfs_commit_inode_unmount(vol, vol->root_ino);
+		if (vol->mftmirr_ino)
+			ntfs_commit_inode_unmount(vol, vol->mftmirr_ino);
+		ntfs_commit_inode_unmount(vol, vol->mft_ino);
 	}
 
 	/* NTFS 3.0+ specific clean up. */
@@ -2149,75 +2240,80 @@ static void ntfs_put_super(struct super_block *sb)
 		vol->logfile_ino = NULL;
 	}
 	if (vol->mftmirr_ino) {
-		/* Re-commit the mft mirror and mft just in case. */
-		ntfs_commit_inode(vol->mftmirr_ino);
-		ntfs_commit_inode(vol->mft_ino);
+		/* Keep the mirror available for the final volume-flag write. */
+		ntfs_commit_inode_unmount(vol, vol->mftmirr_ino);
+		ntfs_commit_inode_unmount(vol, vol->mft_ino);
 	}
 	/*
 	 * We should have no dirty inodes left, due to
 	 * mft.c::ntfs_mft_writepage() cleaning all the dirty pages as
 	 * the underlying mft records are written out and cleaned.
 	 */
-	ntfs_commit_inode(vol->mft_ino);
-	write_inode_now(vol->mft_ino, 1);
+	ntfs_commit_inode_unmount(vol, vol->mft_ino);
+	if (!NVolShutdown(vol)) {
+		err = write_inode_now(vol->mft_ino, 1);
+		ntfs_unmount_io_error(vol, "write back the $MFT inode", err);
+	}
+	err = filemap_write_and_wait(vol->mft_ino->i_mapping);
+	if (!NVolShutdown(vol))
+		ntfs_unmount_io_error(vol, "write back the final $MFT mapping", err);
+	started = ktime_get_ns();
+	if (!sb_rdonly(sb) && !NVolShutdown(vol) && !NVolErrors(vol) &&
+	    !had_journal && !NVolRecoveryNeeded(vol))
+		err = ntfs_finish_unjournaled(vol);
+	else
+		err = blkdev_issue_flush(sb->s_bdev);
+	ntfs_log_account_unmount_final_flush(ktime_get_ns() - started);
+	ntfs_unmount_io_error(vol, "flush the block device", err);
 
 	/*
-	 * If a read-write mount, persist the error state in the volume flags:
-	 * mark the volume clean if no volume errors have occurred, and make
-	 * sure VOLUME_IS_DIRTY is on disk if any have, so chkdsk runs on the
-	 * next mount.
+	 * The journal clean-stop precedes final inode eviction.  If any late
+	 * commit or flush failed, restore and persist the volume dirty flag while
+	 * the volume and MFT inodes are still available.
 	 */
-	if (!sb_rdonly(sb)) {
-		if (ntfs_sync_volume_dirty_state(vol)) {
-			ntfs_warning(sb,
-				"Failed to sync dirty bit in volume information flags.  Run chkdsk.");
+	if (!sb_rdonly(sb) && NVolErrors(vol) && !NVolShutdown(vol) &&
+	    !NVolHibernated(vol)) {
+		err = ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
+		if (err) {
+			ntfs_unmount_io_error(vol,
+					"restore the volume dirty flag", err);
 		} else {
-			/*
-			 * __ntfs_write_inode(), not the void
-			 * ntfs_commit_inode() wrapper: the error can only
-			 * be warned about here.  The mirror inode is only
-			 * released below: writing the $Volume record (mft
-			 * record number 3, below vol->mftmirr_size) mirrors
-			 * it through ntfs_sync_mft_mirror(), which fails
-			 * with -EIO once vol->mftmirr_ino is gone.
-			 */
-			if (__ntfs_write_inode(vol->vol_ino, 1)) {
-				ntfs_warning(sb,
-					"Failed to commit volume information flags.  Run chkdsk.");
-			} else if (NInoDirty(NTFS_I(vol->vol_ino))) {
-				ntfs_warning(sb,
-					"Volume information flags remain dirty after commit.  Run chkdsk.");
-			} else if (NVolErrors(vol)) {
-				/*
-				 * Only warn once the commit has succeeded,
-				 * or this could contradict a failure
-				 * reported above.
-				 */
-				ntfs_warning(sb,
-					"Volume has errors.  Leaving volume marked dirty.  Run chkdsk.");
-			}
+			int commit_err;
+			int mapping_err;
+			int flush_err;
+
+			commit_err = ntfs_commit_inode_unmount(vol,
+					vol->vol_ino);
+			mapping_err = filemap_write_and_wait(
+					vol->mft_ino->i_mapping);
+			ntfs_unmount_io_error(vol,
+					"write back the dirty volume flag",
+					mapping_err);
+			started = ktime_get_ns();
+			flush_err = blkdev_issue_flush(sb->s_bdev);
+			ntfs_log_account_unmount_final_flush(
+					ktime_get_ns() - started);
+			ntfs_unmount_io_error(vol,
+					"flush the dirty volume flag", flush_err);
+			dirty_state_persisted = !commit_err && !mapping_err &&
+					!flush_err;
 		}
+		if (dirty_state_persisted)
+			ntfs_warning(sb,
+				"Volume has errors.  Leaving volume marked dirty.  Run chkdsk.");
+		else
+			ntfs_error(sb,
+				"Volume has errors and the dirty flag could not be confirmed on disk.  Run chkdsk.");
 	}
 
-	/*
-	 * Release $Volume while the mft inode is still available: if the
-	 * commit above failed before it could clear the dirty flag,
-	 * ntfs_evict_big_inode() commits the inode again on its way out,
-	 * and __ntfs_write_inode() needs vol->mft_ino to look up the
-	 * runlist of the record to write.
-	 */
 	iput(vol->vol_ino);
 	vol->vol_ino = NULL;
-
 	if (vol->mftmirr_ino) {
 		iput(vol->mftmirr_ino);
 		vol->mftmirr_ino = NULL;
 	}
-
 	iput(vol->mft_ino);
 	vol->mft_ino = NULL;
-	blkdev_issue_flush(sb->s_bdev);
-
 	ntfs_volume_free(vol);
 }
 
