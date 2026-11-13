@@ -25,6 +25,11 @@ int ntfs_ea_set_wsl_inode(struct inode *inode, dev_t rdev, __le16 *ea_size,
 		unsigned int flags);
 int ntfs_ea_get_linuxflags(struct inode *inode);
 int ntfs_ea_set_linuxflags(struct inode *inode, u32 linuxflags);
+int ntfs_ea_set_wsl_inode_journaled(struct inode *inode, dev_t rdev,
+		__le16 *ea_size, unsigned int flags);
+int ntfs_ea_add_wsl_transacted(struct ntfs_log_handle *handle,
+		struct inode *inode, dev_t rdev, __le16 *ea_size,
+		unsigned int flags);
 ssize_t ntfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
 
 #ifdef CONFIG_NTFS_FS_POSIX_ACL

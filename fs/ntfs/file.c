@@ -253,9 +253,7 @@ int ntfs_fileattr_set(const struct mnt_idmap *idmap, struct dentry *dentry,
 		linuxflags |= NTFS_LINUXFLAGS_NOATIME;
 	}
 
-	mutex_lock(&ni->mrec_lock);
 	err = ntfs_ea_set_linuxflags(vi, linuxflags);
-	mutex_unlock(&ni->mrec_lock);
 	if (err)
 		return err;
 
@@ -541,6 +539,8 @@ int ntfs_setattr(const struct mnt_idmap *idmap, struct dentry *dentry,
 
 	if (NVolShutdown(vol))
 		return -EIO;
+	if (NInoRetired(ni))
+		return -ESTALE;
 
 	err = setattr_prepare(idmap, dentry, attr);
 	if (err)
@@ -591,12 +591,16 @@ int ntfs_setattr(const struct mnt_idmap *idmap, struct dentry *dentry,
 		else
 			vi->i_mode &= ~vol->fmask;
 
-		mutex_lock(&ni->mrec_lock);
-		err = ntfs_ea_set_wsl_inode(vi, 0, NULL, flags);
-		mutex_unlock(&ni->mrec_lock);
+		if (vol->journal) {
+			err = ntfs_ea_set_wsl_inode_journaled(vi, 0, NULL,
+					flags);
+		} else {
+			mutex_lock(&ni->mrec_lock);
+			err = ntfs_ea_set_wsl_inode(vi, 0, NULL, flags);
+			mutex_unlock(&ni->mrec_lock);
+		}
 		if (err)
 			goto out;
-
 	}
 
 	mark_inode_dirty(vi);
