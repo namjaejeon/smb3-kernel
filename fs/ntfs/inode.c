@@ -138,6 +138,8 @@ static int ntfs_init_locked_inode(struct inode *vi, void *data)
 	ni->name_len = na->name_len;
 	ni->folio = NULL;
 	atomic_set(&ni->count, 1);
+	ni->nr_extents = 0;
+	ni->ext.base_ntfs_ino = NULL;
 
 	/* If initializing a normal inode, we are done. */
 	if (likely(na->type == AT_UNUSED))
