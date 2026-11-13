@@ -5263,6 +5263,12 @@ int ntfs_attr_expand_locked(struct ntfs_inode *ni, const s64 newsize,
 		return 0;
 	}
 
+	if ((newsize > ni->data_size &&
+	     newsize > S64_MAX - ni->vol->cluster_size_mask) ||
+	    (prealloc_size > ni->allocated_size &&
+	     prealloc_size > S64_MAX - ni->vol->cluster_size_mask))
+		return -EFBIG;
+
 	/*
 	 * Encrypted attributes are not supported. We return access denied,
 	 * which is what Windows NT4 does, too.
