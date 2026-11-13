@@ -3619,11 +3619,21 @@ int ntfs_extend_delalloc_vfs(struct inode *vi, loff_t new_size)
  *
  * Return 0 on success or -errno on error.
  */
-static int ntfs_inode_sync_standard_information(struct inode *vi, struct mft_record *m)
+static int ntfs_inode_sync_standard_information(
+		struct ntfs_log_handle *handle, struct inode *vi,
+		struct mft_record *m, bool *changed)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_attr_search_ctx *ctx;
 	struct standard_information *si;
+	struct standard_information *disk_si;
+	struct standard_information new_si = { };
+	/* Only the common v1/v3 prefix is changed here. */
+	const u16 si_bytes = offsetof(struct standard_information, ver);
+	ptrdiff_t record_pos;
+	u64 operation_lsn;
+	u16 attr_off;
+	u16 record_off;
 	__le64 nt;
 	int err = 0;
 	bool modified = false;
@@ -3638,8 +3648,17 @@ static int ntfs_inode_sync_standard_information(struct inode *vi, struct mft_rec
 		ntfs_attr_put_search_ctx(ctx);
 		return err;
 	}
-	si = (struct standard_information *)((u8 *)ctx->attr +
-			le16_to_cpu(ctx->attr->data.resident.value_offset));
+	attr_off = le16_to_cpu(ctx->attr->data.resident.value_offset);
+	if (ctx->attr->non_resident ||
+	    attr_off > le32_to_cpu(ctx->attr->length) ||
+	    si_bytes > le32_to_cpu(ctx->attr->length) - attr_off ||
+	    le32_to_cpu(ctx->attr->data.resident.value_length) < si_bytes) {
+		err = -EIO;
+		goto out;
+	}
+	disk_si = (struct standard_information *)((u8 *)ctx->attr + attr_off);
+	memcpy(&new_si, disk_si, si_bytes);
+	si = &new_si;
 	if (si->file_attributes != ni->flags) {
 		si->file_attributes = ni->flags;
 		modified = true;
@@ -3683,6 +3702,11 @@ static int ntfs_inode_sync_standard_information(struct inode *vi, struct mft_rec
 		modified = true;
 	}
 
+	if (changed) {
+		*changed = modified;
+		goto out;
+	}
+
 	/*
 	 * If we just modified the standard information attribute we need to
 	 * mark the mft record it is in dirty.  We do this manually so that
@@ -3699,24 +3723,69 @@ static int ntfs_inode_sync_standard_information(struct inode *vi, struct mft_rec
 	 * record will be cleaned and written out to disk below, i.e. before
 	 * this function returns.
 	 */
-	if (modified)
+	if (modified && handle) {
+		record_pos = (u8 *)ctx->attr - (u8 *)ctx->mrec;
+		attr_off = le16_to_cpu(ctx->attr->data.resident.value_offset);
+		if (record_pos < 0 || record_pos > U16_MAX ||
+		    attr_off > U16_MAX - si_bytes) {
+			err = -EIO;
+			goto out;
+		}
+		record_off = record_pos;
+		err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino,
+				ctx->mrec);
+		if (err)
+			goto out;
+		err = ntfs_log_mft_resident_update(handle,
+				ctx->ntfs_ino->mft_no, record_off, attr_off,
+				disk_si, si_bytes, si, si_bytes,
+				&operation_lsn);
+		if (err)
+			goto out;
+		ctx->mrec->lsn = cpu_to_le64(operation_lsn);
+	}
+	if (modified) {
+		memcpy(disk_si, si, si_bytes);
 		NInoSetDirty(ctx->ntfs_ino);
+	}
+out:
 	ntfs_attr_put_search_ctx(ctx);
 
 	return err;
 }
 
-int ntfs_inode_sync_filename(struct ntfs_inode *ni)
+/*
+ * ntfs_inode_sync_filename - update FILE_NAME attributes
+ * @ni:	ntfs inode to update FILE_NAME attributes
+ *
+ * Update all FILE_NAME attributes for inode @ni in the index.
+ *
+ * Return 0 on success or error.
+ */
+static int __ntfs_inode_sync_filename(struct ntfs_log_handle *parent,
+		struct ntfs_log_handle **handlep, unsigned int link_credits,
+		struct ntfs_inode *ni)
 {
+	struct ntfs_log_handle *handle = parent ? *handlep : NULL;
 	struct inode *index_vi;
 	struct super_block *sb = VFS_I(ni)->i_sb;
 	struct ntfs_attr_search_ctx *ctx = NULL;
-	struct ntfs_index_context *ictx;
+	struct ntfs_index_context *ictx = NULL;
 	struct ntfs_inode *index_ni;
+	struct index_entry *new_ie = NULL;
 	struct file_name_attr *fn;
 	struct file_name_attr *fnx;
+	struct file_name_attr *new_fn = NULL;
 	struct reparse_point *rpp;
+	ptrdiff_t record_pos;
+	u64 operation_lsn;
+	u32 attr_len;
+	u32 fn_len;
+	u16 entry_len;
+	u16 record_off;
+	u16 value_off;
 	__le32 reparse_tag;
+	int abort_err;
 	int err = 0;
 	unsigned long flags;
 
@@ -3739,7 +3808,8 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 	}
 
 	/* Walk through all FILE_NAME attributes and update them. */
-	while (!(err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, 0, 0, NULL, 0, ctx))) {
+	while (!(err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, 0, 0, NULL, 0,
+			ctx))) {
 		fn = (struct file_name_attr *)((u8 *)ctx->attr +
 				le16_to_cpu(ctx->attr->data.resident.value_offset));
 		if (MREF_LE(fn->parent_directory) == ni->mft_no)
@@ -3749,11 +3819,26 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 		if (IS_ERR(index_vi)) {
 			ntfs_error(sb, "Failed to open inode %lld with index",
 					(long long)MREF_LE(fn->parent_directory));
+			if (parent) {
+				err = PTR_ERR(index_vi);
+				goto out;
+			}
 			continue;
 		}
 
 		index_ni = NTFS_I(index_vi);
 
+		if (parent && !handle) {
+			handle = ntfs_log_begin_independent_writeback(parent,
+					link_credits);
+			if (IS_ERR(handle)) {
+				err = PTR_ERR(handle);
+				handle = NULL;
+				iput(index_vi);
+				goto out;
+			}
+			*handlep = handle;
+		}
 		mutex_lock_nested(&index_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
 		if (NInoBeingDeleted(ni)) {
 			mutex_unlock(&index_ni->mrec_lock);
@@ -3765,34 +3850,68 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 		if (!ictx) {
 			ntfs_error(sb, "Failed to get index ctx, inode %llu",
 					index_ni->mft_no);
-			mutex_unlock(&index_ni->mrec_lock);
-			iput(index_vi);
-			continue;
+			err = -ENOMEM;
+			goto out_link;
 		}
 
 		err = ntfs_index_lookup(fn, sizeof(struct file_name_attr), ictx);
 		if (err) {
 			ntfs_debug("Index lookup failed, inode %llu",
 					index_ni->mft_no);
-			ntfs_index_ctx_put(ictx);
-			mutex_unlock(&index_ni->mrec_lock);
-			iput(index_vi);
-			continue;
+			goto out_link;
+		}
+		if (handle) {
+			attr_len = le32_to_cpu(ctx->attr->length);
+			value_off = le16_to_cpu(
+					ctx->attr->data.resident.value_offset);
+			fn_len = le32_to_cpu(
+					ctx->attr->data.resident.value_length);
+			record_pos = (u8 *)ctx->attr - (u8 *)ctx->mrec;
+			entry_len = le16_to_cpu(ictx->entry->length);
+			if (ctx->attr->non_resident ||
+			    record_pos < 0 || record_pos > U16_MAX ||
+			    value_off > attr_len || fn_len > attr_len - value_off ||
+			    fn_len < sizeof(*fn) || fn_len > U16_MAX ||
+			    fn->file_name_length >
+				(fn_len - sizeof(*fn)) / sizeof(__le16) ||
+			    entry_len < sizeof(struct index_entry_header) ||
+			    le16_to_cpu(ictx->entry->key_length) >
+				entry_len - sizeof(struct index_entry_header)) {
+				err = -EIO;
+				goto out_link;
+			}
+			record_off = record_pos;
+			new_ie = ntfs_inode_kvmemdup(ictx->entry, entry_len,
+					GFP_NOFS);
+			new_fn = kmemdup(fn, fn_len, GFP_NOFS);
+			if (!new_ie || !new_fn) {
+				err = -ENOMEM;
+				goto out_link;
+			}
+			fnx = &new_ie->key.file_name;
+			fn = new_fn;
+		} else {
+			fnx = (struct file_name_attr *)ictx->data;
 		}
 		/* Update flags and file size. */
-		fnx = (struct file_name_attr *)ictx->data;
 		fnx->file_attributes =
 			(fnx->file_attributes & ~FILE_ATTR_VALID_FLAGS) |
 			(ni->flags & FILE_ATTR_VALID_FLAGS);
-		if (ctx->mrec->flags & MFT_RECORD_IS_DIRECTORY)
+		fn->file_attributes =
+			(fn->file_attributes & ~FILE_ATTR_VALID_FLAGS) |
+			(ni->flags & FILE_ATTR_VALID_FLAGS);
+		/* Extent records do not carry the base directory flag. */
+		if ((ctx->base_mrec ? ctx->base_mrec : ctx->mrec)->flags &
+		    MFT_RECORD_IS_DIRECTORY) {
 			fnx->data_size = fnx->allocated_size = 0;
-		else {
+			fn->data_size = fn->allocated_size = 0;
+		} else {
 			read_lock_irqsave(&ni->size_lock, flags);
 			if (NInoSparse(ni) || NInoCompressed(ni))
 				fnx->allocated_size = cpu_to_le64(ni->itype.compressed.size);
 			else
 				fnx->allocated_size = cpu_to_le64(ni->allocated_size);
-			fnx->data_size = cpu_to_le64(ni->data_size);
+			fnx->data_size = cpu_to_le64(ntfs_inode_recorded_data_size(ni));
 
 			/*
 			 * The file name record has also to be fixed if some
@@ -3810,12 +3929,58 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 		fnx->last_data_change_time = fn->last_data_change_time;
 		fnx->last_mft_change_time = fn->last_mft_change_time;
 		fnx->last_access_time = fn->last_access_time;
-		ntfs_index_entry_mark_dirty(ictx);
-		ntfs_icx_ib_sync_write(ictx);
-		NInoSetDirty(ctx->ntfs_ino);
-		ntfs_index_ctx_put(ictx);
+		if (handle) {
+			if (memcmp(ictx->entry, new_ie, entry_len)) {
+				err = ntfs_index_entry_update_transacted(handle, ictx,
+						new_ie);
+				if (err)
+					goto out_link;
+			}
+			if (!memcmp((u8 *)ctx->attr + value_off, new_fn, fn_len))
+				goto out_link;
+			err = ntfs_attr_mft_register_home_undo(handle,
+					ctx->ntfs_ino, ctx->mrec);
+			if (err)
+				goto out_link;
+			err = ntfs_log_mft_resident_update(handle,
+					ctx->ntfs_ino->mft_no, record_off,
+					value_off, (u8 *)ctx->attr + value_off,
+					fn_len, new_fn, fn_len, &operation_lsn);
+			if (err)
+				goto out_link;
+			memcpy((u8 *)ctx->attr + value_off, new_fn, fn_len);
+			ctx->mrec->lsn = cpu_to_le64(operation_lsn);
+			NInoSetDirty(ctx->ntfs_ino);
+		} else {
+			ntfs_index_entry_mark_dirty(ictx);
+			ntfs_icx_ib_sync_write(ictx);
+			NInoSetDirty(ctx->ntfs_ino);
+		}
+out_link:
+		kvfree(new_ie);
+		new_ie = NULL;
+		kfree(new_fn);
+		new_fn = NULL;
+		if (ictx) {
+			ntfs_index_ctx_put(ictx);
+			ictx = NULL;
+		}
+		/* The index before-image must not outlive its parent lock. */
+		if (parent) {
+			if (err) {
+				abort_err = ntfs_log_abort(handle);
+				if (abort_err)
+					err = abort_err;
+			} else {
+				err = ntfs_log_commit(handle);
+			}
+			handle = NULL;
+			*handlep = NULL;
+		}
 		mutex_unlock(&index_ni->mrec_lock);
 		iput(index_vi);
+		if (err && parent)
+			goto out;
 	}
 	/* Check for real error occurred. */
 	if (err != -ENOENT) {
@@ -3824,8 +3989,205 @@ int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 	} else
 		err = 0;
 
+out:
+	kvfree(new_ie);
+	kfree(new_fn);
 	ntfs_attr_put_search_ctx(ctx);
 	return err;
+}
+
+int ntfs_inode_sync_filename(struct ntfs_inode *ni)
+{
+	return __ntfs_inode_sync_filename(NULL, NULL, 0, ni);
+}
+
+static int ntfs_inode_filename_log_credits(struct ntfs_inode *ni,
+		int *per_link_out)
+{
+	struct ntfs_volume *vol = ni->vol;
+	unsigned int links = max_t(unsigned int, VFS_I(ni)->i_nlink, 1);
+	int child_credits;
+	int index_credits;
+	int root_credits;
+	int per_link;
+	int credits;
+
+	/* A link can carry separate DOS and Win32 FILE_NAME attributes. */
+	if (check_mul_overflow(links, 2U, &links))
+		return -EOVERFLOW;
+	if (vol->mft_record_size > U16_MAX)
+		return -E2BIG;
+	child_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, vol->mft_record_size);
+	if (child_credits < 0)
+		return child_credits;
+	root_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, vol->mft_record_size);
+	if (root_credits < 0)
+		return root_credits;
+	index_credits = ntfs_log_index_allocation_update_credits(vol,
+			vol->index_record_size);
+	if (index_credits < 0)
+		return index_credits;
+	if (check_add_overflow(child_credits,
+			max(root_credits, index_credits), &per_link) ||
+	    check_mul_overflow(per_link, links, &credits))
+		return -EOVERFLOW;
+	*per_link_out = per_link;
+	return credits;
+}
+
+/* Journal inode metadata, serializing each filename update with its parent. */
+static int ntfs_inode_journal_metadata(struct inode *vi,
+		struct ntfs_log **deferred_log)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_log_handle *parent = NULL;
+	struct ntfs_log_handle *handle;
+	unsigned int credits;
+	unsigned int first_credits;
+	int standard_credits;
+	int filename_credits = 0;
+	int link_credits = 0;
+	int abort_err;
+	int err;
+	bool filename_dirty, changed;
+
+	*deferred_log = NULL;
+	if (!ni->vol->journal)
+		return 0;
+
+	/*
+	 * Serialize the dirty check and transaction so concurrent fsyncs of
+	 * this inode do not reserve space for the same metadata update.
+	 * Writeback transactions defer reclamation while this lock is held.
+	 */
+	mutex_lock(&ni->mrec_writeback_lock);
+	if (NInoRetired(ni)) {
+		err = 0;
+		goto out;
+	}
+	filename_dirty = (vi->i_sb->s_flags & SB_ACTIVE) &&
+			 NInoTestClearFileNameDirty(ni);
+	if (!filename_dirty) {
+		mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+		err = ntfs_inode_sync_standard_information(NULL, vi, NULL,
+				&changed);
+		mutex_unlock(&ni->mrec_lock);
+		if (err || !changed)
+			goto out;
+	}
+
+	standard_credits = ntfs_log_mft_attribute_credits(ni->vol,
+			sizeof(struct standard_information),
+			sizeof(struct standard_information));
+	if (standard_credits < 0) {
+		err = standard_credits;
+		goto out;
+	}
+	credits = standard_credits;
+	first_credits = credits;
+	if (filename_dirty) {
+		filename_credits = ntfs_inode_filename_log_credits(ni,
+				&link_credits);
+		if (filename_credits < 0) {
+			err = filename_credits;
+			goto out;
+		}
+		if (check_add_overflow(credits, (unsigned int)filename_credits,
+				&credits) ||
+		    check_add_overflow(first_credits, (unsigned int)link_credits,
+				&first_credits)) {
+			err = -EOVERFLOW;
+			goto out;
+		}
+	}
+	handle = ntfs_log_begin_inode_writeback(ni->vol, credits, deferred_log);
+	if (IS_ERR(handle)) {
+		err = PTR_ERR(handle);
+		goto out;
+	}
+	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+	if (filename_dirty) {
+		parent = handle;
+		handle = ntfs_log_begin_independent_writeback(parent,
+				first_credits);
+		if (IS_ERR(handle)) {
+			err = PTR_ERR(handle);
+			handle = NULL;
+			goto finish;
+		}
+	}
+	err = ntfs_inode_sync_standard_information(handle, vi, NULL, NULL);
+	if (!err && filename_dirty)
+		err = __ntfs_inode_sync_filename(parent, &handle, link_credits,
+				ni);
+finish:
+	/* Keep the MFT before-images and attribute offsets stable until finish. */
+	if (handle) {
+		if (err) {
+			abort_err = ntfs_log_abort(handle);
+			if (abort_err)
+				err = abort_err;
+		} else {
+			err = ntfs_log_commit(handle);
+		}
+	}
+	if (parent) {
+		if (err) {
+			abort_err = ntfs_log_abort(parent);
+			if (abort_err)
+				err = abort_err;
+		} else {
+			err = ntfs_log_commit(parent);
+		}
+	}
+	mutex_unlock(&ni->mrec_lock);
+out:
+	if (err && filename_dirty)
+		NInoSetFileNameDirty(ni);
+	mutex_unlock(&ni->mrec_writeback_lock);
+	return err;
+}
+
+/*
+ * ntfs_inode_file_attributes_synced - check $STANDARD_INFORMATION flags
+ * @vi:	base inode
+ *
+ * fdatasync may leave timestamps to later inode writeback, but not file
+ * attribute flags such as FILE_ATTR_SPARSE_FILE that describe the data.
+ *
+ * Return true if the on-record flags match the in-memory flags.
+ */
+bool ntfs_inode_file_attributes_synced(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_attr_search_ctx *ctx;
+	struct standard_information *si;
+	bool synced = false;
+	u16 value_off;
+
+	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (IS_ERR(ctx))
+		goto out;
+	if (ntfs_attr_lookup(AT_STANDARD_INFORMATION, NULL, 0, CASE_SENSITIVE,
+			0, NULL, 0, ctx) || ctx->attr->non_resident)
+		goto put;
+	value_off = le16_to_cpu(ctx->attr->data.resident.value_offset);
+	if (value_off > le32_to_cpu(ctx->attr->length) ||
+	    le32_to_cpu(ctx->attr->length) - value_off <
+	    offsetof(struct standard_information, ver) ||
+	    le32_to_cpu(ctx->attr->data.resident.value_length) <
+	    offsetof(struct standard_information, ver))
+		goto put;
+	si = (struct standard_information *)((u8 *)ctx->attr + value_off);
+	synced = si->file_attributes == ni->flags;
+put:
+	ntfs_attr_put_search_ctx(ctx);
+out:
+	mutex_unlock(&ni->mrec_lock);
+	return synced;
 }
 
 int ntfs_get_block_mft_record(struct ntfs_inode *mft_ni, struct ntfs_inode *ni)
@@ -3875,6 +4237,19 @@ int ntfs_get_block_mft_record(struct ntfs_inode *mft_ni, struct ntfs_inode *ni)
  *
  * Return 0 on success and -errno on error.
  */
+/* Keep the journal history of MFT records whose home write was deferred. */
+static void ntfs_inode_note_home_deferred(struct ntfs_inode *ni)
+{
+	int i;
+
+	ntfs_log_note_mft_deferred(ni->vol, ni->mft_no);
+	mutex_lock(&ni->extent_lock);
+	for (i = 0; i < ni->nr_extents; i++)
+		ntfs_log_note_mft_deferred(ni->vol,
+				ni->ext.extent_ntfs_inos[i]->mft_no);
+	mutex_unlock(&ni->extent_lock);
+}
+
 int __ntfs_write_inode(struct inode *vi, int sync)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
@@ -3882,6 +4257,8 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 	struct mft_record *m;
 	int err = 0;
 	bool need_iput = false;
+	struct ntfs_log *deferred_log = NULL;
+	bool home_deferred = false;
 
 	ntfs_debug("Entering for %sinode 0x%llx.", NInoAttr(ni) ? "attr " : "",
 			ni->mft_no);
@@ -3907,6 +4284,20 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 		ntfs_debug("Done.");
 		return 0;
 	}
+	if (NInoRetired(ni)) {
+		NInoClearDirty(ni);
+		return 0;
+	}
+	err = ntfs_inode_journal_metadata(vi, &deferred_log);
+	if (err) {
+		if (!deferred_log)
+			goto err_out;
+		/*
+		 * Admission failed before changing the MFT record.  Its existing
+		 * journaled image can still be written home to make reclaim progress.
+		 */
+		err = 0;
+	}
 
 	/* Failed creations retain I_CREATING after discard_new_inode(). */
 	if (inode_state_read_once(vi) & I_CREATING)
@@ -3917,6 +4308,15 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 		need_iput = true;
 
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+	if (NInoRetired(ni)) {
+		NInoClearDirty(ni);
+		mutex_unlock(&ni->mrec_lock);
+		if (deferred_log)
+			ntfs_log_end_inode_writeback(deferred_log, false);
+		if (need_iput)
+			iput(vi);
+		return 0;
+	}
 	/* Map, pin, and lock the mft record belonging to the inode. */
 	m = map_mft_record(ni);
 	if (IS_ERR(m)) {
@@ -3926,6 +4326,14 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 	}
 
 	if (NInoNonResident(ni) && NInoRunlistDirty(ni)) {
+		if (ni->vol->journal) {
+			ntfs_error(vi->i_sb,
+				"Refusing an unjournaled mapping-pairs write for inode 0x%llx.",
+				ni->mft_no);
+			NVolSetErrors(ni->vol);
+			err = -EIO;
+			goto unm_err_out;
+		}
 		down_write(&ni->runlist.lock);
 		err = ntfs_attr_update_mapping_pairs_locked(ni, 0, ni);
 		if (!err)
@@ -3935,7 +4343,8 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 			goto unm_err_out;
 	}
 
-	err = ntfs_inode_sync_standard_information(vi, m);
+	err = ni->vol->journal ? 0 :
+		ntfs_inode_sync_standard_information(NULL, vi, m, NULL);
 	if (err)
 		goto unm_err_out;
 
@@ -3947,7 +4356,8 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 	 * from umount fails because of a disk unplug and etc.
 	 * the absent of SB_ACTIVE means umounting.
 	 */
-	if ((vi->i_sb->s_flags & SB_ACTIVE) && NInoTestClearFileNameDirty(ni))
+	if (!ni->vol->journal && (vi->i_sb->s_flags & SB_ACTIVE) &&
+	    NInoTestClearFileNameDirty(ni))
 		ntfs_inode_sync_filename(ni);
 
 	/* Now the access times are updated, write the base mft record. */
@@ -3961,6 +4371,8 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 		err = write_mft_record(ni, m, sync);
 		if (err)
 			ntfs_error(vi->i_sb, "write_mft_record failed, err : %d\n", err);
+		if (deferred_log && NInoDirty(ni))
+			home_deferred = true;
 	}
 	unmap_mft_record(ni);
 
@@ -3971,12 +4383,14 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 		int i;
 
 		for (i = 0; i < ni->nr_extents; i++) {
-			err = ntfs_get_block_mft_record(mft_ni,
+			int ret = ntfs_get_block_mft_record(mft_ni,
 						   ni->ext.extent_ntfs_inos[i]);
-			if (err) {
+			if (ret) {
 				mutex_unlock(&ni->extent_lock);
 				up_read(&mft_ni->runlist.lock);
 				mutex_unlock(&ni->mrec_lock);
+				if (!err || err == -ENOMEM || err == -EAGAIN)
+					err = ret;
 				goto err_out;
 			}
 		}
@@ -4002,17 +4416,19 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 				tm = map_mft_record(tni);
 				if (IS_ERR(tm)) {
 					mutex_unlock(&tni->mrec_lock);
-					if (!err || err == -ENOMEM)
+					if (!err || err == -ENOMEM || err == -EAGAIN)
 						err = PTR_ERR(tm);
 					continue;
 				}
 
 				ret = write_mft_record(tni, tm, sync);
+				if (deferred_log && NInoDirty(tni))
+					home_deferred = true;
 				unmap_mft_record(tni);
 				mutex_unlock(&tni->mrec_lock);
 
 				if (unlikely(ret)) {
-					if (!err || err == -ENOMEM)
+					if (!err || err == -ENOMEM || err == -EAGAIN)
 						err = ret;
 				}
 			}
@@ -4023,6 +4439,15 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 
 	if (unlikely(err))
 		goto err_out;
+	if (deferred_log) {
+		__mark_mft_record_dirty(ni);
+		if (home_deferred)
+			ntfs_inode_note_home_deferred(ni);
+		ntfs_log_end_inode_writeback(deferred_log, home_deferred);
+		if (need_iput)
+			iput(vi);
+		return -EAGAIN;
+	}
 	if (need_iput)
 		iput(vi);
 	ntfs_debug("Done.");
@@ -4031,11 +4456,19 @@ unm_err_out:
 	unmap_mft_record(ni);
 	mutex_unlock(&ni->mrec_lock);
 err_out:
-	if (err == -ENOMEM)
-		mark_inode_dirty(vi);
-	else {
+	/* Requeue the VFS inode even when its private MFT record stayed dirty. */
+	if (err == -ENOMEM || err == -EAGAIN) {
+		__mark_mft_record_dirty(ni);
+		ntfs_inode_note_home_deferred(ni);
+		if (deferred_log)
+			ntfs_log_end_inode_writeback(deferred_log, true);
+		else
+			ntfs_log_inode_writeback_deferred(ni->vol);
+	} else {
 		ntfs_error(vi->i_sb, "Failed (error %i):  Run chkdsk.", -err);
 		NVolSetErrors(ni->vol);
+		if (deferred_log)
+			ntfs_log_end_inode_writeback(deferred_log, true);
 	}
 	if (need_iput)
 		iput(vi);
