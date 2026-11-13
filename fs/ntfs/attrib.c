@@ -1929,7 +1929,14 @@ int ntfs_attr_record_resize(struct mft_record *m, struct attr_record *a, u32 new
 		if (new_muse > le32_to_cpu(m->bytes_allocated))
 			return -ENOSPC;
 
-		if (a->type == AT_INDEX_ROOT && new_size > attr_size &&
+		/*
+		 * The base record needs to retain room for the attributes used to
+		 * reparent an index root.  An extent record has no such
+		 * requirement. Applying this rule there can refuse a root that
+		 * otherwise fits in the record after it was moved out of the base.
+		 */
+		if (!le64_to_cpu(m->base_mft_record) &&
+			a->type == AT_INDEX_ROOT && new_size > attr_size &&
 			new_muse + 120 > alloc_size && old_size + 120 <= alloc_size) {
 			ntfs_debug("Too big struct index_root (%u > %u)\n",
 					new_muse, alloc_size);
