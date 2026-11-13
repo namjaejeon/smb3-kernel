@@ -281,10 +281,190 @@ static inline u32 ntfs_redo_index_io_bytes(const struct ntfs_redo_open_attr *ent
 }
 
 /*
+ * Read an INDEX_ALLOCATION buffer, validate its bounds, and undo MST fixups so
+ * mutation helpers can treat it like an in-memory INDX record.
+ */
+static int ntfs_redo_load_index_block(struct ntfs_volume *vol,
+		const struct ntfs_redo_open_attr *entry,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn,
+		u8 **buffer, u32 *bytes)
+{
+	u64 covered_bytes;
+	u32 io_bytes;
+	u16 record_off;
+	int err;
+
+	if (!entry || entry->type != AT_INDEX_ALLOCATION || !entry->bytes_per_index ||
+	    !buffer || !bytes)
+		return -EINVAL;
+
+	record_off = le16_to_cpu(lrh->record_off);
+	covered_bytes = ntfs_redo_stream_covered_bytes(vol, lrh);
+	io_bytes = ntfs_redo_index_io_bytes(entry, record_off);
+	if (!covered_bytes || io_bytes > covered_bytes)
+		return -EINVAL;
+
+	*buffer = kmalloc(io_bytes, GFP_NOFS);
+	if (!*buffer)
+		return -ENOMEM;
+
+	err = ntfs_redo_rw_lcns(vol, entry, lrh, 0, *buffer, io_bytes, false);
+	if (err)
+		goto out_free;
+
+	/* Replay mutates the de-fixed view, so convert the on-disk sector tails first. */
+	if (post_read_mst_fixup((struct ntfs_record *)(*buffer + record_off),
+		    entry->bytes_per_index) ||
+	    !ntfs_is_indx_recordp((__le32 *)(*buffer + record_off)) ||
+	    ntfs_is_baad_recordp((__le32 *)(*buffer + record_off))) {
+		err = -EINVAL;
+		goto out_free;
+	}
+
+	if (replay_lsn && replay_lsn <= le64_to_cpu(
+		    ((struct index_block *)(*buffer + record_off))->lsn) &&
+	    le64_to_cpu(((struct index_block *)(*buffer + record_off))->lsn) <=
+		    entry->env->layout.current_lsn) {
+		err = -EALREADY;
+		goto out_free;
+	}
+	if (replay_lsn)
+		((struct index_block *)(*buffer + record_off))->lsn =
+			cpu_to_le64(replay_lsn);
+
+	*bytes = io_bytes;
+	return 0;
+
+out_free:
+	kfree(*buffer);
+	*buffer = NULL;
+	return err;
+}
+
+/* Re-apply MST fixups and write the modified INDX buffer back to disk. */
+static int ntfs_redo_store_index_block(struct ntfs_volume *vol,
+				       const struct ntfs_redo_open_attr *entry,
+				       const struct ntfs_log_rec_hdr *lrh,
+				       u8 *buffer, u32 bytes)
+{
+	u16 record_off = le16_to_cpu(lrh->record_off);
+
+	if (pre_write_mst_fixup((struct ntfs_record *)(buffer + record_off),
+		    entry->bytes_per_index))
+		return -EINVAL;
+
+	return ntfs_redo_rw_lcns(vol, entry, lrh, 0, buffer, bytes, true);
+}
+
+/* Locate and bounds-check the specific index entry referenced by attr_off. */
+static int ntfs_redo_get_index_entry(u8 *buffer, u32 bytes,
+		const struct ntfs_log_rec_hdr *lrh,
+		struct index_block **ib_out, struct index_header **hdr_out,
+		struct index_entry **ie_out)
+{
+	struct index_block *ib;
+	struct index_header *hdr;
+	struct index_entry *ie;
+	u32 used;
+	u32 total;
+	u32 first_entry;
+	u16 record_off = le16_to_cpu(lrh->record_off);
+	u16 attr_off = le16_to_cpu(lrh->attr_off);
+	u16 ie_len;
+
+	if (!buffer || !ib_out || !hdr_out || !ie_out || record_off >= bytes)
+		return -EINVAL;
+
+	if (bytes - record_off < sizeof(*ib))
+		return -EINVAL;
+
+	ib = (struct index_block *)(buffer + record_off);
+	hdr = &ib->index;
+	total = le32_to_cpu(hdr->allocated_size);
+	used = le32_to_cpu(hdr->index_length);
+	first_entry = offsetof(struct index_block, index) +
+		le32_to_cpu(hdr->entries_offset);
+
+	if (used > total || first_entry > offsetof(struct index_block, index) + used ||
+	    record_off + offsetof(struct index_block, index) + total > bytes)
+		return -EINVAL;
+
+	if (attr_off < first_entry ||
+	    attr_off > offsetof(struct index_block, index) + used -
+		    sizeof(struct index_entry_header))
+		return -EINVAL;
+
+	ie = (struct index_entry *)((u8 *)ib + attr_off);
+	ie_len = le16_to_cpu(ie->length);
+	if (ie_len < sizeof(struct index_entry_header) ||
+	    attr_off + ie_len > offsetof(struct index_block, index) + used)
+		return -EINVAL;
+
+	*ib_out = ib;
+	*hdr_out = hdr;
+	*ie_out = ie;
+	return 0;
+}
+
+/* Return the enclosing INDX block plus its size accounting for entry insertion/removal. */
+static int ntfs_redo_get_index_block(u8 *buffer, u32 bytes,
+		const struct ntfs_log_rec_hdr *lrh,
+		struct index_block **ib_out, struct index_header **hdr_out,
+		u32 *used_out, u32 *total_out, u32 *first_entry_out)
+{
+	struct index_block *ib;
+	struct index_header *hdr;
+	u32 used;
+	u32 total;
+	u32 first_entry;
+	u16 record_off = le16_to_cpu(lrh->record_off);
+
+	if (!buffer || !ib_out || !hdr_out || !used_out || !total_out ||
+	    !first_entry_out || record_off >= bytes)
+		return -EINVAL;
+
+	if (bytes - record_off < sizeof(*ib))
+		return -EINVAL;
+
+	ib = (struct index_block *)(buffer + record_off);
+	hdr = &ib->index;
+	total = le32_to_cpu(hdr->allocated_size);
+	used = le32_to_cpu(hdr->index_length);
+	first_entry = offsetof(struct index_block, index) +
+		le32_to_cpu(hdr->entries_offset);
+
+	if (used > total || first_entry > offsetof(struct index_block, index) + used ||
+	    record_off + offsetof(struct index_block, index) + total > bytes)
+		return -EINVAL;
+
+	*ib_out = ib;
+	*hdr_out = hdr;
+	*used_out = used;
+	*total_out = total;
+	*first_entry_out = first_entry;
+	return 0;
+}
+
+/* Return the trailing child-VCN field of an internal index entry. */
+static __le64 *ntfs_redo_index_entry_vcn_ptr(struct index_entry *ie)
+{
+	u16 ie_len;
+
+	if (!ie || !(ie->flags & INDEX_ENTRY_NODE))
+		return NULL;
+
+	ie_len = le16_to_cpu(ie->length);
+	if (ie_len < sizeof(struct index_entry_header) + sizeof(__le64))
+		return NULL;
+
+	return (__le64 *)((u8 *)ie + ie_len - sizeof(__le64));
+}
+
+/*
  * Resize a resident attribute in-place by shifting every following attribute
  * inside the MFT record.
  */
-static __maybe_unused int ntfs_redo_resize_resident_attr(struct mft_record *mrec,
+static int ntfs_redo_resize_resident_attr(struct mft_record *mrec,
 		struct attr_record *attr, u32 new_len)
 {
 	u32 used;
@@ -327,6 +507,142 @@ static void ntfs_redo_put_mft_record_inode(struct ntfs_inode *ni,
 		ntfs_clear_extent_inode(ni);
 }
 
+/* Open an INDEX_ROOT resident value and return its mutable header and bounds. */
+static int ntfs_redo_open_index_root(struct ntfs_volume *vol,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn,
+		struct ntfs_inode **ni_out, struct inode **vi_out,
+		struct mft_record **mrec_out,
+		struct attr_record **attr_out, struct index_root **root_out,
+		struct index_header **hdr_out)
+{
+	struct ntfs_inode *ni;
+	struct inode *vi;
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	struct index_root *root;
+	struct index_header *hdr;
+	u64 mft_no;
+	u32 value_len;
+	u32 total;
+	u32 used;
+	u32 first_entry;
+	u16 value_off;
+	int err;
+
+	if (!vol || !lrh || !ni_out || !vi_out || !mrec_out || !attr_out ||
+	    !root_out || !hdr_out)
+		return -EINVAL;
+
+	mft_no = ntfs_redo_stream_base_pos(vol, lrh) >> vol->mft_record_size_bits;
+	ni = ntfs_redo_get_mft_record_inode(vol, mft_no, &vi);
+	if (IS_ERR(ni))
+		return PTR_ERR(ni);
+
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec)) {
+		err = PTR_ERR(mrec);
+		goto out_put;
+	}
+
+	if (replay_lsn && replay_lsn <= le64_to_cpu(mrec->lsn)) {
+		err = -EALREADY;
+		goto out_unmap;
+	}
+	if (replay_lsn)
+		mrec->lsn = cpu_to_le64(replay_lsn);
+
+	err = ntfs_redo_locate_attr(mrec, NULL, le16_to_cpu(lrh->record_off),
+			&attr);
+	if (err || attr->type != AT_INDEX_ROOT || attr->non_resident) {
+		if (!err)
+			err = -EINVAL;
+		goto out_unmap;
+	}
+
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	if (value_off > le32_to_cpu(attr->length) ||
+	    value_len > le32_to_cpu(attr->length) - value_off ||
+	    value_len < sizeof(*root)) {
+		err = -EINVAL;
+		goto out_unmap;
+	}
+
+	root = (struct index_root *)((u8 *)attr + value_off);
+	hdr = &root->index;
+	total = le32_to_cpu(hdr->allocated_size);
+	used = le32_to_cpu(hdr->index_length);
+	first_entry = offsetof(struct index_root, index) +
+		le32_to_cpu(hdr->entries_offset);
+
+	if (value_len < offsetof(struct index_root, index) + total || used > total ||
+		first_entry > offsetof(struct index_root, index) + used) {
+		err = -EINVAL;
+		goto out_unmap;
+	}
+
+	*ni_out = ni;
+	*vi_out = vi;
+	*mrec_out = mrec;
+	*attr_out = attr;
+	*root_out = root;
+	*hdr_out = hdr;
+	return 0;
+
+out_unmap:
+	unmap_mft_record(ni);
+out_put:
+	ntfs_redo_put_mft_record_inode(ni, vi);
+	return err;
+}
+
+/* Locate one entry inside an INDEX_ROOT payload using the log record's attr_off. */
+static int ntfs_redo_get_root_index_entry(struct attr_record *attr,
+		const struct index_header *hdr, u16 attr_off,
+		struct index_entry **ie_out)
+{
+	struct index_entry *ie;
+	u32 used;
+	u32 base;
+	u32 first_entry;
+	u16 ie_len;
+
+	if (!attr || !hdr || !ie_out)
+		return -EINVAL;
+
+	/*
+	 * attr_off is measured from the start of the attribute record, while
+	 * the index header offsets are measured from the start of the resident
+	 * INDEX_ROOT value.  Rebase the header offsets onto the attribute by
+	 * adding the resident value_offset so they share attr_off's origin.
+	 */
+	base = le16_to_cpu(attr->data.resident.value_offset) +
+		offsetof(struct index_root, index);
+	used = le32_to_cpu(hdr->index_length);
+	first_entry = base + le32_to_cpu(hdr->entries_offset);
+	if (attr_off < first_entry ||
+	    attr_off > base + used - sizeof(struct index_entry_header))
+		return -EINVAL;
+
+	ie = (struct index_entry *)((u8 *)attr + attr_off);
+	ie_len = le16_to_cpu(ie->length);
+	if (ie_len < sizeof(struct index_entry_header) ||
+	    attr_off + ie_len > base + used)
+		return -EINVAL;
+
+	*ie_out = ie;
+	return 0;
+}
+
+static bool ntfs_redo_index_entry_matches(const struct index_entry *entry,
+		const void *expected, u16 expected_len)
+{
+	return entry && expected &&
+		expected_len >= sizeof(struct index_entry_header) &&
+		le16_to_cpu(entry->length) == expected_len &&
+		!memcmp(entry, expected, expected_len);
+}
+
 /*
  * Commit one MFT record modified by redo or undo.
  *
@@ -356,6 +672,771 @@ static int ntfs_redo_commit_mft_record(struct ntfs_inode *ni,
 	mutex_unlock(&ni->mrec_lock);
 	if (!err)
 		NInoClearDirty(ni);
+	return err;
+}
+
+/* Commit one modified MFT record that contains an INDEX_ROOT update. */
+static int ntfs_redo_write_index_root(struct ntfs_inode *ni,
+		struct mft_record *mrec)
+{
+	return ntfs_redo_commit_mft_record(ni, mrec);
+}
+
+/* Insert a resident index entry into INDEX_ROOT at the offset named by attr_off. */
+static __maybe_unused int ntfs_redo_apply_add_index_entry_root(struct ntfs_volume *vol,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		u16 data_off, u16 data_len, bool undo)
+{
+	const struct index_entry *new_ie;
+	struct ntfs_inode *ni;
+	struct inode *vi;
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	struct index_root *root;
+	struct index_header *hdr;
+	u32 used;
+	u32 total;
+	u32 base;
+	u32 first_entry;
+	u32 used_end;
+	u32 value_len;
+	u32 attr_len;
+	u16 attr_off = le16_to_cpu(lrh->attr_off);
+	u16 new_len;
+	int err;
+
+	if (data_off > rec_len ||
+	    data_len < sizeof(struct index_entry_header) ||
+	    data_len > rec_len - data_off) {
+		return -EINVAL;
+	}
+
+	new_ie = (const void *)((const u8 *)lrh + data_off);
+	new_len = le16_to_cpu(new_ie->length);
+	if (new_len < sizeof(struct index_entry_header) || new_len > data_len) {
+		return -EINVAL;
+	}
+
+	err = ntfs_redo_open_index_root(vol, lrh, replay_lsn,
+			&ni, &vi, &mrec, &attr, &root, &hdr);
+	if (err == -EALREADY)
+		return 0;
+	if (err) {
+		return err;
+	}
+
+	/*
+	 * attr_off counts from the attribute record. The index header offsets
+	 * count from the resident INDEX_ROOT value.  Rebase the latter onto the
+	 * attribute by adding value_offset so the bounds check and the memmove
+	 * length below share attr_off's origin.
+	 */
+	base = le16_to_cpu(attr->data.resident.value_offset) +
+		offsetof(struct index_root, index);
+	total = le32_to_cpu(hdr->allocated_size);
+	used = le32_to_cpu(hdr->index_length);
+	first_entry = base + le32_to_cpu(hdr->entries_offset);
+	used_end = base + used;
+	if (attr_off < first_entry || attr_off > used_end) {
+		err = -EINVAL;
+		goto out;
+	}
+	if (undo &&
+	    le16_to_cpu(lrh->redo_op) == DeleteIndexEntryRoot &&
+	    le16_to_cpu(lrh->undo_op) == AddIndexEntryRoot &&
+	    attr_off <= used_end && new_len <= used_end - attr_off &&
+	    ntfs_redo_index_entry_matches((void *)attr + attr_off, new_ie,
+					  new_len)) {
+		/* The undo already restored this entry before recovery was interrupted. */
+		err = 0;
+		goto out;
+	}
+
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	attr_len = le32_to_cpu(attr->length);
+	err = ntfs_redo_resize_resident_attr(mrec, attr, attr_len + new_len);
+	if (err) {
+		goto out;
+	}
+
+	/* Shift later entries forward to make room for the inserted resident entry. */
+	memmove((u8 *)attr + attr_off + new_len, (u8 *)attr + attr_off,
+		used_end - attr_off);
+	memcpy((u8 *)attr + attr_off, new_ie, new_len);
+	attr->data.resident.value_length = cpu_to_le32(value_len + new_len);
+	hdr->index_length = cpu_to_le32(used + new_len);
+	hdr->allocated_size = cpu_to_le32(total + new_len);
+	err = ntfs_redo_write_index_root(ni, mrec);
+out:
+	unmap_mft_record(ni);
+	ntfs_redo_put_mft_record_inode(ni, vi);
+	return err;
+}
+
+/* Remove one resident INDEX_ROOT entry and shrink the containing attribute. */
+static __maybe_unused int ntfs_redo_apply_delete_index_entry_root(struct ntfs_volume *vol,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		bool undo)
+{
+	struct ntfs_inode *ni;
+	struct inode *vi;
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	struct index_root *root;
+	struct index_header *hdr;
+	struct index_entry *ie;
+	u32 used;
+	u32 total;
+	u32 used_end;
+	u32 first_entry;
+	u32 base;
+	u32 value_len;
+	u32 attr_len;
+	u16 attr_off = le16_to_cpu(lrh->attr_off);
+	u16 ie_len;
+	int err;
+
+	err = ntfs_redo_open_index_root(vol, lrh, replay_lsn,
+			&ni, &vi, &mrec, &attr, &root, &hdr);
+	if (err == -EALREADY)
+		return 0;
+	if (err)
+		return err;
+
+	total = le32_to_cpu(hdr->allocated_size);
+	used = le32_to_cpu(hdr->index_length);
+
+	if (used < sizeof(struct index_header)) {
+		err = -EINVAL;
+		goto out;
+	}
+	base = le16_to_cpu(attr->data.resident.value_offset) +
+		offsetof(struct index_root, index);
+	first_entry = base + le32_to_cpu(hdr->entries_offset);
+	used_end = base + used;
+	if (undo &&
+	    le16_to_cpu(lrh->redo_op) == AddIndexEntryRoot &&
+	    le16_to_cpu(lrh->undo_op) == DeleteIndexEntryRoot) {
+		u16 expected_off = le16_to_cpu(lrh->redo_off);
+		u16 expected_len = le16_to_cpu(lrh->redo_len);
+		const void *expected;
+
+		if (expected_off > rec_len || expected_len > rec_len - expected_off ||
+		    expected_len < sizeof(struct index_entry_header) ||
+		    attr_off < first_entry || attr_off > used_end) {
+			err = -EINVAL;
+			goto out;
+		}
+		if (attr_off > used_end - sizeof(struct index_entry_header)) {
+			/* No entry remains at this location after the first undo. */
+			err = 0;
+			goto out;
+		}
+		expected = (const u8 *)lrh + expected_off;
+		ie = (struct index_entry *)((u8 *)attr + attr_off);
+		ie_len = le16_to_cpu(ie->length);
+		if (ie_len < sizeof(struct index_entry_header) ||
+		    attr_off + ie_len > used_end) {
+			err = -EINVAL;
+			goto out;
+		}
+		if (!ntfs_redo_index_entry_matches(ie, expected, expected_len)) {
+			/* A later entry has shifted into this offset; leave it intact. */
+			err = 0;
+			goto out;
+		}
+	}
+	err = ntfs_redo_get_root_index_entry(attr, hdr, attr_off, &ie);
+	if (err)
+		goto out;
+
+	ie_len = le16_to_cpu(ie->length);
+	/* Rebase the index-value-relative end onto the attribute (see above). */
+	used_end = le16_to_cpu(attr->data.resident.value_offset) +
+		offsetof(struct index_root, index) + used;
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	attr_len = le32_to_cpu(attr->length);
+	if (attr_len < ie_len || value_len < ie_len || total < ie_len || attr_off + ie_len > used_end) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	/* Close the gap left by the deleted entry before shrinking the resident value. */
+	memmove((u8 *)attr + attr_off, (u8 *)attr + attr_off + ie_len,
+		used_end - attr_off - ie_len);
+	attr->data.resident.value_length = cpu_to_le32(value_len - ie_len);
+	hdr->index_length = cpu_to_le32(used - ie_len);
+	hdr->allocated_size = cpu_to_le32(total - ie_len);
+	err = ntfs_redo_resize_resident_attr(mrec, attr, attr_len - ie_len);
+	if (err)
+		goto out;
+
+	err = ntfs_redo_write_index_root(ni, mrec);
+out:
+	unmap_mft_record(ni);
+	ntfs_redo_put_mft_record_inode(ni, vi);
+	return err;
+}
+
+/* Update the child VCN stored in a resident internal index entry. */
+static __maybe_unused int ntfs_redo_apply_set_index_entry_vcn_root(struct ntfs_volume *vol,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		u16 data_off, u16 data_len)
+{
+	struct ntfs_inode *ni;
+	struct inode *vi;
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	struct index_root *root;
+	struct index_header *hdr;
+	struct index_entry *ie;
+	__le64 *vcn_ptr;
+	int err;
+
+	if (data_off > rec_len || data_len != sizeof(__le64) || data_len > rec_len - data_off)
+		return -EINVAL;
+
+	err = ntfs_redo_open_index_root(vol, lrh, replay_lsn,
+			&ni, &vi, &mrec, &attr, &root, &hdr);
+	if (err == -EALREADY)
+		return 0;
+	if (err)
+		return err;
+
+	err = ntfs_redo_get_root_index_entry(attr, hdr, le16_to_cpu(lrh->attr_off),
+			&ie);
+	if (err)
+		goto out;
+
+	vcn_ptr = ntfs_redo_index_entry_vcn_ptr(ie);
+	if (!vcn_ptr) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	memcpy(vcn_ptr, (const u8 *)lrh + data_off, data_len);
+	err = ntfs_redo_write_index_root(ni, mrec);
+out:
+	unmap_mft_record(ni);
+	ntfs_redo_put_mft_record_inode(ni, vi);
+	return err;
+}
+
+/* Overwrite the duplicated FILE_NAME metadata carried inside a root index entry. */
+static __maybe_unused int ntfs_redo_apply_update_file_name_root(struct ntfs_volume *vol,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		u16 data_off, u16 data_len)
+{
+	struct ntfs_inode *ni;
+	struct inode *vi;
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	struct index_root *root;
+	struct index_header *hdr;
+	struct index_entry *ie;
+	u16 ie_len;
+	int err;
+
+	if (data_off > rec_len || data_len != sizeof(struct ntfs_file_name_dup_info) ||
+	    data_len > rec_len - data_off)
+		return -EINVAL;
+
+	err = ntfs_redo_open_index_root(vol, lrh, replay_lsn,
+			&ni, &vi, &mrec, &attr, &root, &hdr);
+	if (err == -EALREADY)
+		return 0;
+	if (err)
+		return err;
+
+	err = ntfs_redo_get_root_index_entry(attr, hdr, le16_to_cpu(lrh->attr_off),
+			&ie);
+	if (err)
+		goto out;
+
+	ie_len = le16_to_cpu(ie->length);
+	if (offsetof(struct index_entry, key.file_name) +
+	    offsetof(struct file_name_attr, creation_time) + data_len > ie_len) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	memcpy((u8 *)&ie->key.file_name +
+		offsetof(struct file_name_attr, creation_time),
+		(const u8 *)lrh + data_off, data_len);
+	err = ntfs_redo_write_index_root(ni, mrec);
+out:
+	unmap_mft_record(ni);
+	ntfs_redo_put_mft_record_inode(ni, vi);
+	return err;
+}
+
+/* Overwrite the variable data payload referenced by a resident index entry. */
+static __maybe_unused int ntfs_redo_apply_update_record_data_root(struct ntfs_volume *vol,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		u16 data_off, u16 data_len)
+{
+	struct ntfs_inode *ni;
+	struct inode *vi;
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	struct index_root *root;
+	struct index_header *hdr;
+	struct index_entry *ie;
+	u16 payload_off;
+	u16 ie_len;
+	int err;
+
+	if (data_off > rec_len || data_len > rec_len - data_off)
+		return -EINVAL;
+
+	err = ntfs_redo_open_index_root(vol, lrh, replay_lsn,
+			&ni, &vi, &mrec, &attr, &root, &hdr);
+	if (err == -EALREADY)
+		return 0;
+	if (err)
+		return err;
+
+	err = ntfs_redo_get_root_index_entry(attr, hdr, le16_to_cpu(lrh->attr_off),
+			&ie);
+	if (err)
+		goto out;
+
+	payload_off = le16_to_cpu(ie->data.vi.data_offset);
+	ie_len = le16_to_cpu(ie->length);
+	if (!payload_off || payload_off > ie_len || data_len > ie_len - payload_off) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	memcpy((u8 *)ie + payload_off, (const u8 *)lrh + data_off, data_len);
+	err = ntfs_redo_write_index_root(ni, mrec);
+out:
+	unmap_mft_record(ni);
+	ntfs_redo_put_mft_record_inode(ni, vi);
+	return err;
+}
+
+/* Set or clear a contiguous bit range inside an on-disk little-endian bitmap. */
+static void ntfs_redo_set_bits_le(u8 *bitmap, u32 start_bit, u32 count, bool set_bits)
+{
+	u32 bit;
+
+	for (bit = 0; bit < count; bit++) {
+		u32 index = start_bit + bit;
+		u8 mask = 1u << (index & 7);
+
+		if (set_bits)
+			bitmap[index >> 3] |= mask;
+		else
+			bitmap[index >> 3] &= ~mask;
+	}
+}
+
+/* Insert one entry into an INDEX_ALLOCATION buffer. */
+static __maybe_unused int ntfs_redo_apply_add_index_entry_allocation(struct ntfs_volume *vol,
+		const struct ntfs_redo_open_attr *entry,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		u16 data_off, u16 data_len, bool undo)
+{
+	const struct index_entry *new_ie;
+	struct index_block *ib;
+	struct index_header *hdr;
+	u8 *buffer = NULL;
+	u32 bytes;
+	u32 used;
+	u32 total;
+	u32 first_entry;
+	u32 used_end;
+	u16 attr_off = le16_to_cpu(lrh->attr_off);
+	u16 new_len;
+	int err;
+
+	if (data_off > rec_len ||
+	    data_len < sizeof(struct index_entry_header) ||
+	    data_len > rec_len - data_off)
+		return -EINVAL;
+
+	new_ie = (const void *)((const u8 *)lrh + data_off);
+	new_len = le16_to_cpu(new_ie->length);
+	if (new_len < sizeof(struct index_entry_header) || new_len > data_len) {
+		return -EINVAL;
+	}
+
+	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
+			&buffer, &bytes);
+	if (err == -EALREADY)
+		return 0;
+	if (err) {
+		return err;
+	}
+
+	err = ntfs_redo_get_index_block(buffer, bytes, lrh, &ib, &hdr, &used,
+			&total, &first_entry);
+	if (err) {
+		goto out;
+	}
+
+	used_end = offsetof(struct index_block, index) + used;
+	if (attr_off < first_entry || attr_off > used_end || used + new_len > total) {
+		err = -EINVAL;
+		goto out;
+	}
+	if (undo &&
+	    le16_to_cpu(lrh->redo_op) == DeleteIndexEntryAllocation &&
+	    le16_to_cpu(lrh->undo_op) == AddIndexEntryAllocation &&
+	    attr_off <= used_end && new_len <= used_end - attr_off &&
+	    ntfs_redo_index_entry_matches((void *)ib + attr_off, new_ie,
+					  new_len)) {
+		/* The undo already restored this entry before recovery was interrupted. */
+		err = 0;
+		goto out;
+	}
+
+	memmove((u8 *)ib + attr_off + new_len, (u8 *)ib + attr_off,
+		used_end - attr_off);
+	memcpy((u8 *)ib + attr_off, new_ie, new_len);
+	hdr->index_length = cpu_to_le32(used + new_len);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
+out:
+	kfree(buffer);
+	return err;
+}
+
+/* Delete one entry from an INDEX_ALLOCATION buffer. */
+static __maybe_unused int ntfs_redo_apply_delete_index_entry_allocation(struct ntfs_volume *vol,
+		const struct ntfs_redo_open_attr *entry,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		u16 data_off, u16 data_len, bool undo)
+{
+	struct index_block *ib;
+	struct index_header *hdr;
+	struct index_entry *ie;
+	u8 *buffer = NULL;
+	u32 bytes;
+	u32 used;
+	u32 total;
+	u32 first_entry;
+	u32 used_end;
+	u16 attr_off = le16_to_cpu(lrh->attr_off);
+	u16 ie_len;
+	int err;
+
+	if (data_off > rec_len || data_len > rec_len - data_off)
+		return -EINVAL;
+
+	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
+			&buffer, &bytes);
+	if (err == -EALREADY)
+		return 0;
+	if (err)
+		return err;
+
+	err = ntfs_redo_get_index_block(buffer, bytes, lrh, &ib, &hdr, &used,
+			&total, &first_entry);
+	if (err)
+		goto out;
+
+	used_end = offsetof(struct index_block, index) + used;
+	if (undo &&
+	    le16_to_cpu(lrh->redo_op) == AddIndexEntryAllocation &&
+	    le16_to_cpu(lrh->undo_op) == DeleteIndexEntryAllocation) {
+		u16 expected_off = le16_to_cpu(lrh->redo_off);
+		u16 expected_len = le16_to_cpu(lrh->redo_len);
+		const void *expected;
+
+		if (expected_off > rec_len || expected_len > rec_len - expected_off ||
+		    expected_len < sizeof(struct index_entry_header) ||
+		    attr_off < first_entry || attr_off > used_end) {
+			err = -EINVAL;
+			goto out;
+		}
+		if (attr_off > used_end - sizeof(struct index_entry_header)) {
+			/* No entry remains at this location after the first undo. */
+			err = 0;
+			goto out;
+		}
+		expected = (const u8 *)lrh + expected_off;
+		ie = (struct index_entry *)((u8 *)ib + attr_off);
+		ie_len = le16_to_cpu(ie->length);
+		if (ie_len < sizeof(struct index_entry_header) ||
+		    attr_off + ie_len > used_end) {
+			err = -EINVAL;
+			goto out;
+		}
+		if (!ntfs_redo_index_entry_matches(ie, expected, expected_len)) {
+			/* A later entry has shifted into this offset; leave it intact. */
+			err = 0;
+			goto out;
+		}
+	}
+
+	err = ntfs_redo_get_index_entry(buffer, bytes, lrh, &ib, &hdr, &ie);
+	if (err)
+		goto out;
+
+	used_end = offsetof(struct index_block, index) + used;
+	ie_len = le16_to_cpu(ie->length);
+	if (attr_off < first_entry || attr_off + ie_len > used_end) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	memmove((u8 *)ib + attr_off, (u8 *)ib + attr_off + ie_len,
+		used_end - attr_off - ie_len);
+	hdr->index_length = cpu_to_le32(used - ie_len);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
+out:
+	kfree(buffer);
+	return err;
+}
+
+/* Replace the tail marker entry that terminates an INDEX_ALLOCATION buffer. */
+static __maybe_unused int ntfs_redo_apply_write_end_of_index_buffer(struct ntfs_volume *vol,
+		const struct ntfs_redo_open_attr *entry,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		u16 data_off, u16 data_len)
+{
+	struct index_block *ib;
+	struct index_header *hdr;
+	u8 *buffer = NULL;
+	u32 bytes;
+	u32 used;
+	u32 total;
+	u32 first_entry;
+	u16 attr_off = le16_to_cpu(lrh->attr_off);
+	int err;
+
+	if (data_off > rec_len || data_len > rec_len - data_off ||
+	    data_len < sizeof(struct index_entry_header))
+		return -EINVAL;
+
+	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
+			&buffer, &bytes);
+	if (err == -EALREADY)
+		return 0;
+	if (err)
+		return err;
+
+	err = ntfs_redo_get_index_block(buffer, bytes, lrh, &ib, &hdr, &used,
+			&total, &first_entry);
+	if (err)
+		goto out;
+
+	if (attr_off < first_entry ||
+	    attr_off + data_len > offsetof(struct index_block, index) + total) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	memcpy((u8 *)ib + attr_off, (const u8 *)lrh + data_off, data_len);
+	hdr->index_length = cpu_to_le32(data_len + attr_off -
+			offsetof(struct index_block, index));
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
+out:
+	kfree(buffer);
+	return err;
+}
+
+/* Apply SetBits/ClearBits log actions to the referenced nonresident stream. */
+static __maybe_unused int ntfs_redo_apply_bitmap_range(struct ntfs_volume *vol,
+		const struct ntfs_redo_open_attr *entry,
+		const struct ntfs_log_rec_hdr *lrh, u32 rec_len,
+		u16 data_off, u16 data_len, bool set_bits)
+{
+	const struct ntfs_bitmap_range *range;
+	u8 *buffer;
+	u64 covered_bytes;
+	u32 bit_off;
+	u32 bits;
+	u32 byte_count;
+	u16 record_off = le16_to_cpu(lrh->record_off);
+	int err;
+
+	if (!entry) {
+		return -EINVAL;
+	}
+
+	if (data_off > rec_len || data_len < sizeof(*range) || data_len > rec_len - data_off) {
+		return -EINVAL;
+	}
+
+	range = (const void *)((const u8 *)lrh + data_off);
+	bit_off = le32_to_cpu(range->bitmap_off);
+	bits = le32_to_cpu(range->bits);
+	if (!bits)
+		return 0;
+
+	byte_count = DIV_ROUND_UP(bit_off + bits, 8);
+	covered_bytes = ntfs_redo_stream_covered_bytes(vol, lrh);
+	if (!covered_bytes || record_off + byte_count > covered_bytes) {
+		return -EINVAL;
+	}
+
+	buffer = kmalloc(byte_count, GFP_NOFS);
+	if (!buffer)
+		return -ENOMEM;
+
+	/*
+	 * Read and write the bitmap bytes through the reconstructed dirty-page
+	 * mapping rather than the inode I/O helpers.  During replay the cached runlist
+	 * may be seeded from the dirty-page table while the owning attribute's
+	 * mapping pairs are still being replayed. The normal inode path merges
+	 * those two views and can report a false runlist overlap (see
+	 * ntfs_redo_rw_lcns).  The record covers only part of the bitmap, so
+	 * seek to that exact byte range via @record_off.
+	 */
+	err = ntfs_redo_rw_lcns(vol, entry, lrh, record_off, buffer,
+			byte_count, false);
+	if (err == -EALREADY) {
+		err = 0;
+		goto out_free;
+	}
+	if (err) {
+		goto out_free;
+	}
+
+	ntfs_redo_set_bits_le(buffer, bit_off, bits, set_bits);
+	err = ntfs_redo_rw_lcns(vol, entry, lrh, record_off, buffer,
+			byte_count, true);
+	if (err) {
+		goto out_free;
+	}
+
+	err = 0;
+out_free:
+	kfree(buffer);
+	return err;
+}
+
+/* Update FILE_NAME duplicate-info inside an INDEX_ALLOCATION entry. */
+static __maybe_unused int ntfs_redo_apply_update_file_name_allocation(struct ntfs_volume *vol,
+		const struct ntfs_redo_open_attr *entry,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		u16 data_off, u16 data_len)
+{
+	struct index_block *ib;
+	struct index_header *hdr;
+	struct index_entry *ie;
+	u8 *buffer = NULL;
+	u32 bytes;
+	u16 ie_len;
+	int err;
+
+	if (data_off > rec_len || data_len > rec_len - data_off ||
+	    data_len != sizeof(struct ntfs_file_name_dup_info)) {
+		return -EINVAL;
+	}
+
+	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
+			&buffer, &bytes);
+	if (err == -EALREADY)
+		return 0;
+	if (err) {
+		return err;
+	}
+
+	err = ntfs_redo_get_index_entry(buffer, bytes, lrh, &ib, &hdr, &ie);
+	if (err) {
+		goto out;
+	}
+
+	ie_len = le16_to_cpu(ie->length);
+	if (offsetof(struct index_entry, key.file_name.creation_time) + data_len > ie_len) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	memcpy((u8 *)&ie->key.file_name +
+		offsetof(struct file_name_attr, creation_time),
+		(const u8 *)lrh + data_off, data_len);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
+out:
+	kfree(buffer);
+	return err;
+}
+
+/* Update the child VCN stored in an INDEX_ALLOCATION internal entry. */
+static __maybe_unused int ntfs_redo_apply_set_index_entry_vcn_allocation(struct ntfs_volume *vol,
+		const struct ntfs_redo_open_attr *entry,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		u16 data_off, u16 data_len)
+{
+	struct index_block *ib;
+	struct index_header *hdr;
+	struct index_entry *ie;
+	u8 *buffer = NULL;
+	u32 bytes;
+	u16 ie_len;
+	int err;
+
+	if (data_off > rec_len || data_len != sizeof(__le64) || data_len > rec_len - data_off)
+		return -EINVAL;
+
+	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
+			&buffer, &bytes);
+	if (err == -EALREADY)
+		return 0;
+	if (err)
+		return err;
+
+	err = ntfs_redo_get_index_entry(buffer, bytes, lrh, &ib, &hdr, &ie);
+	if (err)
+		goto out;
+
+	ie_len = le16_to_cpu(ie->length);
+	if (!(ie->flags & INDEX_ENTRY_NODE) || ie_len < sizeof(struct index_entry_header) + sizeof(__le64)) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	memcpy((u8 *)ie + ie_len - sizeof(__le64), (const u8 *)lrh + data_off,
+		data_len);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
+out:
+	kfree(buffer);
+	return err;
+}
+
+/* Update the variable payload referenced by an INDEX_ALLOCATION entry. */
+static __maybe_unused int ntfs_redo_apply_update_record_data_allocation(struct ntfs_volume *vol,
+		const struct ntfs_redo_open_attr *entry,
+		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
+		u16 data_off, u16 data_len)
+{
+	struct index_block *ib;
+	struct index_header *hdr;
+	struct index_entry *ie;
+	u8 *buffer = NULL;
+	u32 bytes;
+	u16 ie_len;
+	u16 payload_off;
+	int err;
+
+	if (data_off > rec_len || data_len > rec_len - data_off)
+		return -EINVAL;
+
+	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
+			&buffer, &bytes);
+	if (err == -EALREADY)
+		return 0;
+	if (err)
+		return err;
+
+	err = ntfs_redo_get_index_entry(buffer, bytes, lrh, &ib, &hdr, &ie);
+	if (err)
+		goto out;
+
+	ie_len = le16_to_cpu(ie->length);
+	payload_off = le16_to_cpu(ie->data.vi.data_offset);
+	if (!payload_off || payload_off > ie_len || data_len > ie_len - payload_off) {
+		err = -EINVAL;
+		goto out;
+	}
+
+	memcpy((u8 *)ie + payload_off, (const u8 *)lrh + data_off, data_len);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
+out:
+	kfree(buffer);
 	return err;
 }
 
