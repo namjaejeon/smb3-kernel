@@ -2547,14 +2547,6 @@ out_ctx:
 	return err;
 }
 
-/*
- * ntfs_make_room_for_attr - make room for an attribute inside an mft record
- * @m:		mft record
- * @pos:	position at which to make space
- * @size:	byte size to make available at this position
- *
- * @pos points to the attribute in front of which we want to make space.
- */
 static int ntfs_make_room_for_attr(struct mft_record *m, u8 *pos, u32 size)
 {
 	u32 biu;
@@ -2592,16 +2584,6 @@ static int ntfs_make_room_for_attr(struct mft_record *m, u8 *pos, u32 size)
 	return 0;
 }
 
-/*
- * ntfs_resident_attr_record_add - add resident attribute to inode
- * @ni:		opened ntfs inode to which MFT record add attribute
- * @type:	type of the new attribute
- * @name:	name of the new attribute
- * @name_len:	name length of the new attribute
- * @val:	value of the new attribute
- * @size:	size of new attribute (length of @val, if @val != NULL)
- * @flags:	flags of the new attribute
- */
 int ntfs_resident_attr_record_add(struct ntfs_inode *ni, __le32 type,
 		__le16 *name, u8 name_len, u8 *val, u32 size,
 		__le16 flags)
@@ -2866,13 +2848,6 @@ put_err_out:
 	return err;
 }
 
-/*
- * ntfs_attr_record_rm - remove attribute extent
- * @ctx:	search context describing the attribute which should be removed
- *
- * If this function succeed, user should reinit search context if he/she wants
- * use it anymore.
- */
 int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 {
 	struct ntfs_inode *base_ni, *ni;
@@ -2984,32 +2959,6 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 	return 0;
 }
 
-/*
- * ntfs_attr_add - add attribute to inode
- * @ni:		opened ntfs inode to which add attribute
- * @type:	type of the new attribute
- * @name:	name in unicode of the new attribute
- * @name_len:	name length in unicode characters of the new attribute
- * @val:	value of new attribute
- * @size:	size of the new attribute / length of @val (if specified)
- *
- * @val should always be specified for always resident attributes (eg. FILE_NAME
- * attribute), for attributes that can become non-resident @val can be NULL
- * (eg. DATA attribute). @size can be specified even if @val is NULL, in this
- * case data size will be equal to @size and initialized size will be equal
- * to 0.
- *
- * If inode haven't got enough space to add attribute, add attribute to one of
- * it extents, if no extents present or no one of them have enough space, than
- * allocate new extent and add attribute to it.
- *
- * If on one of this steps attribute list is needed but not present, than it is
- * added transparently to caller. So, this function should not be called with
- * @type == AT_ATTRIBUTE_LIST, if you really need to add attribute list call
- * ntfs_inode_add_attrlist instead.
- *
- * On success return 0. On error return -1 with errno set to the error code.
- */
 int ntfs_attr_add(struct ntfs_inode *ni, __le32 type,
 		__le16 *name, u8 name_len, u8 *val, s64 size)
 {
@@ -3981,6 +3930,10 @@ static __le16 ntfs_attr_extent_flags(struct ntfs_inode *ni)
 }
 
 #define NTFS_VCN_DELETE_MARK -2
+
+static bool ntfs_attr_record_flags_match(struct ntfs_inode *ni,
+		const struct attr_record *attr);
+
 struct ntfs_attr_mft_home_undo {
 	struct ntfs_inode *ni;
 	u8 *mrec;
@@ -4107,6 +4060,297 @@ int ntfs_attr_mft_register_home_undo(
 			ntfs_attr_mft_home_release, undo);
 	if (err)
 		ntfs_attr_mft_home_release(undo);
+	return err;
+}
+
+static int ntfs_attr_value_home_restore(void *data)
+{
+	struct ntfs_attr_value_home_undo *undo = data;
+	s64 written;
+
+	written = ntfs_inode_attr_pwrite_existing(undo->vi, undo->pos, undo->bytes,
+			undo->value, true);
+	return written == undo->bytes ? 0 : written < 0 ? written : -EIO;
+}
+
+static void ntfs_attr_value_home_release(void *data)
+{
+	struct ntfs_attr_value_home_undo *undo = data;
+
+	kfree(undo->value);
+	ntfs_home_undo_iput(undo->vi, undo->vi_held);
+	kfree(undo);
+}
+
+static int ntfs_attr_value_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni, u64 pos,
+		const u8 *value, u32 bytes)
+{
+	struct ntfs_attr_value_home_undo *undo;
+	int err;
+
+	undo = kzalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	undo->value = kmemdup(value, bytes, GFP_NOFS);
+	if (!undo->value) {
+		kfree(undo);
+		return -ENOMEM;
+	}
+	undo->vi_held = ntfs_home_undo_igrab(VFS_I(ni));
+	undo->vi = VFS_I(ni);
+	undo->pos = pos;
+	undo->bytes = bytes;
+	err = ntfs_log_register_home_undo(handle,
+			ntfs_attr_value_home_restore,
+			ntfs_attr_value_home_release, undo);
+	if (err)
+		ntfs_attr_value_home_release(undo);
+	return err;
+}
+
+int ntfs_attr_value_snapshot_undo(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, u64 pos, u32 bytes)
+{
+	u8 *value;
+	s64 read_bytes;
+	int err;
+
+	if (!handle || !ni || !NInoAttr(ni) || !NInoNonResident(ni) ||
+	    ni->data_size < 0 || !bytes || pos > (u64)ni->data_size ||
+	    bytes > (u64)ni->data_size - pos)
+		return -EINVAL;
+	value = kvmalloc(bytes, GFP_NOFS);
+	if (!value)
+		return -ENOMEM;
+	read_bytes = ntfs_inode_attr_pread(VFS_I(ni), pos, bytes, value);
+	if (read_bytes != bytes) {
+		err = read_bytes < 0 ? read_bytes : -EIO;
+		goto out;
+	}
+	err = ntfs_log_nonresident_value_undo(handle, VFS_I(ni), pos, value,
+			bytes);
+	if (!err)
+		err = ntfs_attr_value_register_home_undo(handle, ni, pos, value,
+				bytes);
+out:
+	kvfree(value);
+	return err;
+}
+
+int ntfs_attr_pwrite_log_credits(struct ntfs_volume *vol, u32 bytes,
+		bool nonresident)
+{
+	if (!vol || !bytes)
+		return -EINVAL;
+	if (nonresident)
+		return ntfs_log_nonresident_value_update_credits(vol, bytes, true);
+	if (bytes > U16_MAX)
+		return -E2BIG;
+	return ntfs_log_mft_attribute_credits(vol, bytes, bytes);
+}
+
+int ntfs_attr_pwrite_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, u64 pos, const u8 *value, u32 bytes)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_inode *base_ni;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	u8 *old_value;
+	u64 operation_lsn;
+	u64 end;
+	u32 attr_len;
+	u32 used;
+	u32 value_len;
+	u32 old_bytes;
+	u16 attr_off;
+	u16 record_off;
+	u16 value_off;
+	ptrdiff_t record_pos;
+	s64 written;
+	int err;
+
+	if (!handle || !ni || !NInoAttr(ni) || !value || !bytes ||
+	    check_add_overflow(pos, (u64)bytes, &end) || end > S64_MAX ||
+	    end > ni->data_size ||
+	    (end > ni->initialized_size &&
+	     (!NInoNonResident(ni) || pos > ni->initialized_size)))
+		return -EINVAL;
+	old_value = kvmalloc(bytes, GFP_NOFS);
+	if (!old_value)
+		return -ENOMEM;
+	if (NInoNonResident(ni)) {
+		old_bytes = pos < ni->initialized_size ?
+			min_t(u64, bytes, ni->initialized_size - pos) : 0;
+		if (old_bytes) {
+			written = ntfs_inode_attr_pread(VFS_I(ni), pos, old_bytes,
+					old_value);
+			if (written != old_bytes) {
+				err = written < 0 ? written : -EIO;
+				goto out;
+			}
+		}
+		memset(old_value + old_bytes, 0, bytes - old_bytes);
+		if (NInoCompressed(ni) || NInoSparse(ni) || NInoEncrypted(ni)) {
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+		err = ntfs_attr_value_register_home_undo(handle, ni, pos,
+				old_value, bytes);
+		if (err)
+			goto out;
+		err = 0;
+		if (old_bytes)
+			err = ntfs_log_nonresident_value_update(handle, VFS_I(ni),
+					pos, old_value, value, old_bytes,
+					&operation_lsn);
+		if (!err && old_bytes < bytes)
+			err = ntfs_log_nonresident_value_update(handle, VFS_I(ni),
+					pos + old_bytes, NULL, value + old_bytes,
+					bytes - old_bytes, &operation_lsn);
+		if (err)
+			goto out;
+		/*
+		 * Write while the fresh tail is still uninitialized so read_folio
+		 * zeroes it instead of reading stale disk contents.  Publish the
+		 * initialized size only after the entire new value is cached.
+		 */
+		written = ntfs_inode_attr_pwrite_existing(VFS_I(ni), pos, bytes,
+				(u8 *)value, false);
+		err = written == bytes ? 0 : written < 0 ? written : -EIO;
+		if (!err && end > ni->initialized_size)
+			err = ntfs_attr_initialized_grow_transacted(handle, ni, end);
+		goto out;
+	}
+
+	written = ntfs_inode_attr_pread(VFS_I(ni), pos, bytes, old_value);
+	if (written != bytes) {
+		err = written < 0 ? written : -EIO;
+		goto out;
+	}
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni || pos > U16_MAX || end > U16_MAX) {
+		err = -E2BIG;
+		goto out;
+	}
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		ctx = NULL;
+		goto out;
+	}
+	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, ctx);
+	if (err)
+		goto out;
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	if (!attr || !mrec || attr->non_resident) {
+		err = -EIO;
+		goto out;
+	}
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    attr_len > U16_MAX || record_pos > used ||
+	    attr_len > used - record_pos || value_off > attr_len ||
+	    value_len > attr_len - value_off || value_len != ni->data_size ||
+	    end > value_len || pos > U16_MAX - value_off ||
+	    !ntfs_attr_record_flags_match(ni, attr)) {
+		err = -EIO;
+		goto out;
+	}
+	record_off = record_pos;
+	attr_off = value_off + pos;
+	err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+	err = ntfs_log_mft_resident_update(handle, ctx->ntfs_ino->mft_no,
+			record_off, attr_off, old_value, bytes, value,
+			bytes, &operation_lsn);
+	if (err)
+		goto out;
+	memcpy((u8 *)attr + value_off + pos, value, bytes);
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ctx->ntfs_ino);
+	err = 0;
+out:
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	kvfree(old_value);
+	return err;
+}
+
+int ntfs_resident_attr_update_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, u64 pos, const u8 *value, u32 bytes)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_inode *base_ni;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	ptrdiff_t record_pos;
+	u64 operation_lsn;
+	u64 end;
+	u32 attr_len;
+	u32 used;
+	u32 value_len;
+	u16 attr_off;
+	u16 record_off;
+	u16 value_off;
+	int err;
+
+	if (!handle || !ni || !value || !bytes || NInoNonResident(ni) ||
+	    check_add_overflow(pos, (u64)bytes, &end) || end > U16_MAX)
+		return -EINVAL;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return -EINVAL;
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, ctx);
+	if (err)
+		goto out;
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	if (!attr || !mrec || attr->non_resident) {
+		err = -EIO;
+		goto out;
+	}
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	if (record_pos < 0 || record_pos > U16_MAX || attr_len > U16_MAX ||
+	    record_pos > used || attr_len > used - record_pos ||
+	    value_off > attr_len || value_len > attr_len - value_off ||
+	    value_len != ni->data_size || end > value_len ||
+	    pos > U16_MAX - value_off ||
+	    !ntfs_attr_record_flags_match(ni, attr)) {
+		err = -EIO;
+		goto out;
+	}
+	record_off = record_pos;
+	attr_off = value_off + pos;
+	err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+	err = ntfs_log_mft_resident_update(handle, ctx->ntfs_ino->mft_no,
+			record_off, attr_off, (u8 *)attr + attr_off, bytes,
+			value, bytes, &operation_lsn);
+	if (err)
+		goto out;
+	memcpy((u8 *)attr + attr_off, value, bytes);
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ctx->ntfs_ino);
+out:
+	ntfs_attr_put_search_ctx(ctx);
 	return err;
 }
 
@@ -4361,6 +4605,267 @@ int ntfs_attr_allocation_register_home_undo(
 {
 	return ntfs_attr_allocation_register_undo(handle, ni, -1, NULL);
 }
+
+static bool ntfs_attr_has_compressed_size(struct ntfs_inode *ni)
+{
+	return NInoCompressed(ni) || NInoSparse(ni);
+}
+
+static __maybe_unused bool ntfs_attr_deleted_encrypted(struct ntfs_inode *ni)
+{
+	struct ntfs_inode *base_ni;
+
+	if (!NInoEncrypted(ni) || VFS_I(ni)->i_nlink)
+		return false;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	return base_ni && NInoBeingDeleted(base_ni);
+}
+
+static bool ntfs_attr_record_flags_match(struct ntfs_inode *ni,
+		const struct attr_record *attr)
+{
+	if ((!!(attr->flags & ATTR_IS_ENCRYPTED) != !!NInoEncrypted(ni)) ||
+	    ((attr->flags & ATTR_COMPRESSION_MASK) !=
+		    (NInoCompressed(ni) ? ATTR_IS_COMPRESSED : 0)) ||
+	    (!!(attr->flags & ATTR_IS_SPARSE) != !!NInoSparse(ni)))
+		return false;
+	return !NInoCompressed(ni) ||
+		attr->data.non_resident.compression_unit ==
+			STANDARD_COMPRESSION_UNIT;
+}
+
+int ntfs_attr_initialized_grow_log_credits(struct ntfs_volume *vol,
+		bool has_compressed_size)
+{
+	return ntfs_log_mft_attribute_sizes_credits(vol,
+			has_compressed_size);
+}
+
+int ntfs_attr_initialized_grow_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, s64 new_size)
+{
+	struct ntfs_new_attribute_sizes old_sizes = { };
+	struct ntfs_new_attribute_sizes new_sizes = { };
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_inode *base_ni;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	ptrdiff_t record_pos;
+	u64 operation_lsn;
+	u32 attr_len;
+	u32 used;
+	u16 record_off;
+	bool has_compressed_size;
+	int err;
+
+	if (!handle || !ni || !NInoNonResident(ni) || new_size < 0 ||
+	    new_size > ni->data_size)
+		return -EINVAL;
+	if (new_size == ni->initialized_size)
+		return 0;
+	if (NInoEncrypted(ni) || (NInoCompressed(ni) && NInoSparse(ni)))
+		return -EOPNOTSUPP;
+	has_compressed_size = ntfs_attr_has_compressed_size(ni);
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return -EINVAL;
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, ctx);
+	if (err)
+		goto out;
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	if (!attr || !mrec || !attr->non_resident ||
+	    le64_to_cpu(attr->data.non_resident.lowest_vcn) ||
+	    !ntfs_attr_record_flags_match(ni, attr)) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	if (record_pos < 0 || record_pos > U16_MAX || attr_len > U16_MAX ||
+	    record_pos > used || attr_len > used - record_pos ||
+	    le64_to_cpu(attr->data.non_resident.allocated_size) !=
+			ni->allocated_size ||
+	    le64_to_cpu(attr->data.non_resident.data_size) !=
+			ntfs_inode_recorded_data_size(ni) ||
+	    le64_to_cpu(attr->data.non_resident.initialized_size) !=
+			ntfs_inode_recorded_initialized_size(ni) ||
+	    (has_compressed_size &&
+	     le64_to_cpu(attr->data.non_resident.compressed_size) !=
+			ni->itype.compressed.size)) {
+		err = -EIO;
+		goto out;
+	}
+	record_off = record_pos;
+	err = ntfs_attr_size_register_home_undo(handle, ni);
+	if (err)
+		goto out;
+	err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+	old_sizes.alloc_size = attr->data.non_resident.allocated_size;
+	old_sizes.valid_size = attr->data.non_resident.initialized_size;
+	old_sizes.data_size = attr->data.non_resident.data_size;
+	new_sizes = old_sizes;
+	new_sizes.valid_size = cpu_to_le64(NInoPendingEmptyEof(ni) ? 0 : new_size);
+	if (has_compressed_size) {
+		old_sizes.total_size = attr->data.non_resident.compressed_size;
+		new_sizes.total_size = old_sizes.total_size;
+	}
+	err = ntfs_log_mft_attribute_sizes_update(handle,
+			ctx->ntfs_ino->mft_no, record_off, &old_sizes, &new_sizes,
+			has_compressed_size, &operation_lsn);
+	if (err)
+		goto out;
+	attr->data.non_resident.initialized_size = new_sizes.valid_size;
+	if (new_size < ni->initialized_size || new_size > ni->zeroed_size)
+		ni->zeroed_size = new_size;
+	ni->initialized_size = new_size;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ctx->ntfs_ino);
+out:
+	ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+int ntfs_resident_attr_resize_log_credits(struct ntfs_volume *vol,
+		u16 old_size, u16 new_size)
+{
+	if (!vol)
+		return -EINVAL;
+	return ntfs_log_mft_attribute_credits(vol, old_size, new_size);
+}
+
+int ntfs_resident_attr_resize_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, u32 new_size)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_inode *base_ni;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	u8 *new_value = NULL;
+	u8 *old_value = NULL;
+	u64 operation_lsn;
+	u32 allocated;
+	u32 attr_len;
+	u32 new_attr_len;
+	u32 old_size;
+	u32 used;
+	u16 record_off;
+	u16 value_off;
+	ptrdiff_t record_pos;
+	int err;
+
+	if (!handle || !ni || NInoNonResident(ni) || new_size > U16_MAX)
+		return -EINVAL;
+	err = ntfs_attr_size_bounds_check(ni->vol, ni->type, new_size);
+	if (err)
+		return err == -ENOENT ? -EIO : err;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return -EINVAL;
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, ctx);
+	if (err) {
+		if (err == -ENOENT)
+			err = -EIO;
+		goto out;
+	}
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	if (!attr || !mrec || attr->non_resident) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	old_size = le32_to_cpu(attr->data.resident.value_length);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	allocated = le32_to_cpu(mrec->bytes_allocated);
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || !IS_ALIGNED(attr_len, 8) ||
+	    value_off > attr_len || old_size > attr_len - value_off ||
+	    old_size != ni->data_size || ni->allocated_size != ALIGN(old_size, 8) ||
+	    ni->initialized_size != old_size ||
+	    ni->zeroed_size != old_size || used > allocated ||
+	    ((NInoCompressed(ni) || NInoSparse(ni)) &&
+	     ni->itype.compressed.size != ni->allocated_size) ||
+	    record_pos > used || attr_len > used - record_pos ||
+	    check_add_overflow((u32)value_off, new_size, &new_attr_len)) {
+		err = -EIO;
+		goto out;
+	}
+	new_attr_len = ALIGN(new_attr_len, 8);
+	if (new_attr_len > U16_MAX ||
+	    new_attr_len > attr_len + allocated - used) {
+		err = -ENOSPC;
+		goto out;
+	}
+	if (new_size == old_size) {
+		err = 0;
+		goto out;
+	}
+	if (old_size) {
+		old_value = kmemdup((u8 *)attr + value_off, old_size, GFP_NOFS);
+		if (!old_value) {
+			err = -ENOMEM;
+			goto out;
+		}
+	}
+	if (new_size) {
+		new_value = kzalloc(new_size, GFP_NOFS);
+		if (!new_value) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(new_value, (u8 *)attr + value_off,
+				min(old_size, new_size));
+	}
+	record_off = record_pos;
+	err = ntfs_attr_size_register_home_undo(handle, ni);
+	if (err)
+		goto out;
+	err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+	err = ntfs_log_mft_resident_update(handle, ctx->ntfs_ino->mft_no,
+			record_off, value_off, old_value, old_size, new_value,
+			new_size, &operation_lsn);
+	if (err)
+		goto out;
+	err = ntfs_resident_attr_value_resize(mrec, attr, new_size);
+	if (err)
+		goto out;
+	ni->allocated_size = ALIGN(new_size, 8);
+	ni->data_size = new_size;
+	ni->initialized_size = new_size;
+	ni->zeroed_size = new_size;
+	i_size_write(VFS_I(ni), new_size);
+	if (NInoCompressed(ni) || NInoSparse(ni))
+		ni->itype.compressed.size = ni->allocated_size;
+	if (ni->type == AT_DATA && ni->name == AT_UNNAMED)
+		NInoSetFileNameDirty(ni);
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ctx->ntfs_ino);
+	err = 0;
+out:
+	kfree(new_value);
+	kfree(old_value);
+	ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+#define NTFS_ATTR_PREALLOC_MAX_CLUSTERS	SZ_32K
+#define NTFS_ATTR_PREALLOC_MAX_RUNS	8
 
 int ntfs_attr_update_mapping_pairs_log_credits(struct ntfs_volume *vol,
 		u16 old_len, u16 new_len, u64 max_new_extents,
@@ -6171,13 +6676,6 @@ out:
 	return err;
 }
 
-/*
- * ntfs_attr_rm - remove attribute from ntfs inode
- * @ni:		opened ntfs attribute to delete
- *
- * Remove attribute and all it's extents from ntfs inode. If attribute was non
- * resident also free all clusters allocated by attribute.
- */
 int ntfs_attr_rm(struct ntfs_inode *ni)
 {
 	struct ntfs_attr_search_ctx *ctx;
