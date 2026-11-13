@@ -159,5 +159,8 @@ struct ntfs_redo_dirty_page *ntfs_redo_find_dirty_page(
 /* Apply records and refresh changed file names. */
 int ntfs_redo_note_fn_sync(struct ntfs_volume *vol,
 		struct ntfs_redo_env *env, const struct ntfs_log_rec_hdr *lrh);
+void ntfs_redo_sync_file_names(struct ntfs_volume *vol,
+		struct rb_root *fn_sync);
+void ntfs_redo_free_fn_sync(struct rb_root *fn_sync);
 
 #endif /* _LINUX_NTFS_JOURNAL_REPLAY_H */

@@ -1195,6 +1195,19 @@ static int ntfs_redo_apply_hotfix(struct ntfs_redo_env *env,
 	return 0;
 }
 
+/* Write back the MFT records staged by ntfs_redo_commit_mft_record(). */
+static __maybe_unused int ntfs_redo_flush_mft(struct ntfs_volume *vol)
+{
+	int err;
+
+	err = filemap_write_and_wait(vol->mft_ino->i_mapping);
+	if (err)
+		ntfs_error(vol->sb,
+			"Failed to write MFT records after log replay (%d).",
+			-err);
+	return err;
+}
+
 static __maybe_unused int ntfs_redo_load_restart(struct ntfs_volume *vol,
 		const struct restart_page_header *rp,
 		struct ntfs_redo_env *env)
