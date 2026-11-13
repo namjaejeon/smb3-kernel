@@ -26,6 +26,10 @@
 int ntfs_attrlist_need(struct ntfs_inode *ni)
 {
 	struct attr_list_entry *ale;
+	u32 entry_len;
+	u32 name_bytes;
+	u32 remaining;
+	u8 *end;
 
 	if (!ni) {
 		ntfs_debug("Invalid arguments.\n");
@@ -44,10 +48,22 @@ int ntfs_attrlist_need(struct ntfs_inode *ni)
 	}
 
 	ale = (struct attr_list_entry *)ni->attr_list;
-	while ((u8 *)ale < ni->attr_list + ni->attr_list_size) {
+	end = ni->attr_list + ni->attr_list_size;
+	while ((u8 *)ale < end) {
+		remaining = end - (u8 *)ale;
+		if (remaining < sizeof(*ale))
+			return -EIO;
+		entry_len = le16_to_cpu(ale->length);
+		name_bytes = ale->name_length * sizeof(__le16);
+		if (entry_len < sizeof(*ale) || !IS_ALIGNED(entry_len, 8) ||
+		    entry_len > remaining || ale->name_offset > entry_len ||
+		    (ale->name_length && ale->name_offset <
+			    offsetof(struct attr_list_entry, name)) ||
+		    name_bytes > entry_len - ale->name_offset)
+			return -EIO;
 		if (MREF_LE(ale->mft_reference) != ni->mft_no)
 			return 1;
-		ale = (struct attr_list_entry *)((u8 *)ale + le16_to_cpu(ale->length));
+		ale = (struct attr_list_entry *)((u8 *)ale + entry_len);
 	}
 	return 0;
 }
