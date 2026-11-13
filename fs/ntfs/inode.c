@@ -6,9 +6,18 @@
  * Copyright (c) 2025 LG Electronics Co., Ltd.
  */
 
+#include <linux/blkdev.h>
 #include <linux/writeback.h>
 #include <linux/seq_file.h>
 #include <linux/mm.h>
+#include <linux/sched/signal.h>
+#include <linux/list.h>
+#include <linux/sort.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/version.h>
+#include <linux/vmalloc.h>
+#include <linux/xarray.h>
 
 #include "lcnalloc.h"
 #include "time.h"
@@ -19,8 +28,12 @@
 #include "ea.h"
 #include "attrib.h"
 #include "iomap.h"
+#include "logfile.h"
 #include "object_id.h"
 #include "stream.h"
+#include "bitmap.h"
+
+#define ntfs_inode_kvmemdup kvmemdup
 
 /*
  * ntfs_test_inode - compare two (possibly fake) inodes for equality
@@ -461,6 +474,28 @@ static int ntfs_non_resident_dealloc_clusters(struct ntfs_inode *ni)
 	return err;
 }
 
+/**
+ * ntfs_drain_deferred_evictions - evict inodes a checkpoint kept cached
+ * @vol:	ntfs volume
+ *
+ * Must be called without the journal checkpoint lock held.
+ */
+void ntfs_drain_deferred_evictions(struct ntfs_volume *vol)
+{
+	struct ntfs_attr na = { .type = AT_UNUSED };
+	unsigned long mft_no;
+	struct inode *vi;
+	void *entry;
+
+	xa_for_each(&vol->deferred_evictions, mft_no, entry) {
+		xa_erase(&vol->deferred_evictions, mft_no);
+		na.mft_no = mft_no;
+		vi = ilookup5(vol->sb, mft_no, ntfs_test_inode, &na);
+		if (vi)
+			iput(vi);
+	}
+}
+
 int ntfs_drop_big_inode(struct inode *inode)
 {
 	struct ntfs_inode *ni = NTFS_I(inode);
@@ -546,13 +581,22 @@ void __ntfs_init_inode(struct super_block *sb, struct ntfs_inode *ni)
 {
 	ntfs_debug("Entering.");
 	rwlock_init(&ni->size_lock);
-	ni->initialized_size = ni->allocated_size = 0;
+	spin_lock_init(&ni->journal_lsn_lock);
+	ni->journal_lsn = 0;
+	ni->initialized_size = ni->allocated_size = ni->zeroed_size = 0;
+	spin_lock_init(&ni->ordered_lock);
+	init_waitqueue_head(&ni->ordered_wait);
+	ni->ordered_io = NULL;
+	ni->ordered_owner = NULL;
+	ni->ordered_writeback_users = 0;
+	ni->ordered_active = false;
 	ni->seq_no = 0;
 	atomic_set(&ni->count, 1);
 	ni->vol = NTFS_SB(sb);
 	atomic_set(&ni->stream_open_count, 0);
 	ntfs_init_runlist(&ni->runlist);
 	mutex_init(&ni->mrec_lock);
+	mutex_init(&ni->mrec_writeback_lock);
 	if (ni->type == AT_ATTRIBUTE_LIST) {
 		lockdep_set_class(&ni->mrec_lock,
 				  &attr_list_inode_mrec_lock_class);
@@ -584,6 +628,8 @@ void __ntfs_init_inode(struct super_block *sb, struct ntfs_inode *ni)
 	ni->target = NULL;
 	ni->linuxflags = 0;
 	ni->i_dealloc_clusters = 0;
+	ni->delalloc_runs = 0;
+	ni->delalloc_metadata = 0;
 }
 
 /*

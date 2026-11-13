@@ -31,14 +31,6 @@ static unsigned long ntfs_nr_upcase_users;
 
 static struct workqueue_struct *ntfs_wq;
 
-/* Error constants/strings used in inode.c::ntfs_show_options(). */
-enum {
-	/* One of these must be present, default is ON_ERRORS_CONTINUE. */
-	ON_ERRORS_PANIC = 0x01,
-	ON_ERRORS_REMOUNT_RO = 0x02,
-	ON_ERRORS_CONTINUE = 0x04,
-};
-
 static const struct constant_table ntfs_param_enums[] = {
 	{ "panic",		ON_ERRORS_PANIC },
 	{ "remount-ro",		ON_ERRORS_REMOUNT_RO },
@@ -295,7 +287,6 @@ static int ntfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 	return 0;
 }
 
-static int ntfs_sync_volume_dirty_state(struct ntfs_volume *vol);
 
 static int ntfs_reconfigure(struct fs_context *fc)
 {
@@ -576,7 +567,7 @@ int ntfs_set_volume_flags(struct ntfs_volume *vol, __le16 flags)
  *
  * Return 0 on success and -errno on error.
  */
-static int ntfs_sync_volume_dirty_state(struct ntfs_volume *vol)
+int ntfs_sync_volume_dirty_state(struct ntfs_volume *vol)
 {
 	if (NVolHibernated(vol))
 		return 0;
@@ -2062,6 +2053,8 @@ static void ntfs_volume_free(struct ntfs_volume *vol)
 	}
 
 	unload_nls(vol->nls_map);
+	xa_destroy(&vol->retired_mft_records);
+	xa_destroy(&vol->deferred_evictions);
 
 	kvfree(vol->lcn_empty_bits_per_page);
 	kfree(vol->volume_label);
@@ -3015,6 +3008,7 @@ static int ntfs_init_fs_context(struct fs_context *fc)
 		.dmask = 0,
 		.mft_zone_multiplier = 1,
 		.on_errors = ON_ERRORS_CONTINUE,
+		.journal_mode = NTFS_JOURNAL_OFF,
 		.nls_map = load_nls_default(),
 		.preallocated_size = NTFS_DEF_PREALLOC_SIZE,
 	};
@@ -3022,8 +3016,12 @@ static int ntfs_init_fs_context(struct fs_context *fc)
 	NVolSetShowHiddenFiles(vol);
 	NVolSetCaseSensitive(vol);
 	init_rwsem(&vol->mftbmp_lock);
+	xa_init(&vol->retired_mft_records);
+	xa_init(&vol->deferred_evictions);
 	init_rwsem(&vol->lcnbmp_lock);
 	mutex_init(&vol->volume_label_lock);
+	init_rwsem(&vol->journal_lock);
+	mutex_init(&vol->system_index_lock);
 
 	fc->s_fs_info = vol;
 	fc->ops = &ntfs_context_ops;

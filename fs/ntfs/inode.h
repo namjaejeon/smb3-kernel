@@ -10,6 +10,11 @@
 #ifndef _LINUX_NTFS_INODE_H
 #define _LINUX_NTFS_INODE_H
 
+#include <linux/spinlock.h>
+#include <linux/wait.h>
+
+#define NTFS_MNT_IDMAP_CONST const
+
 #include "debug.h"
 
 enum ntfs_inode_mutex_lock_class {
@@ -51,13 +56,15 @@ enum ntfs_inode_mutex_lock_class {
  *   is resident (file and fake inode) or there is no $I30 index allocation
  *   attribute (small directory). In the latter case runlist.rl is always
  *   NULL.
- * @data_size: Copy from the attribute record.
- * @initialized_size: Copy from the attribute record.
+ * @data_size: Logical size, possibly ahead of the attribute record.
+ * @initialized_size: Initialized size, possibly ahead of the attribute record.
  * @allocated_size: Copy from the attribute record.
+ * @zeroed_size: End of initialized or prezeroed data, possibly beyond EOF.
  * @i_crtime: File Creation time.
  * @mrec: MFT record
  * @mrec_lock: Lock for serializing access to the mft record belonging to
  *   this inode.
+ * @mrec_writeback_lock: Serializes the metadata check and journal transaction.
  * @folio: The folio containing the mft record of the inode.
  * @folio_ofs: Offset into the folio at which the mft record begins.
  * @mft_lcn: Number containing the mft record.
@@ -94,12 +101,16 @@ enum ntfs_inode_mutex_lock_class {
  *   record. For fake inodes, the real (base) inode to which the attribute
  *   belongs.
  * @i_dealloc_clusters: delayed allocated clusters.
+ * @delalloc_runs: Journaled DELALLOC runs, protected by runlist.lock.
+ * @delalloc_metadata: Clusters charged for those runs, under the same lock.
  * @target: symlink buffer.
  * @linuxflags: Linux-specific file attributes loaded from the $LINUXFLAGS EA.
  */
 struct ntfs_inode {
 	rwlock_t size_lock;
+	spinlock_t journal_lsn_lock;
 	unsigned long state;
+	u64 journal_lsn;
 	__le32 flags;
 	u64 mft_no;
 	u16 seq_no;
@@ -113,9 +124,17 @@ struct ntfs_inode {
 	s64 data_size;
 	s64 initialized_size;
 	s64 allocated_size;
+	s64 zeroed_size;
+	spinlock_t ordered_lock;
+	wait_queue_head_t ordered_wait;
+	struct ntfs_ordered_io *ordered_io;
+	struct task_struct *ordered_owner;
+	unsigned int ordered_writeback_users;
+	bool ordered_active;
 	struct timespec64 i_crtime;
 	void *mrec;
 	struct mutex mrec_lock;
+	struct mutex mrec_writeback_lock;
 	struct folio *folio;
 	int folio_ofs;
 	s64 mft_lcn[2];
@@ -144,6 +163,8 @@ struct ntfs_inode {
 		struct ntfs_inode *base_ntfs_ino;
 	} ext;
 	unsigned int i_dealloc_clusters;
+	unsigned int delalloc_runs;
+	s64 delalloc_metadata;
 	__le32 reparse_tag;
 	__le32 reparse_flags;
 	char *target;
@@ -178,10 +199,15 @@ struct ntfs_inode {
  * NI_FullyMapped		Runlist is fully mapped.
  * NI_FileNameDirty		FILE_NAME attributes need to be updated.
  * NI_BeingDeleted		ntfs inode is being delated.
+ * NI_Retired			MFT record is free but this inode is still held.
  * NI_BeingCreated		ntfs inode is being created.
  * NI_HasEA			ntfs inode has EA attribute.
  * NI_RunlistDirty		runlist need to be updated.
  * NI_StreamUnlinked		Named stream is unlinked but still open.
+ * NI_EverMapped		File has had a userspace mapping.
+ * NI_GapAppend			Buffered gap append is publishing its size.
+ * NI_PendingEmptyEof		Empty file's delayed data has no persisted EOF yet.
+ * NI_EmptyBufferedWrite	A buffered write is growing an empty file.
  */
 enum {
 	NI_Dirty,
@@ -200,10 +226,15 @@ enum {
 	NI_FullyMapped,
 	NI_FileNameDirty,
 	NI_BeingDeleted,
+	NI_Retired,
 	NI_BeingCreated,
 	NI_HasEA,
 	NI_RunlistDirty,
 	NI_StreamUnlinked,
+	NI_EverMapped,
+	NI_GapAppend,
+	NI_PendingEmptyEof,
+	NI_EmptyBufferedWrite,
 };
 
 /*
@@ -262,9 +293,24 @@ NINO_FNS(FullyMapped)
 NINO_FNS(FileNameDirty)
 TAS_NINO_FNS(FileNameDirty)
 NINO_FNS(BeingDeleted)
+NINO_FNS(Retired)
 NINO_FNS(HasEA)
 NINO_FNS(RunlistDirty)
 NINO_FNS(StreamUnlinked)
+NINO_FNS(EverMapped)
+NINO_FNS(GapAppend)
+NINO_FNS(PendingEmptyEof)
+NINO_FNS(EmptyBufferedWrite)
+
+static inline s64 ntfs_inode_recorded_data_size(struct ntfs_inode *ni)
+{
+	return NInoPendingEmptyEof(ni) ? 0 : ni->data_size;
+}
+
+static inline s64 ntfs_inode_recorded_initialized_size(struct ntfs_inode *ni)
+{
+	return NInoPendingEmptyEof(ni) ? 0 : ni->initialized_size;
+}
 
 /*
  * The full structure containing a ntfs_inode and a vfs struct inode. Used for
@@ -334,10 +380,22 @@ struct inode *ntfs_attr_iget(struct inode *base_vi, __le32 type,
 struct inode *ntfs_index_iget(struct inode *base_vi, __le16 *name,
 		u32 name_len);
 struct inode *ntfs_alloc_big_inode(struct super_block *sb);
+void ntfs_destroy_big_inode(struct inode *inode);
 void ntfs_free_big_inode(struct inode *inode);
 int ntfs_drop_big_inode(struct inode *inode);
+void ntfs_drain_deferred_evictions(struct ntfs_volume *vol);
 void ntfs_evict_big_inode(struct inode *vi);
+bool ntfs_deleted_attribute_reclaimable(__le32 type, u8 name_len, bool recovery);
+int ntfs_reclaim_deleted_attribute(struct inode *vi);
+int ntfs_reclaim_deleted_attributes(struct ntfs_inode *ni, bool recovery);
+int ntfs_recover_unlinked_inodes(struct ntfs_volume *vol);
 void __ntfs_init_inode(struct super_block *sb, struct ntfs_inode *ni);
+
+bool ntfs_ordered_append_enter(struct ntfs_inode *ni);
+void ntfs_ordered_append_exit(struct ntfs_inode *ni);
+bool ntfs_ordered_writeback_enter(struct ntfs_inode *ni,
+		struct ntfs_ordered_io **ordered);
+void ntfs_ordered_writeback_exit(struct ntfs_inode *ni);
 
 static inline void ntfs_init_big_inode(struct inode *vi)
 {
@@ -353,6 +411,8 @@ void ntfs_clear_extent_inode(struct ntfs_inode *ni);
 int ntfs_read_inode_mount(struct inode *vi);
 int ntfs_show_options(struct seq_file *sf, struct dentry *root);
 int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size);
+int ntfs_extend_vfs(struct inode *vi, loff_t new_size);
+int ntfs_extend_delalloc_vfs(struct inode *vi, loff_t new_size);
 
 int ntfs_setattr(const struct mnt_idmap *idmap, struct dentry *dentry,
 		 struct iattr *attr);
@@ -362,6 +422,7 @@ int ntfs_getattr(const struct mnt_idmap *idmap, const struct path *path,
 
 int ntfs_get_block_mft_record(struct ntfs_inode *mft_ni, struct ntfs_inode *ni);
 int __ntfs_write_inode(struct inode *vi, int sync);
+bool ntfs_inode_file_attributes_synced(struct inode *vi);
 int ntfs_inode_attach_all_extents(struct ntfs_inode *ni);
 int ntfs_inode_add_attrlist(struct ntfs_inode *ni);
 int ntfs_inode_free_empty_extents(struct ntfs_inode *ni);
@@ -371,14 +432,17 @@ s64 ntfs_inode_mapping_pread(struct inode *vi, s64 pos, s64 count, u8 *buf);
 s64 ntfs_inode_attr_pread(struct inode *vi, s64 pos, s64 count, u8 *buf);
 s64 ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count, u8 *buf,
 		bool sync);
+s64 ntfs_inode_attr_pwrite_existing(struct inode *vi, s64 pos, s64 count,
+		u8 *buf, bool sync);
 int ntfs_inode_close(struct ntfs_inode *ni);
 
-static inline void ntfs_commit_inode(struct inode *vi)
+static inline int ntfs_commit_inode(struct inode *vi)
 {
-	__ntfs_write_inode(vi, 1);
+	return __ntfs_write_inode(vi, 1);
 }
 
 int ntfs_inode_sync_filename(struct ntfs_inode *ni);
+int ntfs_write_and_wait_range(struct inode *vi, loff_t start, loff_t end);
 int ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 		const loff_t new_size);
 void ntfs_set_vfs_operations(struct inode *inode, mode_t mode, dev_t dev);
