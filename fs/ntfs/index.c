@@ -200,7 +200,7 @@ static void ntfs_index_state_home_release(void *data)
 	kfree(undo);
 }
 
-static __maybe_unused int ntfs_index_state_register_home_undo(
+static int ntfs_index_state_register_home_undo(
 		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
 {
 	struct ntfs_index_state_home_undo *undo;
@@ -413,7 +413,7 @@ static int ntfs_index_allocation_register_home_undo(
  * current attribute.  Keep the old in-memory state undoable, then make the
  * inode describe the newly-created empty stream.
  */
-static __maybe_unused int ntfs_index_allocation_reset_empty_transacted(
+static int ntfs_index_allocation_reset_empty_transacted(
 		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
 {
 	struct ntfs_inode *base_ni;
@@ -522,7 +522,7 @@ static int ntfs_index_block_register_buffer_home_undo(
 	return err;
 }
 
-static __maybe_unused int ntfs_index_block_register_home_undo(
+static int ntfs_index_block_register_home_undo(
 		struct ntfs_log_handle *handle, struct ntfs_index_context *icx)
 {
 	return ntfs_index_block_register_buffer_home_undo(handle, icx,
@@ -1660,7 +1660,7 @@ int ntfs_index_block_initialize_transacted(struct ntfs_log_handle *handle,
 	return ntfs_ib_write(icx, ib);
 }
 
-static __maybe_unused int ntfs_index_block_update_transacted(
+static int ntfs_index_block_update_transacted(
 		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
 		const struct index_block *old_ib, struct index_block *new_ib)
 {
@@ -4016,6 +4016,67 @@ err_out:
 	return ret;
 }
 
+static int ntfs_index_allocation_metadata(struct ntfs_index_context *icx,
+		struct index_header **ih_out, u64 *byte_pos_out,
+		u16 *attr_off_out)
+{
+	struct index_header *ih;
+	u32 entries_off;
+	u32 index_len;
+	u32 allocated_size;
+	u32 first_entry;
+	u32 used_end;
+	u16 entry_len;
+	s64 byte_pos;
+	s64 vcn;
+	ptrdiff_t attr_off;
+
+	if (!icx || !icx->idx_ni || !icx->ia_ni || !icx->ib ||
+	    !icx->entry || icx->is_in_root)
+		return -EINVAL;
+	if (icx->block_size < NTFS_BLOCK_SIZE || icx->block_size > U16_MAX ||
+	    !is_power_of_2(icx->block_size))
+		return -EOPNOTSUPP;
+
+	ih = &icx->ib->index;
+	entries_off = le32_to_cpu(ih->entries_offset);
+	index_len = le32_to_cpu(ih->index_length);
+	allocated_size = le32_to_cpu(ih->allocated_size);
+	if (!IS_ALIGNED(entries_off, 8) || !IS_ALIGNED(index_len, 8) ||
+	    !IS_ALIGNED(allocated_size, 8) || entries_off > index_len ||
+	    index_len > allocated_size ||
+	    allocated_size > icx->block_size -
+			offsetof(struct index_block, index))
+		return -EIO;
+
+	first_entry = offsetof(struct index_block, index) + entries_off;
+	used_end = offsetof(struct index_block, index) + index_len;
+	attr_off = (u8 *)icx->entry - (u8 *)icx->ib;
+	entry_len = le16_to_cpu(icx->entry->length);
+	if (attr_off < first_entry || attr_off > U16_MAX ||
+	    attr_off > used_end - sizeof(struct index_entry_header) ||
+	    entry_len < sizeof(struct index_entry_header) ||
+	    !IS_ALIGNED(entry_len, 8) || entry_len > used_end - attr_off)
+		return -EIO;
+
+	vcn = le64_to_cpu(icx->ib->index_block_vcn);
+	if (vcn < 0 || check_shl_overflow(vcn, icx->vcn_size_bits,
+			&byte_pos))
+		return -EOVERFLOW;
+	*ih_out = ih;
+	*byte_pos_out = byte_pos;
+	*attr_off_out = attr_off;
+	return 0;
+}
+
+static void ntfs_index_root_update_size(struct ntfs_index_context *icx,
+		u32 value_len);
+static int ntfs_index_root_context_refresh(struct ntfs_index_context *icx);
+static int ntfs_index_root_resize_check(const struct mft_record *mrec,
+		const struct attr_record *attr, u32 new_value_len);
+static int ntfs_index_root_move_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx);
+
 static int ntfs_index_entries_validate(struct index_header *ih, bool node)
 {
 	struct index_entry *ie;
@@ -4228,7 +4289,1550 @@ out:
 	return err;
 }
 
-int ntfs_index_add_filename(struct ntfs_inode *ni, struct file_name_attr *fn, u64 mref)
+static int ntfs_index_parent_entry(struct index_header *ih, int pos,
+		s64 child_vcn, struct index_entry **entry_out, u32 *offset_out)
+{
+	struct index_entry *ie;
+	int i;
+
+	if (!ih || pos < 0 || child_vcn < 0 || !entry_out)
+		return -EINVAL;
+	if (ntfs_index_entries_validate(ih, true))
+		return -EIO;
+	ie = ntfs_ie_get_first(ih);
+	for (i = 0; i < pos; i++) {
+		if (ie->flags & INDEX_ENTRY_END)
+			return -EIO;
+		ie = ntfs_ie_get_next(ie);
+	}
+	if (ntfs_ie_get_vcn(ie) != child_vcn)
+		return -EIO;
+	if (offset_out)
+		*offset_out = (u8 *)ie - (u8 *)ntfs_ie_get_first(ih);
+	*entry_out = ie;
+	return 0;
+}
+
+static int ntfs_index_split_allocate_vcn_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		s64 *vcn_out)
+{
+	s64 byte_pos;
+	s64 new_end;
+	s64 vcn;
+	int err;
+
+	if (!handle || !icx || !icx->ia_ni || !vcn_out)
+		return -EINVAL;
+	vcn = ntfs_index_bitmap_get_free_transacted(handle, icx);
+	if (vcn < 0)
+		return vcn;
+	if (check_shl_overflow(vcn, icx->vcn_size_bits, &byte_pos) ||
+	    check_add_overflow(byte_pos, (s64)icx->block_size, &new_end))
+		return -EOVERFLOW;
+	if (new_end > icx->ia_ni->initialized_size) {
+		if (byte_pos != icx->ia_ni->initialized_size)
+			return -EOPNOTSUPP;
+		err = ntfs_index_allocation_extend_transacted(handle, icx,
+				new_end);
+		if (err)
+			return err;
+	}
+	*vcn_out = vcn;
+	return 0;
+}
+
+static int ntfs_index_root_replace_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		struct index_root *new_root, u32 new_root_len);
+
+/*
+ * A resident root has a hard size limit, even in an otherwise empty extent.
+ * Move all entries of @expanded into a new child block and leave the root
+ * with only an end entry pointing to it.  A leaf root becomes a node root.
+ */
+static int ntfs_index_root_raise_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx, struct index_root *expanded)
+{
+	struct index_block *child;
+	struct index_entry *end;
+	u32 entries_len, child_off, root_len;
+	bool leaf = (expanded->index.flags & NODE_MASK) == SMALL_INDEX;
+	s64 vcn;
+	int err;
+
+	if (icx->pindex >= MAX_PARENT_VCN - 1)
+		return -EOPNOTSUPP;
+	entries_len = le32_to_cpu(expanded->index.index_length) -
+		le32_to_cpu(expanded->index.entries_offset);
+	/* A leaf end entry grows by a VCN below; it must not be the only one. */
+	if (leaf && entries_len < 2 * sizeof(struct index_entry_header))
+		return -EIO;
+	child = ntfs_ib_alloc(0, icx->block_size, leaf ? LEAF_NODE : INDEX_NODE);
+	if (!child)
+		return -ENOMEM;
+	child_off = le32_to_cpu(child->index.entries_offset);
+	if (entries_len > le32_to_cpu(child->index.allocated_size) - child_off) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	memcpy(ntfs_ie_get_first(&child->index),
+			ntfs_ie_get_first(&expanded->index), entries_len);
+	child->index.index_length = cpu_to_le32(child_off + entries_len);
+	err = ntfs_index_split_allocate_vcn_transacted(handle, icx, &vcn);
+	if (err)
+		goto out;
+	child->index_block_vcn = cpu_to_le64(vcn);
+	err = ntfs_index_block_initialize_transacted(handle, icx, child);
+	if (err)
+		goto out;
+
+	/* The new root contains only an end entry pointing to the old level. */
+	ntfs_ir_nill(expanded);
+	end = ntfs_ie_get_first(&expanded->index);
+	if (leaf) {
+		end->flags |= INDEX_ENTRY_NODE;
+		end->length = cpu_to_le16(sizeof(struct index_entry_header) +
+				sizeof(s64));
+		expanded->index.flags = LARGE_INDEX;
+	}
+	ntfs_ie_set_vcn(end, vcn);
+	expanded->index.index_length = cpu_to_le32(
+		le32_to_cpu(expanded->index.entries_offset) +
+		le16_to_cpu(end->length));
+	expanded->index.allocated_size = expanded->index.index_length;
+	root_len = offsetof(struct index_root, index) +
+		le32_to_cpu(expanded->index.index_length);
+	/* Allocation growth can move resident attributes. Reacquire the root. */
+	err = ntfs_index_root_context_refresh(icx);
+	if (!err)
+		err = ntfs_index_root_replace_transacted(handle, icx, expanded,
+				root_len);
+out:
+	kvfree(child);
+	return err;
+}
+
+static int ntfs_index_root_insert_median_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		struct index_entry *promoted, s64 right_vcn, int parent_pos)
+{
+	struct index_entry *parent_entry;
+	struct index_root *new_root = NULL;
+	struct index_root *old_root;
+	struct index_header *ih;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	ptrdiff_t record_pos;
+	u64 operation_lsn;
+	u32 attr_len;
+	u32 entries_off;
+	u32 new_allocated;
+	u32 new_index_len;
+	u32 new_root_len;
+	u32 old_allocated;
+	u32 old_index_len;
+	u32 old_root_len;
+	u16 promoted_len;
+	u16 record_off;
+	u16 value_off;
+	int err;
+
+	if (!handle || !icx || !promoted || right_vcn < 0 || parent_pos < 0)
+		return -EINVAL;
+	promoted_len = le16_to_cpu(promoted->length);
+	if (!(promoted->flags & INDEX_ENTRY_NODE) ||
+	    promoted->flags & INDEX_ENTRY_END ||
+	    promoted_len < sizeof(struct index_entry_header) + sizeof(s64) ||
+	    !IS_ALIGNED(promoted_len, 8))
+		return -EIO;
+
+	/* Split allocation can move resident attributes and invalidate the lookup. */
+	err = ntfs_index_root_context_refresh(icx);
+	if (err)
+		return err;
+
+	attr = icx->actx ? icx->actx->attr : NULL;
+	mrec = icx->actx ? icx->actx->mrec : NULL;
+	old_root = icx->ir;
+	if (!attr || !mrec || !old_root || attr->type != AT_INDEX_ROOT ||
+	    attr->non_resident ||
+	    (old_root->index.flags & NODE_MASK) != LARGE_INDEX)
+		return -EOPNOTSUPP;
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	old_root_len = le32_to_cpu(attr->data.resident.value_length);
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || value_off > attr_len ||
+	    old_root_len > attr_len - value_off || old_root_len > U16_MAX ||
+	    old_root != (struct index_root *)((u8 *)attr + value_off))
+		return -EIO;
+	record_off = record_pos;
+	ih = &old_root->index;
+	entries_off = le32_to_cpu(ih->entries_offset);
+	old_index_len = le32_to_cpu(ih->index_length);
+	old_allocated = le32_to_cpu(ih->allocated_size);
+	if (entries_off < sizeof(struct index_header) ||
+	    !IS_ALIGNED(entries_off, 8) || !IS_ALIGNED(old_index_len, 8) ||
+	    !IS_ALIGNED(old_allocated, 8) || entries_off > old_index_len ||
+	    old_index_len > old_allocated ||
+	    old_root_len != offsetof(struct index_root, index) +
+			old_allocated ||
+	    ntfs_index_entries_validate(ih, true))
+		return -EIO;
+	if (check_add_overflow(old_index_len, (u32)promoted_len,
+			&new_index_len))
+		return -EOVERFLOW;
+	new_allocated = max(old_allocated, new_index_len);
+	if (check_add_overflow((u32)offsetof(struct index_root, index),
+			new_allocated, &new_root_len) || new_root_len > U16_MAX)
+		return -EOVERFLOW;
+	new_root = kzalloc(new_root_len, GFP_NOFS);
+	if (!new_root)
+		return -ENOMEM;
+	memcpy(new_root, old_root, old_root_len);
+	new_root->index.allocated_size = cpu_to_le32(new_allocated);
+	err = ntfs_index_parent_entry(&new_root->index, parent_pos,
+			ntfs_ie_get_vcn(promoted), &parent_entry, NULL);
+	if (err)
+		goto out;
+	ntfs_ie_set_vcn(parent_entry, right_vcn);
+	ntfs_ie_insert(&new_root->index, promoted, parent_entry);
+	WARN_ON_ONCE(le32_to_cpu(new_root->index.index_length) !=
+			new_index_len);
+	err = ntfs_index_root_resize_check(mrec, attr, new_root_len);
+	if (err == -ENOSPC && !mrec->base_mft_record) {
+		/*
+		 * A large root can outgrow the base record even though the root
+		 * attribute itself is still resident.  Move the attribute first,
+		 * then redo the metadata lookup so the journal update targets the
+		 * new extent record.
+		 */
+		err = ntfs_index_root_move_transacted(handle, icx);
+		if (err) {
+			if (err != -ENOSPC)
+				ntfs_error(icx->idx_ni->vol->sb,
+					"Transacted index root move failed for inode %llu before parent insertion (error %d).",
+					(unsigned long long)icx->idx_ni->mft_no, err);
+			goto out;
+		}
+		attr = icx->actx ? icx->actx->attr : NULL;
+		mrec = icx->actx ? icx->actx->mrec : NULL;
+		old_root = icx->ir;
+		if (!attr || !mrec || !old_root || attr->type != AT_INDEX_ROOT ||
+			attr->non_resident ||
+			le32_to_cpu(attr->data.resident.value_length) != old_root_len ||
+			old_root != (struct index_root *)((u8 *)attr +
+				le16_to_cpu(attr->data.resident.value_offset))) {
+			err = -EIO;
+			ntfs_error(icx->idx_ni->vol->sb,
+				"Transacted index root move returned invalid metadata for inode %llu (error %d).",
+				(unsigned long long)icx->idx_ni->mft_no, err);
+			goto out;
+		}
+		record_pos = (u8 *)attr - (u8 *)mrec;
+		attr_len = le32_to_cpu(attr->length);
+		value_off = le16_to_cpu(attr->data.resident.value_offset);
+		if (record_pos < 0 || record_pos > U16_MAX ||
+			!IS_ALIGNED(record_pos, 8) || value_off > attr_len ||
+			old_root_len > attr_len - value_off) {
+			err = -EIO;
+			goto out;
+		}
+		record_off = record_pos;
+		err = ntfs_index_root_resize_check(mrec, attr, new_root_len);
+	}
+	if (err == -ENOSPC) {
+		err = ntfs_index_root_raise_transacted(handle, icx, new_root);
+		goto out;
+	}
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index root resize check failed for inode %llu (old value %u, new value %u, error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, old_root_len,
+			new_root_len, err);
+		goto out;
+	}
+
+	err = ntfs_index_state_register_home_undo(handle, icx->idx_ni);
+	if (err)
+		goto out;
+	err = ntfs_attr_mft_register_home_undo(handle,
+			icx->actx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+	err = ntfs_log_mft_resident_update(handle,
+			icx->actx->ntfs_ino->mft_no,
+			record_off, value_off, old_root, old_root_len,
+			new_root, new_root_len, &operation_lsn);
+	if (err)
+		goto out;
+	err = ntfs_resident_attr_value_resize(mrec, attr, new_root_len);
+	if (err)
+		goto out;
+	memcpy((u8 *)attr + value_off, new_root, new_root_len);
+	ntfs_index_root_update_size(icx, new_root_len);
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(icx->actx->ntfs_ino);
+out:
+	kfree(new_root);
+	return err;
+}
+
+static int ntfs_index_parent_insert_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		int depth, struct index_entry *promoted, s64 right_vcn)
+{
+	struct index_entry *end_entry;
+	struct index_entry *left_end;
+	struct index_entry *median;
+	struct index_entry *parent_entry;
+	struct index_entry *promoted_up = NULL;
+	struct index_block *expanded = NULL;
+	struct index_block *left = NULL;
+	struct index_block *parent_new = NULL;
+	struct index_block *parent_old = NULL;
+	struct index_block *right = NULL;
+	struct index_header *ih;
+	s64 new_vcn;
+	s64 parent_vcn;
+	s64 source_vcn;
+	size_t expanded_size;
+	u32 allocated;
+	u32 entries_off;
+	u32 entry_off;
+	u32 index_len;
+	u32 left_index_len;
+	u32 median_len;
+	u32 median_off;
+	u32 new_index_len;
+	u32 right_index_len;
+	u32 tail_len;
+	u16 end_len;
+	u16 promoted_len;
+	int err;
+
+	if (!handle || !icx || !promoted || depth < 0 ||
+	    depth >= MAX_PARENT_VCN)
+		return -EINVAL;
+	parent_vcn = icx->parent_vcn[depth];
+	if (parent_vcn == VCN_INDEX_ROOT_PARENT) {
+		err = ntfs_index_root_insert_median_transacted(handle, icx,
+				promoted, right_vcn, icx->parent_pos[depth]);
+		if (err && err != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				"Transacted index root parent insertion failed for inode %llu (depth %d, right VCN %lld, error %d).",
+				(unsigned long long)icx->idx_ni->mft_no, depth,
+				right_vcn, err);
+		return err;
+	}
+	if (parent_vcn < 0 || depth == 0)
+		return -EIO;
+	promoted_len = le16_to_cpu(promoted->length);
+	if (!(promoted->flags & INDEX_ENTRY_NODE) ||
+	    promoted->flags & INDEX_ENTRY_END ||
+	    promoted_len < sizeof(struct index_entry_header) + sizeof(s64) ||
+	    !IS_ALIGNED(promoted_len, 8))
+		return -EIO;
+
+	parent_old = kvzalloc(icx->block_size, GFP_NOFS);
+	if (!parent_old)
+		return -ENOMEM;
+	err = ntfs_ib_read(icx, parent_vcn, parent_old);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index parent read failed for inode %llu (depth %d, VCN %lld, error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, depth, parent_vcn,
+			err);
+		goto out;
+	}
+	ih = &parent_old->index;
+	entries_off = le32_to_cpu(ih->entries_offset);
+	index_len = le32_to_cpu(ih->index_length);
+	allocated = le32_to_cpu(ih->allocated_size);
+	if (entries_off < sizeof(struct index_header) ||
+	    !IS_ALIGNED(entries_off, 8) || !IS_ALIGNED(index_len, 8) ||
+	    !IS_ALIGNED(allocated, 8) || entries_off > index_len ||
+	    index_len > allocated ||
+	    allocated > icx->block_size -
+			offsetof(struct index_block, index) ||
+	    ntfs_index_entries_validate(ih, true)) {
+		err = -EIO;
+		goto out;
+	}
+	source_vcn = ntfs_ie_get_vcn(promoted);
+	err = ntfs_index_parent_entry(ih, icx->parent_pos[depth], source_vcn,
+			&parent_entry, &entry_off);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index parent entry lookup failed for inode %llu (depth %d, VCN %lld, error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, depth, parent_vcn,
+			err);
+		goto out;
+	}
+	if (check_add_overflow(index_len, (u32)promoted_len,
+			&new_index_len)) {
+		err = -EOVERFLOW;
+		goto out;
+	}
+	if (new_index_len <= allocated) {
+		parent_new = ntfs_index_kvmemdup(parent_old, icx->block_size,
+				GFP_NOFS);
+		if (!parent_new) {
+			err = -ENOMEM;
+			goto out;
+		}
+		parent_entry = (struct index_entry *)
+			((u8 *)ntfs_ie_get_first(&parent_new->index) + entry_off);
+		ntfs_ie_set_vcn(parent_entry, right_vcn);
+		ntfs_ie_insert(&parent_new->index, promoted, parent_entry);
+		WARN_ON_ONCE(le32_to_cpu(parent_new->index.index_length) !=
+				new_index_len);
+		err = ntfs_index_block_update_transacted(handle, icx,
+				parent_old, parent_new);
+		if (err)
+			ntfs_error(icx->idx_ni->vol->sb,
+				"Transacted index parent update failed for inode %llu (depth %d, VCN %lld, error %d).",
+				(unsigned long long)icx->idx_ni->mft_no, depth,
+				parent_vcn, err);
+		goto out;
+	}
+
+	if (check_add_overflow((size_t)icx->block_size,
+			(size_t)promoted_len, &expanded_size)) {
+		err = -EOVERFLOW;
+		goto out;
+	}
+	expanded = kvzalloc(expanded_size, GFP_NOFS);
+	if (!expanded) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(expanded, parent_old, icx->block_size);
+	expanded->index.allocated_size = cpu_to_le32(allocated + promoted_len);
+	parent_entry = (struct index_entry *)
+		((u8 *)ntfs_ie_get_first(&expanded->index) + entry_off);
+	ntfs_ie_set_vcn(parent_entry, right_vcn);
+	ntfs_ie_insert(&expanded->index, promoted, parent_entry);
+	if (WARN_ON_ONCE(le32_to_cpu(expanded->index.index_length) !=
+			new_index_len)) {
+		err = -EIO;
+		goto out;
+	}
+	if (ntfs_index_entries_validate(&expanded->index, true)) {
+		err = -EIO;
+		goto out;
+	}
+
+	median = ntfs_ie_get_median(&expanded->index);
+	median_off = (u8 *)median -
+		(u8 *)ntfs_ie_get_first(&expanded->index);
+	median_len = le16_to_cpu(median->length);
+	if (median->flags & INDEX_ENTRY_END ||
+	    !(median->flags & INDEX_ENTRY_NODE) ||
+	    median_len < sizeof(struct index_entry_header) + sizeof(s64) ||
+	    !IS_ALIGNED(median_len, 8) ||
+	    median_off > new_index_len - entries_off ||
+	    median_len > new_index_len - entries_off - median_off) {
+		err = -EIO;
+		goto out;
+	}
+	end_entry = ntfs_ie_get_last(ntfs_ie_get_first(&expanded->index),
+			(char *)ntfs_ie_get_end(&expanded->index));
+	end_len = le16_to_cpu(end_entry->length);
+	if (!(end_entry->flags & INDEX_ENTRY_END) ||
+	    !(end_entry->flags & INDEX_ENTRY_NODE) ||
+	    end_len < sizeof(struct index_entry_header) + sizeof(s64) ||
+	    !IS_ALIGNED(end_len, 8) ||
+	    (u8 *)end_entry + end_len != ntfs_ie_get_end(&expanded->index)) {
+		err = -EIO;
+		goto out;
+	}
+	left_index_len = entries_off + median_off + end_len;
+	tail_len = new_index_len - entries_off - median_off - median_len;
+	left = ntfs_index_kvmemdup(parent_old, icx->block_size, GFP_NOFS);
+	right = ntfs_ib_alloc(0, icx->block_size, INDEX_NODE);
+	promoted_up = kmemdup(median, median_len, GFP_NOFS);
+	if (!left || !right || !promoted_up) {
+		err = -ENOMEM;
+		goto out;
+	}
+	if (left_index_len > allocated ||
+	    le32_to_cpu(right->index.entries_offset) + tail_len >
+			le32_to_cpu(right->index.allocated_size)) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	memcpy(ntfs_ie_get_first(&left->index),
+			ntfs_ie_get_first(&expanded->index), median_off);
+	left_end = (struct index_entry *)
+		((u8 *)left + offsetof(struct index_block, index) +
+		 entries_off + median_off);
+	memcpy(left_end, end_entry, end_len);
+	ntfs_ie_set_vcn(left_end, ntfs_ie_get_vcn(median));
+	left->index.index_length = cpu_to_le32(left_index_len);
+	memcpy(ntfs_ie_get_first(&right->index), ntfs_ie_get_next(median),
+			tail_len);
+	right_index_len = le32_to_cpu(right->index.entries_offset) + tail_len;
+	right->index.index_length = cpu_to_le32(right_index_len);
+	ntfs_ie_set_vcn(promoted_up, parent_vcn);
+
+	err = ntfs_index_split_allocate_vcn_transacted(handle, icx, &new_vcn);
+	if (err) {
+		if (err != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				"Transacted index parent split VCN allocation failed for inode %llu (depth %d, parent VCN %lld, error %d).",
+				(unsigned long long)icx->idx_ni->mft_no, depth, parent_vcn,
+				err);
+		goto out;
+	}
+	right->index_block_vcn = cpu_to_le64(new_vcn);
+	err = ntfs_index_block_initialize_transacted(handle, icx, right);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index parent split block initialization failed for inode %llu (depth %d, VCN %lld, error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, depth, new_vcn, err);
+		goto out;
+	}
+	err = ntfs_index_parent_insert_transacted(handle, icx, depth - 1,
+			promoted_up, new_vcn);
+	if (err) {
+		if (err != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				"Transacted index parent recursive insertion failed for inode %llu (depth %d, parent VCN %lld, new VCN %lld, error %d).",
+				(unsigned long long)icx->idx_ni->mft_no, depth, parent_vcn,
+				new_vcn, err);
+		goto out;
+	}
+	err = ntfs_index_block_update_transacted(handle, icx, parent_old, left);
+	if (err)
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index parent left update failed for inode %llu (depth %d, VCN %lld, error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, depth, parent_vcn,
+			err);
+out:
+	kfree(promoted_up);
+	kvfree(right);
+	kvfree(parent_new);
+	kvfree(left);
+	kvfree(expanded);
+	kvfree(parent_old);
+	return err;
+}
+
+static __maybe_unused int ntfs_index_internal_block_split_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		int depth, struct index_block *old_ib,
+		struct index_block *expanded)
+{
+	struct index_entry *end_entry;
+	struct index_entry *left_end;
+	struct index_entry *median;
+	struct index_entry *promoted = NULL;
+	struct index_block *left = NULL;
+	struct index_block *right = NULL;
+	s64 new_vcn;
+	s64 old_vcn;
+	u32 allocated;
+	u32 entries_off;
+	u32 left_index_len;
+	u32 median_len;
+	u32 median_off;
+	u32 new_index_len;
+	u32 right_index_len;
+	u32 tail_len;
+	u16 end_len;
+	int err;
+
+	if (!handle || !icx || !old_ib || !expanded || depth < 1 ||
+	    depth >= MAX_PARENT_VCN)
+		return -EINVAL;
+	old_vcn = le64_to_cpu(old_ib->index_block_vcn);
+	allocated = le32_to_cpu(old_ib->index.allocated_size);
+	entries_off = le32_to_cpu(old_ib->index.entries_offset);
+	new_index_len = le32_to_cpu(expanded->index.index_length);
+	if (old_vcn < 0 ||
+	    le64_to_cpu(expanded->index_block_vcn) != old_vcn ||
+	    (old_ib->index.flags & NODE_MASK) != INDEX_NODE ||
+	    (expanded->index.flags & NODE_MASK) != INDEX_NODE ||
+	    entries_off != le32_to_cpu(expanded->index.entries_offset) ||
+	    entries_off < sizeof(struct index_header) ||
+	    !IS_ALIGNED(entries_off, 8) || !IS_ALIGNED(allocated, 8) ||
+	    allocated > icx->block_size -
+			offsetof(struct index_block, index) ||
+	    new_index_len <= allocated ||
+	    ntfs_index_entries_validate(&old_ib->index, true) ||
+	    ntfs_index_entries_validate(&expanded->index, true))
+		return -EIO;
+
+	median = ntfs_ie_get_median(&expanded->index);
+	median_off = (u8 *)median -
+		(u8 *)ntfs_ie_get_first(&expanded->index);
+	median_len = le16_to_cpu(median->length);
+	if (median->flags & INDEX_ENTRY_END ||
+	    !(median->flags & INDEX_ENTRY_NODE) ||
+	    median_len < sizeof(struct index_entry_header) + sizeof(s64) ||
+	    !IS_ALIGNED(median_len, 8) ||
+	    median_off > new_index_len - entries_off ||
+	    median_len > new_index_len - entries_off - median_off)
+		return -EIO;
+	end_entry = ntfs_ie_get_last(ntfs_ie_get_first(&expanded->index),
+			(char *)ntfs_ie_get_end(&expanded->index));
+	end_len = le16_to_cpu(end_entry->length);
+	if (!(end_entry->flags & INDEX_ENTRY_END) ||
+	    !(end_entry->flags & INDEX_ENTRY_NODE) ||
+	    end_len < sizeof(struct index_entry_header) + sizeof(s64) ||
+	    !IS_ALIGNED(end_len, 8) ||
+	    (u8 *)end_entry + end_len != ntfs_ie_get_end(&expanded->index))
+		return -EIO;
+
+	left_index_len = entries_off + median_off + end_len;
+	tail_len = new_index_len - entries_off - median_off - median_len;
+	left = ntfs_index_kvmemdup(old_ib, icx->block_size, GFP_NOFS);
+	right = ntfs_ib_alloc(0, icx->block_size, INDEX_NODE);
+	promoted = kmemdup(median, median_len, GFP_NOFS);
+	if (!left || !right || !promoted) {
+		err = -ENOMEM;
+		goto out;
+	}
+	if (left_index_len > allocated ||
+	    le32_to_cpu(right->index.entries_offset) + tail_len >
+			le32_to_cpu(right->index.allocated_size)) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	memcpy(ntfs_ie_get_first(&left->index),
+			ntfs_ie_get_first(&expanded->index), median_off);
+	left_end = (struct index_entry *)
+		((u8 *)left + offsetof(struct index_block, index) +
+		 entries_off + median_off);
+	memcpy(left_end, end_entry, end_len);
+	ntfs_ie_set_vcn(left_end, ntfs_ie_get_vcn(median));
+	left->index.index_length = cpu_to_le32(left_index_len);
+	memcpy(ntfs_ie_get_first(&right->index), ntfs_ie_get_next(median),
+			tail_len);
+	right_index_len = le32_to_cpu(right->index.entries_offset) + tail_len;
+	right->index.index_length = cpu_to_le32(right_index_len);
+	ntfs_ie_set_vcn(promoted, old_vcn);
+
+	err = ntfs_index_split_allocate_vcn_transacted(handle, icx, &new_vcn);
+	if (err)
+		goto out;
+	right->index_block_vcn = cpu_to_le64(new_vcn);
+	err = ntfs_index_block_initialize_transacted(handle, icx, right);
+	if (err)
+		goto out;
+	err = ntfs_index_parent_insert_transacted(handle, icx, depth - 1,
+			promoted, new_vcn);
+	if (err)
+		goto out;
+	err = ntfs_index_block_update_transacted(handle, icx, old_ib, left);
+out:
+	kfree(promoted);
+	kvfree(right);
+	kvfree(left);
+	return err;
+}
+
+static int ntfs_index_leaf_split_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		struct index_entry *new_entry)
+{
+	struct index_entry *left_end;
+	struct index_entry *left_insert;
+	struct index_entry *median;
+	struct index_entry *promoted = NULL;
+	struct index_entry *right_insert;
+	struct index_block *left = NULL;
+	struct index_block *right = NULL;
+	struct index_header *source_ih;
+	s64 new_vcn;
+	s64 source_byte_pos;
+	u32 block_allocated;
+	u32 entries_off;
+	u32 insert_off;
+	u32 left_index_len;
+	u32 median_len;
+	u32 median_off;
+	u32 old_entries_len;
+	u32 promoted_len;
+	u32 right_insert_off;
+	u32 right_index_len;
+	u32 tail_len;
+	u16 entry_len;
+	u16 source_attr_off;
+	int err;
+
+	if (!handle || !icx || !new_entry || !icx->actx || !icx->ir ||
+	    icx->pindex < 1)
+		return -EOPNOTSUPP;
+	err = ntfs_index_allocation_metadata(icx, &source_ih,
+			&source_byte_pos, &source_attr_off);
+	if (err)
+		return err;
+	if ((source_ih->flags & NODE_MASK) != LEAF_NODE)
+		return -EOPNOTSUPP;
+	if (ntfs_index_entries_validate(source_ih, false))
+		return -EIO;
+	entry_len = le16_to_cpu(new_entry->length);
+	if (entry_len < sizeof(struct index_entry_header) ||
+	    !IS_ALIGNED(entry_len, 8) ||
+	    new_entry->flags & (INDEX_ENTRY_NODE | INDEX_ENTRY_END))
+		return -EINVAL;
+
+	entries_off = le32_to_cpu(source_ih->entries_offset);
+	old_entries_len = le32_to_cpu(source_ih->index_length) - entries_off;
+	block_allocated = le32_to_cpu(source_ih->allocated_size);
+	insert_off = (u8 *)icx->entry -
+		(u8 *)ntfs_ie_get_first(source_ih);
+	median = ntfs_ie_get_median(source_ih);
+	median_off = (u8 *)median - (u8 *)ntfs_ie_get_first(source_ih);
+	median_len = le16_to_cpu(median->length);
+	if (median->flags & (INDEX_ENTRY_NODE | INDEX_ENTRY_END) ||
+	    median_len < sizeof(struct index_entry_header) ||
+	    !IS_ALIGNED(median_len, 8) || median_off > old_entries_len ||
+	    median_len > old_entries_len - median_off ||
+	    insert_off > old_entries_len ||
+	    check_add_overflow(median_len, (u32)sizeof(s64),
+			&promoted_len) || promoted_len > U16_MAX) {
+		err = -EIO;
+		goto out;
+	}
+
+	left = ntfs_index_kvmemdup(icx->ib, icx->block_size, GFP_NOFS);
+	right = ntfs_ib_alloc(0, icx->block_size, LEAF_NODE);
+	promoted = kzalloc(promoted_len, GFP_NOFS);
+	if (!left || !right || !promoted) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(promoted, median, median_len);
+	promoted->length = cpu_to_le16(promoted_len);
+	promoted->flags |= INDEX_ENTRY_NODE;
+	ntfs_ie_set_vcn(promoted, le64_to_cpu(icx->ib->index_block_vcn));
+
+	left_end = ntfs_ie_get_last(ntfs_ie_get_first(&left->index),
+			(char *)ntfs_ie_get_end(&left->index));
+	if (!(left_end->flags & INDEX_ENTRY_END) ||
+	    le16_to_cpu(left_end->length) < sizeof(struct index_entry_header)) {
+		err = -EIO;
+		goto out;
+	}
+	memmove((u8 *)ntfs_ie_get_first(&left->index) + median_off, left_end,
+			le16_to_cpu(left_end->length));
+	left_index_len = entries_off + median_off +
+		le16_to_cpu(left_end->length);
+	left->index.index_length = cpu_to_le32(left_index_len);
+
+	tail_len = old_entries_len - median_off - median_len;
+	if (le32_to_cpu(right->index.entries_offset) + tail_len >
+	    le32_to_cpu(right->index.allocated_size)) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	memcpy(ntfs_ie_get_first(&right->index),
+			(u8 *)ntfs_ie_get_first(source_ih) + median_off + median_len,
+			tail_len);
+	right_index_len = le32_to_cpu(right->index.entries_offset) + tail_len;
+	right->index.index_length = cpu_to_le32(right_index_len);
+
+	if (insert_off <= median_off) {
+		if (entry_len > block_allocated - left_index_len) {
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+		left_insert = (struct index_entry *)
+			((u8 *)ntfs_ie_get_first(&left->index) + insert_off);
+		ntfs_ie_insert(&left->index, new_entry, left_insert);
+	} else {
+		right_insert_off = insert_off - median_off - median_len;
+		if (right_insert_off > tail_len ||
+		    entry_len > le32_to_cpu(right->index.allocated_size) -
+				right_index_len) {
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+		right_insert = (struct index_entry *)
+			((u8 *)ntfs_ie_get_first(&right->index) +
+			 right_insert_off);
+		ntfs_ie_insert(&right->index, new_entry, right_insert);
+	}
+
+	err = ntfs_index_split_allocate_vcn_transacted(handle, icx, &new_vcn);
+	if (err) {
+		if (err != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				"Transacted index leaf split VCN allocation failed for inode %llu (error %d).",
+				(unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	right->index_block_vcn = cpu_to_le64(new_vcn);
+	err = ntfs_index_block_initialize_transacted(handle, icx, right);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index leaf split block initialization failed for inode %llu (VCN %lld, error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, new_vcn, err);
+		goto out;
+	}
+	err = ntfs_index_parent_insert_transacted(handle, icx,
+			icx->pindex - 1, promoted, new_vcn);
+	if (err) {
+		if (err != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				"Transacted index leaf split parent insertion failed for inode %llu (VCN %lld, error %d).",
+				(unsigned long long)icx->idx_ni->mft_no, new_vcn, err);
+		goto out;
+	}
+	err = ntfs_index_block_update_transacted(handle, icx, icx->ib, left);
+	if (err)
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index leaf split left block update failed for inode %llu (VCN %lld, error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, new_vcn, err);
+out:
+	kfree(promoted);
+	kvfree(right);
+	kvfree(left);
+	return err;
+}
+
+static int ntfs_index_allocation_add_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		struct index_entry *ie)
+{
+	struct index_header *ih;
+	u32 index_len;
+	u32 allocated_size;
+	u32 new_index_len;
+	u64 operation_lsn;
+	u64 byte_pos;
+	u16 attr_off;
+	u16 entry_len;
+	int err;
+
+	if (!handle || !ie)
+		return -EINVAL;
+	entry_len = le16_to_cpu(ie->length);
+	if (entry_len < sizeof(struct index_entry_header) ||
+	    !IS_ALIGNED(entry_len, 8) ||
+	    le16_to_cpu(ie->key_length) >
+			entry_len - sizeof(struct index_entry_header) ||
+	    (ie->flags & (INDEX_ENTRY_NODE | INDEX_ENTRY_END)))
+		return -EINVAL;
+	err = ntfs_index_allocation_metadata(icx, &ih, &byte_pos, &attr_off);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index allocation metadata failed for inode %llu (error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+
+	index_len = le32_to_cpu(ih->index_length);
+	allocated_size = le32_to_cpu(ih->allocated_size);
+	if (check_add_overflow(index_len, (u32)entry_len, &new_index_len))
+		return -EOVERFLOW;
+	if (new_index_len > allocated_size) {
+		err = ntfs_index_leaf_split_transacted(handle, icx, ie);
+		if (err && err != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				"Transacted index allocation leaf split failed for inode %llu (index length %u, allocated %u, entry %u, error %d).",
+				(unsigned long long)icx->idx_ni->mft_no, index_len,
+				allocated_size, entry_len, err);
+		return err;
+	}
+
+	err = ntfs_log_index_allocation_add(handle, VFS_I(icx->ia_ni),
+			icx->block_size, byte_pos, attr_off, ie, entry_len,
+			&operation_lsn);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index allocation journal append failed for inode %llu (VCN %lld, error %d).",
+			(unsigned long long)icx->idx_ni->mft_no,
+			le64_to_cpu(icx->ib->index_block_vcn), err);
+		return err;
+	}
+	err = ntfs_index_block_register_home_undo(handle, icx);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index allocation undo registration failed for inode %llu (error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+
+	ntfs_ie_insert(ih, ie, icx->entry);
+	WARN_ON_ONCE(le32_to_cpu(ih->index_length) != new_index_len);
+	icx->ib->lsn = cpu_to_le64(operation_lsn);
+	err = ntfs_icx_ib_write(icx);
+	if (err)
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted index allocation block write failed for inode %llu (VCN %lld, error %d).",
+			(unsigned long long)icx->idx_ni->mft_no,
+			le64_to_cpu(icx->ib->index_block_vcn), err);
+	return err;
+}
+
+static int ntfs_index_root_metadata(struct ntfs_index_context *icx,
+		struct mft_record **mrec_out, struct attr_record **attr_out,
+		struct index_header **ih_out, u16 *record_off_out,
+		u16 *attr_off_out)
+{
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	struct index_header *ih;
+	u32 value_off, value_len, attr_len;
+	u32 entries_off, index_len, allocated_size;
+	u32 record_used, record_allocated;
+	u32 index_base, first_entry, used_end;
+	u16 current_entry_len;
+	ptrdiff_t record_off, attr_off;
+
+	if (!icx || !icx->idx_ni || !icx->entry)
+		return -EINVAL;
+	if (!icx->is_in_root)
+		return -EOPNOTSUPP;
+	if (!icx->ir || !icx->actx || !icx->actx->mrec ||
+	    !icx->actx->attr || !icx->actx->ntfs_ino)
+		return -EIO;
+	mrec = icx->actx->mrec;
+	attr = icx->actx->attr;
+	if (attr->type != AT_INDEX_ROOT || attr->non_resident)
+		return -EIO;
+
+	record_off = (u8 *)attr - (u8 *)mrec;
+	attr_off = (u8 *)icx->entry - (u8 *)attr;
+	if (record_off < 0 || record_off > U16_MAX ||
+	    !IS_ALIGNED(record_off, 8) || attr_off < 0 || attr_off > U16_MAX)
+		return -EIO;
+
+	record_used = le32_to_cpu(mrec->bytes_in_use);
+	record_allocated = le32_to_cpu(mrec->bytes_allocated);
+	attr_len = le32_to_cpu(attr->length);
+	if (record_used > record_allocated || record_off > record_used ||
+	    !IS_ALIGNED(attr_len, 8) ||
+	    attr_len > record_used - record_off)
+		return -EIO;
+
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	if (value_off > attr_len || value_len > attr_len - value_off ||
+	    value_len < sizeof(struct index_root) ||
+	    icx->ir != (struct index_root *)((u8 *)attr + value_off))
+		return -EIO;
+
+	ih = &icx->ir->index;
+	if ((ih->flags & NODE_MASK) != SMALL_INDEX)
+		return -EOPNOTSUPP;
+	entries_off = le32_to_cpu(ih->entries_offset);
+	index_len = le32_to_cpu(ih->index_length);
+	allocated_size = le32_to_cpu(ih->allocated_size);
+	if (!IS_ALIGNED(entries_off, 8) || !IS_ALIGNED(index_len, 8) ||
+	    index_len != allocated_size || entries_off > index_len ||
+	    allocated_size != value_len - offsetof(struct index_root, index))
+		return -EIO;
+
+	index_base = value_off + offsetof(struct index_root, index);
+	current_entry_len = le16_to_cpu(icx->entry->length);
+	if (check_add_overflow(index_base, entries_off, &first_entry) ||
+	    check_add_overflow(index_base, index_len, &used_end) ||
+	    first_entry > used_end || attr_off < first_entry ||
+	    attr_off > used_end || used_end > attr_len ||
+	    used_end - attr_off < sizeof(struct index_entry_header) ||
+	    current_entry_len < sizeof(struct index_entry_header) ||
+	    !IS_ALIGNED(current_entry_len, 8) ||
+	    current_entry_len > used_end - attr_off)
+		return -EIO;
+
+	*mrec_out = mrec;
+	*attr_out = attr;
+	*ih_out = ih;
+	*record_off_out = record_off;
+	*attr_off_out = attr_off;
+	return 0;
+}
+
+static void ntfs_index_root_update_size(struct ntfs_index_context *icx,
+		u32 value_len)
+{
+	icx->idx_ni->data_size = value_len;
+	icx->idx_ni->initialized_size = value_len;
+	if (icx->idx_ni->zeroed_size < value_len)
+		icx->idx_ni->zeroed_size = value_len;
+	icx->idx_ni->allocated_size = ALIGN(value_len, 8);
+	i_size_write(VFS_I(icx->idx_ni), value_len);
+}
+
+/*
+ * Refresh the root after resident attributes move or grow.
+ * Attribute-list growth changes the MFT layout, and root relocation changes
+ * the owning record and list reference, so cached pointers must be reacquired.
+ */
+static int ntfs_index_root_context_refresh(struct ntfs_index_context *icx)
+{
+	struct attr_record *attr;
+	int err;
+
+	if (!icx || !icx->idx_ni)
+		return -EINVAL;
+	if (icx->actx) {
+		ntfs_attr_put_search_ctx(icx->actx);
+		icx->actx = NULL;
+	}
+	icx->ir = NULL;
+	icx->actx = ntfs_attr_get_search_ctx(icx->idx_ni, NULL);
+	if (!icx->actx)
+		return -ENOMEM;
+	err = ntfs_attr_lookup(AT_INDEX_ROOT, icx->name, icx->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, icx->actx);
+	if (err)
+		goto err_out;
+	attr = icx->actx->attr;
+	if (!attr || attr->type != AT_INDEX_ROOT || attr->non_resident)
+		goto err_eio;
+	if (le16_to_cpu(attr->data.resident.value_offset) >
+			le32_to_cpu(attr->length) ||
+		le32_to_cpu(attr->data.resident.value_length) <
+			sizeof(struct index_root) ||
+		le32_to_cpu(attr->data.resident.value_length) >
+			le32_to_cpu(attr->length) -
+			le16_to_cpu(attr->data.resident.value_offset))
+		goto err_eio;
+	icx->ir = (struct index_root *)((u8 *)attr +
+			le16_to_cpu(attr->data.resident.value_offset));
+	return 0;
+
+err_eio:
+	err = -EIO;
+err_out:
+	ntfs_attr_put_search_ctx(icx->actx);
+	icx->actx = NULL;
+	icx->ir = NULL;
+	return err;
+}
+
+/* Return whether a resident root value can grow in its current MFT record. */
+static int ntfs_index_root_resize_check(const struct mft_record *mrec,
+		const struct attr_record *attr, u32 new_value_len)
+{
+	u32 attr_len;
+	u32 new_attr_len;
+	u32 used;
+	u32 allocated;
+	u32 new_used;
+	u16 value_off;
+
+	if (!mrec || !attr || attr->type != AT_INDEX_ROOT || attr->non_resident)
+		return -EINVAL;
+	attr_len = le32_to_cpu(attr->length);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	allocated = le32_to_cpu(mrec->bytes_allocated);
+	if (!IS_ALIGNED(attr_len, 8) || value_off > attr_len ||
+		used > allocated || attr_len > used ||
+		check_add_overflow((u32)value_off, new_value_len, &new_attr_len))
+		return -EIO;
+	new_attr_len = ALIGN(new_attr_len, 8);
+	if (new_attr_len <= attr_len)
+		return 0;
+	if (check_add_overflow(used - attr_len, new_attr_len, &new_used))
+		return -EOVERFLOW;
+	if (new_used > allocated)
+		return -ENOSPC;
+	/* Keep the base-record root headroom rule as ntfs_attr_record_resize(). */
+	if (!le64_to_cpu(mrec->base_mft_record) && allocated >= 120 &&
+		allocated - new_used < 120 &&
+		allocated - used >= 120)
+		return -ENOSPC;
+	return 0;
+}
+
+/* Move a full resident root to an extent before growing it in a transaction. */
+static int ntfs_index_root_move_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx)
+{
+	struct ntfs_inode *base_ni;
+	struct ntfs_inode *target_ni = NULL;
+	struct mft_record *target_mrec = NULL;
+	int err;
+
+	if (!handle || !icx || !icx->idx_ni || !icx->actx ||
+		!icx->actx->attr || icx->actx->attr->type != AT_INDEX_ROOT)
+		return -EINVAL;
+	base_ni = NInoAttr(icx->idx_ni) ? icx->idx_ni->ext.base_ntfs_ino :
+		icx->idx_ni;
+	if (!base_ni)
+		return -EINVAL;
+	if (!NInoAttrList(base_ni)) {
+		/* Publish the initial list before moving the root itself. */
+		ntfs_attr_put_search_ctx(icx->actx);
+		icx->actx = NULL;
+		icx->ir = NULL;
+		err = ntfs_inode_add_attrlist_transacted(handle, base_ni);
+		if (err)
+			return err;
+		err = ntfs_index_root_context_refresh(icx);
+		if (err)
+			return err;
+	}
+	if (icx->actx->ntfs_ino != base_ni)
+		return 0;
+	if (!icx->actx->al_entry)
+		return -EOPNOTSUPP;
+	err = ntfs_mft_record_alloc_transacted(handle, base_ni->vol,
+			&target_ni, base_ni, &target_mrec);
+	if (err)
+		return err;
+	err = ntfs_attr_record_move_to_new_extent_transacted(handle,
+			icx->actx, target_ni, target_mrec, NULL, 0);
+	unmap_mft_record(target_ni);
+	if (err)
+		return err;
+	return ntfs_index_root_context_refresh(icx);
+}
+
+/*
+ * Push a full leaf root down into the index allocation that a previous
+ * collapse (or another implementation) left behind.  The initial reparent
+ * below only handles an index that has no allocation attributes yet.
+ */
+static int ntfs_index_leaf_root_raise_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		struct index_entry *new_entry)
+{
+	struct index_root *old_root = icx->ir;
+	struct index_root *expanded;
+	struct attr_record *attr = icx->actx->attr;
+	u32 entry_len = le16_to_cpu(new_entry->length);
+	u32 entries_off = le32_to_cpu(old_root->index.entries_offset);
+	u32 index_len = le32_to_cpu(old_root->index.index_length);
+	u32 old_root_len = le32_to_cpu(attr->data.resident.value_length);
+	ptrdiff_t entry_pos;
+	int err;
+
+	if ((old_root->index.flags & NODE_MASK) != SMALL_INDEX)
+		return -EOPNOTSUPP;
+	entry_pos = (u8 *)icx->entry - (u8 *)ntfs_ie_get_first(&old_root->index);
+	if (entries_off > index_len || entry_pos < 0 ||
+	    entry_pos > index_len - entries_off ||
+	    old_root_len < offsetof(struct index_root, index) + index_len)
+		return -EIO;
+
+	expanded = kzalloc(old_root_len + entry_len, GFP_NOFS);
+	if (!expanded)
+		return -ENOMEM;
+	memcpy(expanded, old_root, old_root_len);
+	ntfs_ie_insert(&expanded->index, new_entry,
+			(struct index_entry *)((u8 *)ntfs_ie_get_first(&expanded->index) +
+				entry_pos));
+	expanded->index.allocated_size = expanded->index.index_length;
+
+	err = ntfs_index_state_register_home_undo(handle, icx->idx_ni);
+	if (err)
+		goto out;
+	if (!icx->ia_ni) {
+		icx->ia_ni = ntfs_ia_open(icx, icx->idx_ni);
+		if (!icx->ia_ni) {
+			err = -ENOENT;
+			goto out;
+		}
+	}
+	err = ntfs_index_inode_state_register_home_undo(handle, icx->ia_ni);
+	if (err)
+		goto out;
+	err = ntfs_index_root_raise_transacted(handle, icx, expanded);
+	if (!err)
+		NInoSetIndexAllocPresent(icx->idx_ni);
+out:
+	if (err && err != -ENOSPC)
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index root push-down into existing allocation failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+	kfree(expanded);
+	return err;
+}
+
+static int ntfs_index_root_reparent_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		struct index_entry *new_entry, struct mft_record *mrec,
+		struct attr_record *attr, u16 record_off)
+{
+	struct index_entry *block_entry;
+	struct index_entry *root_entry;
+	struct index_block *ib = NULL;
+	struct index_root *new_root = NULL;
+	struct index_root *old_root = icx->ir;
+	u8 bitmap[8] = { };
+	u64 operation_lsn;
+	u32 block_index_len;
+	u32 entry_pos;
+	u32 entries_off;
+	u32 new_root_len;
+	u32 old_root_len;
+	u32 root_buffer_len;
+	u32 block_allocated;
+	ptrdiff_t insertion_pos;
+	ptrdiff_t record_pos;
+	u16 entry_len;
+	u16 value_off;
+	bool has_alloc, has_bitmap;
+	int err;
+
+	if (!old_root || !icx->entry || !icx->actx ||
+	    icx->block_size < NTFS_BLOCK_SIZE ||
+	    icx->block_size > U16_MAX ||
+	    !is_power_of_2(icx->block_size))
+		return -EOPNOTSUPP;
+	has_alloc = ntfs_attr_exist(icx->idx_ni, AT_INDEX_ALLOCATION,
+			icx->name, icx->name_len);
+	has_bitmap = ntfs_attr_exist(icx->idx_ni, AT_BITMAP, icx->name,
+			icx->name_len);
+	if (has_alloc != has_bitmap)
+		return -EOPNOTSUPP;
+	if (has_alloc)
+		return ntfs_index_leaf_root_raise_transacted(handle, icx,
+				new_entry);
+
+	entry_len = le16_to_cpu(new_entry->length);
+	entries_off = le32_to_cpu(old_root->index.entries_offset);
+	old_root_len = le32_to_cpu(attr->data.resident.value_length);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	insertion_pos = (u8 *)icx->entry -
+		(u8 *)ntfs_ie_get_first(&old_root->index);
+	if (insertion_pos < 0 || insertion_pos > U32_MAX ||
+	    insertion_pos > le32_to_cpu(old_root->index.index_length) -
+			entries_off)
+		return -EIO;
+	entry_pos = insertion_pos;
+
+	ib = ntfs_ir_to_ib(old_root, 0);
+	if (!ib) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index reparent could not build VCN 0 block for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, -ENOMEM);
+		return -ENOMEM;
+	}
+	block_index_len = le32_to_cpu(ib->index.index_length);
+	block_allocated = le32_to_cpu(ib->index.allocated_size);
+	if (block_index_len > block_allocated ||
+	    entry_len > block_allocated - block_index_len) {
+		err = -EOPNOTSUPP;
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index reparent cannot fit VCN 0 entry for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	block_entry = (struct index_entry *)
+		((u8 *)ntfs_ie_get_first(&ib->index) + entry_pos);
+	ntfs_ie_insert(&ib->index, new_entry, block_entry);
+
+	if (check_add_overflow(entries_off,
+			(u32)sizeof(struct index_entry_header) + sizeof(s64),
+			&block_index_len) ||
+	    check_add_overflow((u32)offsetof(struct index_root, index),
+			block_index_len, &new_root_len) ||
+	    new_root_len > U16_MAX || old_root_len > U16_MAX) {
+		err = -EOVERFLOW;
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index reparent root size overflow for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	err = ntfs_index_root_resize_check(mrec, attr, new_root_len);
+	if (err == -ENOSPC && !mrec->base_mft_record) {
+		err = ntfs_index_root_move_transacted(handle, icx);
+		if (err)
+			goto out;
+		attr = icx->actx ? icx->actx->attr : NULL;
+		mrec = icx->actx ? icx->actx->mrec : NULL;
+		old_root = icx->ir;
+		if (!attr || !mrec || !old_root || attr->type != AT_INDEX_ROOT ||
+		    attr->non_resident ||
+		    le32_to_cpu(attr->data.resident.value_length) != old_root_len ||
+		    old_root != (struct index_root *)((u8 *)attr +
+				le16_to_cpu(attr->data.resident.value_offset))) {
+			err = -EIO;
+			goto out;
+		}
+		record_pos = (u8 *)attr - (u8 *)mrec;
+		value_off = le16_to_cpu(attr->data.resident.value_offset);
+		if (record_pos < 0 || record_pos > U16_MAX ||
+		    !IS_ALIGNED(record_pos, 8) ||
+		    value_off > le32_to_cpu(attr->length) ||
+		    old_root_len > le32_to_cpu(attr->length) - value_off) {
+			err = -EIO;
+			goto out;
+		}
+		record_off = record_pos;
+		err = ntfs_index_root_resize_check(mrec, attr, new_root_len);
+	}
+	if (err)
+		goto out;
+	root_buffer_len = max(old_root_len, new_root_len);
+	new_root = kzalloc(root_buffer_len, GFP_NOFS);
+	if (!new_root) {
+		err = -ENOMEM;
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index reparent root allocation failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	memcpy(new_root, old_root, old_root_len);
+	ntfs_ir_nill(new_root);
+	root_entry = ntfs_ie_get_first(&new_root->index);
+	root_entry->flags |= INDEX_ENTRY_NODE;
+	root_entry->length = cpu_to_le16(sizeof(struct index_entry_header) +
+			sizeof(s64));
+	ntfs_ie_set_vcn(root_entry, 0);
+	new_root->index.flags = LARGE_INDEX;
+	new_root->index.index_length = cpu_to_le32(block_index_len);
+	new_root->index.allocated_size = cpu_to_le32(block_index_len);
+
+	err = ntfs_index_state_register_home_undo(handle, icx->idx_ni);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index reparent state undo registration failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	icx->ia_ni = ntfs_ia_open(icx, icx->idx_ni);
+	if (!icx->ia_ni) {
+		err = -ENOENT;
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index reparent could not open index allocation for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	err = ntfs_index_inode_state_register_home_undo(handle, icx->ia_ni);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index reparent allocation state undo registration failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	err = ntfs_attr_mft_register_home_undo(handle,
+			icx->actx->ntfs_ino, mrec);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index root undo registration failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	err = ntfs_log_mft_resident_update(handle,
+			icx->actx->ntfs_ino->mft_no,
+			record_off, value_off, old_root, old_root_len,
+			new_root, new_root_len, &operation_lsn);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index root journal failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	err = ntfs_resident_attr_value_resize(mrec, attr, new_root_len);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index root resize failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	memcpy((u8 *)attr + value_off, new_root, new_root_len);
+	ntfs_index_root_update_size(icx, new_root_len);
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(icx->actx->ntfs_ino);
+
+	ntfs_attr_put_search_ctx(icx->actx);
+	icx->actx = NULL;
+	icx->ir = NULL;
+	icx->entry = NULL;
+
+	err = ntfs_attr_add_transacted(handle, icx->idx_ni,
+			AT_INDEX_ALLOCATION, icx->name, icx->name_len, NULL, 0);
+	if (err) {
+		if (err != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				   "Initial index reparent failed at index allocation attribute for inode %llu (error %d).",
+				   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	err = ntfs_attr_add_transacted(handle, icx->idx_ni, AT_BITMAP,
+			icx->name, icx->name_len, bitmap, sizeof(bitmap));
+	if (err) {
+		if (err != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				   "Initial index reparent failed at index bitmap attribute for inode %llu (error %d).",
+				   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+
+	/*
+	 * The index inode was opened before the new attribute was added.  It can
+	 * therefore be a cached inode from an earlier allocation, rather than the
+	 * empty stream just created above.
+	 */
+	err = ntfs_index_allocation_reset_empty_transacted(handle, icx->ia_ni);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index reparent could not refresh the allocation inode for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	/* The inode was opened before the new on-disk attribute existed. */
+	NInoSetNonResident(icx->ia_ni);
+	NInoSetIndexAllocPresent(icx->ia_ni);
+	icx->ia_ni->type = AT_INDEX_ALLOCATION;
+	err = ntfs_index_allocation_extend_transacted(handle, icx,
+			icx->block_size);
+	if (err) {
+		if (err != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				   "Initial index allocation growth failed for inode %llu (error %d).",
+				   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	VFS_I(icx->ia_ni)->i_blocks = icx->ia_ni->allocated_size >> 9;
+	err = ntfs_index_bitmap_modify_transacted(handle, icx, 0, true);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index bitmap update failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	err = ntfs_index_block_initialize_transacted(handle, icx, ib);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Initial index block initialization failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+
+	NInoSetIndexAllocPresent(icx->idx_ni);
+	err = 0;
+out:
+	kfree(new_root);
+	kvfree(ib);
+	return err;
+}
+
+static int ntfs_index_root_add_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx, struct index_entry *ie)
+{
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	struct index_header *ih;
+	u32 record_used, record_allocated, free_space, attr_len, value_len;
+	u32 index_len, allocated_size, new_attr_len, new_value_len;
+	u32 new_index_len, new_allocated_size;
+	u64 operation_lsn;
+	u16 record_off, attr_off, entry_len;
+	int err;
+
+	if (!handle || !icx || !ie)
+		return -EINVAL;
+	entry_len = le16_to_cpu(ie->length);
+	if (entry_len < sizeof(struct index_entry_header) ||
+	    !IS_ALIGNED(entry_len, 8) ||
+	    le16_to_cpu(ie->key_length) >
+		entry_len - sizeof(struct index_entry_header) ||
+	    (ie->flags & (INDEX_ENTRY_NODE | INDEX_ENTRY_END)))
+		return -EINVAL;
+
+	err = ntfs_index_lookup(&ie->key, le16_to_cpu(ie->key_length), icx);
+	if (!err)
+		return -EEXIST;
+	if (err != -ENOENT) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted filename index lookup failed for inode %llu (error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+
+	err = ntfs_index_root_metadata(icx, &mrec, &attr, &ih,
+			&record_off, &attr_off);
+	if (err && (err != -EOPNOTSUPP || icx->is_in_root)) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted filename index root metadata failed for inode %llu (error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, err);
+	}
+	if (err)
+		return err;
+
+	record_used = le32_to_cpu(mrec->bytes_in_use);
+	record_allocated = le32_to_cpu(mrec->bytes_allocated);
+	free_space = record_allocated - record_used;
+	attr_len = le32_to_cpu(attr->length);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	index_len = le32_to_cpu(ih->index_length);
+	allocated_size = le32_to_cpu(ih->allocated_size);
+	if (check_add_overflow(attr_len, (u32)entry_len, &new_attr_len) ||
+	    check_add_overflow(value_len, (u32)entry_len, &new_value_len) ||
+	    check_add_overflow(index_len, (u32)entry_len, &new_index_len) ||
+	    check_add_overflow(allocated_size, (u32)entry_len,
+			&new_allocated_size))
+		return -EOVERFLOW;
+
+	if (entry_len > free_space ||
+		(entry_len + 120 > free_space && free_space >= 120)) {
+		err = ntfs_index_root_reparent_transacted(handle, icx, ie,
+				mrec, attr, record_off);
+		if (err && err != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				"Transacted filename index root reparent failed for inode %llu (entry %u, free %u, error %d).",
+				(unsigned long long)icx->idx_ni->mft_no, entry_len,
+				free_space, err);
+		return err;
+	}
+	if (new_attr_len > U16_MAX || new_value_len > U16_MAX)
+		return -E2BIG;
+
+	err = ntfs_index_state_register_home_undo(handle, icx->idx_ni);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted filename index state undo registration failed for inode %llu (error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+	err = ntfs_attr_mft_register_home_undo(handle,
+		icx->actx->ntfs_ino, mrec);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted filename index MFT undo registration failed for inode %llu (error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+	err = ntfs_log_index_root_add(handle, icx->actx->ntfs_ino->mft_no,
+			record_off, attr_off, ie, entry_len, &operation_lsn);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted filename index root journal failed for inode %llu (error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+
+	err = ntfs_attr_record_resize(mrec, attr, new_attr_len);
+	if (WARN_ON_ONCE(err)) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			"Transacted filename index root resize failed for inode %llu (new attr length %u, free %u, error %d).",
+			(unsigned long long)icx->idx_ni->mft_no, new_attr_len,
+			free_space, err);
+		return -EIO;
+	}
+	attr->data.resident.value_length = cpu_to_le32(new_value_len);
+	ih->allocated_size = cpu_to_le32(new_allocated_size);
+	ntfs_ie_insert(ih, ie, icx->entry);
+	WARN_ON_ONCE(le32_to_cpu(ih->index_length) != new_index_len);
+
+	ntfs_index_root_update_size(icx, new_value_len);
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(icx->actx->ntfs_ino);
+	return 0;
+}
+
+/*
+ * ntfs_index_add_filename - add filename to directory index
+ * @ni:		ntfs inode describing directory to which index add filename
+ * @fn:		FILE_NAME attribute to add
+ * @mref:	reference of the inode which @fn describes
+ */
+static int __ntfs_index_add_filename(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, struct file_name_attr *fn, u64 mref)
 {
 	struct index_entry *ie;
 	struct ntfs_index_context *icx;
@@ -4260,11 +5864,147 @@ int ntfs_index_add_filename(struct ntfs_inode *ni, struct file_name_attr *fn, u6
 		goto out;
 	}
 
-	err = ntfs_ie_add(icx, ie);
+	if (handle) {
+		err = ntfs_index_root_add_transacted(handle, icx, ie);
+		if (err == -EOPNOTSUPP && !icx->is_in_root && icx->ib)
+			err = ntfs_index_allocation_add_transacted(handle, icx, ie);
+	} else
+		err = ntfs_ie_add(icx, ie);
+	if (err && err != -ENOSPC && handle)
+		ntfs_error(ni->vol->sb,
+			"Transacted filename index insertion failed for inode %llu (in_root %d, error %d).",
+			(unsigned long long)ni->mft_no, icx->is_in_root, err);
 	ntfs_index_ctx_put(icx);
 out:
 	kfree(ie);
 	return err;
+}
+
+int ntfs_index_add_filename(struct ntfs_inode *ni, struct file_name_attr *fn,
+		u64 mref)
+{
+	return __ntfs_index_add_filename(NULL, ni, fn, mref);
+}
+
+int ntfs_index_add_filename_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, struct file_name_attr *fn, u64 mref)
+{
+	if (!handle)
+		return -EINVAL;
+	return __ntfs_index_add_filename(handle, ni, fn, mref);
+}
+
+int ntfs_index_entry_add_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx, struct index_entry *ie)
+{
+	int err;
+
+	if (!handle || !icx || !ie)
+		return -EINVAL;
+	err = ntfs_index_root_add_transacted(handle, icx, ie);
+	if (err == -EOPNOTSUPP && !icx->is_in_root && icx->ib)
+		err = ntfs_index_allocation_add_transacted(handle, icx, ie);
+	return err;
+}
+
+static int ntfs_index_root_replace_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		struct index_root *new_root, u32 new_root_len)
+{
+	struct index_root *old_root;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	ptrdiff_t record_pos;
+	u64 operation_lsn;
+	u32 attr_len;
+	u32 entries_off;
+	u32 index_len;
+	u32 new_allocated;
+	u32 old_root_len;
+	u16 record_off;
+	u16 value_off;
+	bool node;
+	int err;
+
+	if (!handle || !icx || !new_root)
+		return -EINVAL;
+	attr = icx->actx ? icx->actx->attr : NULL;
+	mrec = icx->actx ? icx->actx->mrec : NULL;
+	old_root = icx->ir;
+	if (!attr || !mrec || !old_root || attr->type != AT_INDEX_ROOT ||
+	    attr->non_resident)
+		return -EOPNOTSUPP;
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	old_root_len = le32_to_cpu(attr->data.resident.value_length);
+	entries_off = le32_to_cpu(new_root->index.entries_offset);
+	index_len = le32_to_cpu(new_root->index.index_length);
+	new_allocated = le32_to_cpu(new_root->index.allocated_size);
+	node = (new_root->index.flags & NODE_MASK) == LARGE_INDEX;
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || value_off > attr_len ||
+	    old_root_len > attr_len - value_off || old_root_len > U16_MAX ||
+	    new_root_len > U16_MAX ||
+	    old_root != (struct index_root *)((u8 *)attr + value_off) ||
+	    entries_off < sizeof(struct index_header) ||
+	    !IS_ALIGNED(entries_off, 8) || !IS_ALIGNED(index_len, 8) ||
+	    !IS_ALIGNED(new_allocated, 8) || entries_off > index_len ||
+	    index_len > new_allocated ||
+	    new_root_len != offsetof(struct index_root, index) +
+			new_allocated ||
+	    ntfs_index_entries_validate(&new_root->index, node))
+		return -EIO;
+	err = ntfs_index_root_resize_check(mrec, attr, new_root_len);
+	if (err == -ENOSPC && node) {
+		err = ntfs_index_root_raise_transacted(handle, icx, new_root);
+		if (err)
+			ntfs_error(icx->idx_ni->vol->sb,
+				   "Index root growth could not fit the resident MFT record and root raise failed for inode %llu (new size %u, error %d).",
+				   (unsigned long long)icx->idx_ni->mft_no,
+				   new_root_len, err);
+		return err;
+	}
+	if (err) {
+		if (err == -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb,
+				   "Resident index root growth does not fit the MFT record for inode %llu (new size %u, error %d).",
+				   (unsigned long long)icx->idx_ni->mft_no,
+				   new_root_len, err);
+		return err;
+	}
+	record_off = record_pos;
+	err = ntfs_index_state_register_home_undo(handle, icx->idx_ni);
+	if (err)
+		return err;
+	err = ntfs_attr_mft_register_home_undo(handle,
+			icx->actx->ntfs_ino, mrec);
+	if (err)
+		return err;
+	err = ntfs_log_mft_resident_update(handle,
+			icx->actx->ntfs_ino->mft_no,
+			record_off, value_off, old_root, old_root_len,
+			new_root, new_root_len, &operation_lsn);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index root replacement journal update failed for inode %llu (old size %u, new size %u, error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, old_root_len,
+			   new_root_len, err);
+		return err;
+	}
+	err = ntfs_resident_attr_value_resize(mrec, attr, new_root_len);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index root resident resize failed after preflight for inode %llu (old size %u, new size %u, error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, old_root_len,
+			   new_root_len, err);
+		return err;
+	}
+	memcpy((u8 *)attr + value_off, new_root, new_root_len);
+	ntfs_index_root_update_size(icx, new_root_len);
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(icx->actx->ntfs_ino);
+	return 0;
 }
 
 static int ntfs_ih_takeout(struct ntfs_index_context *icx, struct index_header *ih,
