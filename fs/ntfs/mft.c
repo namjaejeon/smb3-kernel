@@ -17,6 +17,7 @@
 
 #include "bitmap.h"
 #include "lcnalloc.h"
+#include "logfile_internal.h"
 #include "mft.h"
 #include "ntfs.h"
 
@@ -452,6 +453,7 @@ struct ntfs_mft_io_unit {
 
 struct ntfs_mft_write_ctx {
 	struct folio *folio;
+	struct page *io_page;
 	struct address_space *mapping;
 	struct ntfs_volume *vol;
 	struct completion *done;
@@ -493,6 +495,7 @@ static void ntfs_mft_end_io(struct bio *bio)
 			   err);
 	}
 
+	__free_page(ctx->io_page);
 	if (!done)
 		bio_put(bio);
 	folio_end_writeback(folio);
@@ -525,6 +528,12 @@ static struct bio *ntfs_alloc_mft_parent_bio(struct ntfs_volume *vol,
 		return NULL;
 
 	ctx = container_of(parent, struct ntfs_mft_write_ctx, bio);
+	ctx->io_page = alloc_page(GFP_NOIO);
+	if (!ctx->io_page) {
+		bio_put(parent);
+		return NULL;
+	}
+	copy_highpage(ctx->io_page, &folio->page);
 	ctx->folio = folio;
 	ctx->mapping = folio->mapping;
 	ctx->vol = vol;
@@ -533,6 +542,15 @@ static struct bio *ntfs_alloc_mft_parent_bio(struct ntfs_volume *vol,
 	ctx->writeback_started = false;
 	parent->bi_end_io = ntfs_mft_end_io;
 	return parent;
+}
+
+static void ntfs_free_mft_parent_bio(struct bio *bio)
+{
+	struct ntfs_mft_write_ctx *ctx =
+		container_of(bio, struct ntfs_mft_write_ctx, bio);
+
+	__free_page(ctx->io_page);
+	bio_put(bio);
 }
 
 /*
@@ -797,8 +815,8 @@ int ntfs_stage_mft_record(struct ntfs_inode *ni, struct mft_record *m)
  * redirtying while synchronous callers receive the error.  For other errors,
  * mark the volume with errors.
  *
- * If @sync is false, PG_writeback keeps the folio stable and serializes later
- * writers until the I/O completes.
+ * The BIO uses a private snapshot, and PG_writeback serializes later writers
+ * until the I/O completes.
  */
 int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int sync)
 {
@@ -811,11 +829,14 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 	unsigned int nr_units;
 	int err = 0;
 	u8 *kaddr;
+	bool dirty;
 
 	ntfs_debug("Entering for inode 0x%llx.", ni->mft_no);
 
 	WARN_ON(NInoAttr(ni));
 	WARN_ON(!folio_test_locked(folio));
+	if (WARN_ON_ONCE(!ni->mft_lcn_count))
+		return -EIO;
 
 	if (folio_test_writeback(folio))
 		folio_wait_writeback(folio);
@@ -826,7 +847,8 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 	 * There is no danger of races since the caller is holding the locks
 	 * for the mft record @m and the page it is in.
 	 */
-	if (!NInoTestClearDirty(ni))
+	dirty = NInoTestClearDirty(ni);
+	if (!dirty)
 		goto done;
 
 	err = ntfs_prepare_mft_record_io_units(ni, units);
@@ -841,6 +863,20 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 		goto unmap_err_out;
 	}
 
+	err = ntfs_log_writeback_lsn(vol, le64_to_cpu(m->lsn), sync);
+	if (!err && units[0].len > vol->mft_record_size)
+		err = ntfs_mft_wait_page_log(vol, kaddr, folio->index,
+				units[0].folio_ofs, units[0].len, sync);
+	if (err) {
+		if (err == -EAGAIN) {
+			folio_mark_dirty(folio);
+			kunmap_local(kaddr);
+			return 0;
+		}
+		mark_mft_record_dirty(ni);
+		goto unmap_err_out;
+	}
+
 	parent = ntfs_alloc_mft_parent_bio(vol, folio, sync ? &done : NULL);
 	if (!parent) {
 		err = -ENOMEM;
@@ -849,15 +885,16 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 	ctx = container_of(parent, struct ntfs_mft_write_ctx, bio);
 
 	parent->bi_iter.bi_sector = units[0].sector;
-	if (!bio_add_folio(parent, folio, units[0].len, units[0].folio_ofs)) {
+	if (!bio_add_page(parent, ctx->io_page, units[0].len,
+			  units[0].folio_ofs)) {
 		err = -EIO;
 		goto put_bios_out;
 	}
 
 	if (nr_units == 2) {
 		if (bio_end_sector(parent) != units[1].sector ||
-		    !bio_add_folio(parent, folio, units[1].len,
-				   units[1].folio_ofs)) {
+		    !bio_add_page(parent, ctx->io_page, units[1].len,
+				  units[1].folio_ofs)) {
 			child = bio_alloc(vol->sb->s_bdev, 1, REQ_OP_WRITE,
 					  GFP_NOIO);
 			if (!child) {
@@ -865,8 +902,8 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 				goto put_bios_out;
 			}
 			child->bi_iter.bi_sector = units[1].sector;
-			if (!bio_add_folio(child, folio, units[1].len,
-					   units[1].folio_ofs)) {
+			if (!bio_add_page(child, ctx->io_page, units[1].len,
+					  units[1].folio_ofs)) {
 				err = -EIO;
 				goto put_bios_out;
 			}
@@ -874,7 +911,8 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 	}
 
 	if (ni->mft_no < vol->mftmirr_size) {
-		err = ntfs_sync_mft_mirror_record(vol, folio, ni->mft_no);
+		err = ntfs_sync_mft_mirror_record(vol, page_folio(ctx->io_page),
+						  ni->mft_no);
 		if (err)
 			ctx->error = err;
 	}
@@ -908,7 +946,7 @@ done:
 put_bios_out:
 	if (child)
 		bio_put(child);
-	bio_put(parent);
+	ntfs_free_mft_parent_bio(parent);
 unmap_err_out:
 	kunmap_local(kaddr);
 err_out:
@@ -937,11 +975,13 @@ static int ntfs_test_inode_wb(struct inode *vi, u64 ino, void *data)
 		return 0;
 
 	/*
-	 * Without this, ntfs_write_mst_block() could call iput_final()
-	 * , and ntfs_evict_big_inode() could try to unlink this inode
-	 * and the contex could be blocked infinitly in map_mft_record().
+	 * An open unlinked inode can still have a committed, in-use image to
+	 * checkpoint.  Pin it while writeback holds its mrec lock. The caller
+	 * drops the reference only after releasing the MFT folio.
 	 */
 	if (NInoBeingDeleted(NTFS_I(vi))) {
+		if (igrab(vi))
+			return 1;
 		na->state = NI_BeingDeleted;
 		return -1;
 	}
@@ -1007,10 +1047,9 @@ static int ntfs_test_inode_wb(struct inode *vi, u64 ino, void *data)
  * Note we cannot just lock the mft record and sleep while waiting for the lock
  * because this would deadlock due to lock reversal.
  *
- * If the inode is not in icache we need to perform further checks.
- *
- * If the mft record is not a FILE record or it is a base mft record, we can
- * safely write it and return 'true'.
+ * If the inode is not in icache, the locked $MFT folio is the writeback
+ * source.  This includes extent records whose asynchronous writes have
+ * already staged a protected image there.
  */
 static bool ntfs_may_write_mft_record(struct ntfs_volume *vol, const u64 mft_no,
 		const struct mft_record *m, struct ntfs_inode **locked_ni,
@@ -1028,6 +1067,18 @@ static bool ntfs_may_write_mft_record(struct ntfs_volume *vol, const u64 mft_no,
 	 */
 	*locked_ni = NULL;
 	*ref_vi = NULL;
+	/*
+	 * A retired record is authoritative in the MFT page cache.  In
+	 * particular, do not let an inode which is still being torn down (and
+	 * whose mrec_lock may still be held by the retirement transaction) defer
+	 * this free image indefinitely.  Leaving it dirty without submitting it
+	 * allows the page to be reclaimed and exposes the old on-disk IN_USE
+	 * image to the allocator.
+	 */
+	if (ntfs_is_file_record(m->magic) &&
+			!(m->flags & MFT_RECORD_IN_USE)) {
+		return true;
+	}
 
 	/*
 	 * Check if the inode corresponding to this mft record is in the VFS
@@ -1041,9 +1092,15 @@ static bool ntfs_may_write_mft_record(struct ntfs_volume *vol, const u64 mft_no,
 	 * we get here for it rather often.
 	 */
 	if (!mft_no) {
-		/* Balance the below iput(). */
+		/*
+		 * During final iput(), write_inode_now() can write the $MFT
+		 * mapping after the inode has entered I_WILL_FREE.  In that
+		 * case igrab() must fail. The writeback itself keeps the inode
+		 * alive and no other user can modify its private record.
+		 */
 		vi = igrab(mft_vi);
-		WARN_ON(vi != mft_vi);
+		if (!vi)
+			return true;
 	} else {
 		/*
 		 * Have to use find_inode_nowait() since ilookup5_nowait()
@@ -1051,8 +1108,20 @@ static bool ntfs_may_write_mft_record(struct ntfs_volume *vol, const u64 mft_no,
 		 * when inodes are unlinked concurrently
 		 */
 		vi = find_inode_nowait(sb, mft_no, ntfs_test_inode_wb, &na);
-		if (na.state == NI_BeingDeleted || na.state == NI_BeingCreated)
+		if (na.state == NI_BeingCreated)
 			return false;
+		if (na.state == NI_BeingDeleted) {
+			/*
+			 * Do not write an old, still-in-use image from an inode which is
+			 * being deleted.  The delete transaction may have cleared the
+			 * page-cache image already, in which case raw writeback is safe,
+			 * but writing the old image after the MFT bitmap was cleared can
+			 * make a free record appear to be in use again.
+			 */
+			if (m->flags & MFT_RECORD_IN_USE)
+				return false;
+			return true;
+		}
 	}
 	if (vi) {
 		ntfs_debug("Base inode 0x%llx is in icache.", mft_no);
@@ -1100,10 +1169,16 @@ static bool ntfs_may_write_mft_record(struct ntfs_volume *vol, const u64 mft_no,
 				mft_no);
 		return true;
 	}
-
-	ntfs_debug("Mft record 0x%llx is an extent record, skip it.",
+	/*
+	 * Asynchronous extent writes stage their protected image in the $MFT
+	 * folio and leave it dirty for this writeback path.  There is no VFS
+	 * inode for an extent to find above, so skipping it here would prevent
+	 * that staged image from ever reaching disk.  The caller holds the
+	 * folio lock and submits a private BIO snapshot.
+	 */
+	ntfs_debug("Mft record 0x%llx is an extent record, write it.",
 		   mft_no);
-	return false;
+	return true;
 }
 
 static const char *es = "  Leaving inconsistent metadata.  Unmount and run chkdsk.";
@@ -3171,7 +3246,7 @@ sync_rollback:
 	return err;
 }
 
-static bool ntfs_add_mft_io_unit(struct bio *bio, struct folio *folio,
+static bool ntfs_add_mft_io_unit(struct bio *bio, struct page *page,
 				 const struct ntfs_mft_io_unit *unit)
 {
 	if (!bio->bi_iter.bi_size)
@@ -3179,7 +3254,7 @@ static bool ntfs_add_mft_io_unit(struct bio *bio, struct folio *folio,
 	else if (bio_end_sector(bio) != unit->sector)
 		return false;
 
-	return bio_add_folio(bio, folio, unit->len, unit->folio_ofs);
+	return bio_add_page(bio, page, unit->len, unit->folio_ofs);
 }
 
 static void ntfs_release_mft_write_refs(struct ntfs_inode **locked_nis,
@@ -3321,6 +3396,47 @@ static void ntfs_mft_write_error(struct ntfs_volume *vol,
 	ntfs_error(vol->sb, "Error while writing MFT folio: %d", err);
 }
 
+/* Every MFT record in a submitted I/O unit must have durable WAL. */
+int ntfs_mft_wait_page_log(struct ntfs_volume *vol, const u8 *data,
+		pgoff_t index, u32 start, u32 len, bool sync)
+{
+	u32 off;
+	int err;
+
+	if (WARN_ON_ONCE(start > PAGE_SIZE || len > PAGE_SIZE - start ||
+			 !IS_ALIGNED(start, vol->mft_record_size) ||
+			 !IS_ALIGNED(len, vol->mft_record_size)))
+		return -EINVAL;
+
+	for (off = start; off < start + len;
+	     off += vol->mft_record_size) {
+		const struct mft_record *m = (const void *)(data + off);
+		u64 mft_no = (((u64)index << PAGE_SHIFT) + off) >>
+				vol->mft_record_size_bits;
+
+		if ((mft_no == FILE_MFT || mft_no == FILE_AttrDef ||
+		     mft_no == FILE_UpCase) &&
+		    (!ntfs_is_file_record(m->magic) ||
+		     !(m->flags & MFT_RECORD_IN_USE))) {
+			ntfs_error(vol->sb,
+				"Refusing to write invalid system MFT record 0x%llx (folio %lu, magic 0x%x, flags 0x%x).",
+				(unsigned long long)mft_no, (unsigned long)index,
+				le32_to_cpu(m->magic), le16_to_cpu(m->flags));
+			NVolSetErrors(vol);
+			NVolSetShutdown(vol);
+			vol->sb->s_flags |= SB_RDONLY;
+			return -EIO;
+		}
+
+		if (!ntfs_is_mft_record(m->magic))
+			continue;
+		err = ntfs_log_writeback_lsn(vol, le64_to_cpu(m->lsn), sync);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
 /*
  * ntfs_write_mft_block - Write back a folio containing MFT records
  * @folio:	The folio to write back (contains one or more MFT records)
@@ -3384,8 +3500,17 @@ static int ntfs_write_mft_block(struct folio *folio, struct writeback_control *w
 		err = -ENOMEM;
 		goto out_noio;
 	}
-
 	kaddr = kmap_local_folio(folio, 0);
+	err = ntfs_mft_wait_page_log(vol, kaddr, folio->index, 0, PAGE_SIZE,
+			wbc->sync_mode == WB_SYNC_ALL);
+	if (err) {
+		redirty = true;
+		if (err == -EAGAIN) {
+			defer = true;
+			err = 0;
+		}
+		goto out_noio;
+	}
 	folio_clear_uptodate(folio);
 
 	for (record = 0; record < nr_records; record++) {
@@ -3403,6 +3528,7 @@ static int ntfs_write_mft_block(struct folio *folio, struct writeback_control *w
 			    (struct mft_record *)(kaddr +
 						  record * vol->mft_record_size),
 			    &tni, &ref_vi)) {
+			defer = true;
 			if (ref_vi)
 				ref_inos[nr_ref_inos++] = ref_vi;
 			continue;
@@ -3412,8 +3538,10 @@ static int ntfs_write_mft_block(struct folio *folio, struct writeback_control *w
 		if (tni) {
 			locked_nis[nr_locked_nis++] = tni;
 			if (tni->nr_extents < 0 &&
-			    tni->ext.base_ntfs_ino == NTFS_I(vol->mft_ino))
+			    tni->ext.base_ntfs_ino == NTFS_I(vol->mft_ino)) {
+				defer = true;
 				continue;
+			}
 		}
 		__set_bit(record, record_selected);
 	}
@@ -3443,7 +3571,7 @@ static int ntfs_write_mft_block(struct folio *folio, struct writeback_control *w
 	}
 	ctx = container_of(parent, struct ntfs_mft_write_ctx, bio);
 
-	if (!ntfs_add_mft_io_unit(parent, folio, &units[0])) {
+	if (!ntfs_add_mft_io_unit(parent, ctx->io_page, &units[0])) {
 		err = -EIO;
 		goto out_noio;
 	}
@@ -3455,7 +3583,7 @@ static int ntfs_write_mft_block(struct folio *folio, struct writeback_control *w
 		if (unit_idx) {
 			struct bio *target = child ? child : parent;
 
-			if (!ntfs_add_mft_io_unit(target, folio, unit)) {
+			if (!ntfs_add_mft_io_unit(target, ctx->io_page, unit)) {
 				if (child) {
 					ntfs_start_mft_writeback(ctx);
 					bio_chain(child, parent);
@@ -3468,7 +3596,7 @@ static int ntfs_write_mft_block(struct folio *folio, struct writeback_control *w
 					defer = true;
 					break;
 				}
-				if (!ntfs_add_mft_io_unit(child, folio, unit)) {
+				if (!ntfs_add_mft_io_unit(child, ctx->io_page, unit)) {
 					bio_put(child);
 					child = NULL;
 					if (!ctx->error)
@@ -3481,7 +3609,7 @@ static int ntfs_write_mft_block(struct folio *folio, struct writeback_control *w
 		}
 		if (file_ofs < mirror_size) {
 			int mirror_err = ntfs_sync_mft_mirror_unit(
-				vol, folio, file_ofs, unit);
+				vol, page_folio(ctx->io_page), file_ofs, unit);
 
 			if (mirror_err && !ctx->error)
 				ctx->error = mirror_err;
@@ -3503,6 +3631,8 @@ static int ntfs_write_mft_block(struct folio *folio, struct writeback_control *w
 	submit_bio(parent);
 	ntfs_release_mft_write_refs(locked_nis, nr_locked_nis, ref_inos,
 				    nr_ref_inos);
+	if (defer || redirty)
+		ntfs_log_note_home_deferred(vi, folio_byte, folio_end - 1);
 
 	return 0;
 
@@ -3514,12 +3644,14 @@ out_noio:
 	if (err && err != -ENOMEM)
 		ntfs_mft_write_error(vol, mapping, err);
 	if (parent)
-		bio_put(parent);
+		ntfs_free_mft_parent_bio(parent);
 	if (redirty || defer || err == -ENOMEM)
 		folio_redirty_for_writepage(wbc, folio);
 	folio_unlock(folio);
 	ntfs_release_mft_write_refs(locked_nis, nr_locked_nis, ref_inos,
 				    nr_ref_inos);
+	if (redirty || defer || err == -ENOMEM)
+		ntfs_log_note_home_deferred(vi, folio_byte, folio_end - 1);
 	if (err == -ENOMEM || (defer && !err))
 		return 0;
 	return err;
