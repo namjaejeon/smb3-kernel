@@ -29,6 +29,11 @@ void ntfs_log_account_lifecycle_fallback_flush(u64 nanoseconds);
 bool ntfs_check_logfile(struct inode *log_vi,
 		struct restart_page_header **rp, u64 *restart_pos);
 bool ntfs_empty_logfile(struct inode *log_vi);
+int ntfs_log_start(struct ntfs_volume *vol,
+		const struct restart_page_header *rp);
+int ntfs_log_stop(struct ntfs_volume *vol, bool clean);
+int ntfs_log_finish_replay(struct ntfs_volume *vol,
+			   struct restart_page_header *rp, u64 restart_pos);
 
 /* Checkpoints and space reclamation. */
 int ntfs_log_mount_checkpoint(struct ntfs_volume *vol);
@@ -68,7 +73,69 @@ int ntfs_log_ordered_io_cancel(struct ntfs_ordered_io *ordered,
 int ntfs_log_ordered_writeback_submit(struct ntfs_ordered_io *ordered,
 		struct iomap_writepage_ctx *wpc, int error);
 
+/*
+ * Transactions may execute concurrently, while appends remain serialized in
+ * LSN order.  The task that begins a transaction must commit or abort it.
+ * Credits count operation/open-attribute RCRD pages. Commit and worst-case CLR
+ * space are reserved internally.  A caller must restore changed home metadata
+ * before ntfs_log_abort(), after which the recorder emits the matching CLRs.
+ * Nonresident home blocks that outlive their mutation context can register
+ * handle-owned restore callbacks. Abort and commit failure invoke them in
+ * reverse order. Optional abort callbacks run after the CLR records and
+ * ForgetTransaction marker are durable. They are skipped if abort logging
+ * fails. Optional commit callbacks run in registration order after a durable
+ * commit marker and before releasing the transaction lock. Registering a
+ * commit callback forces that transaction to commit durably.
+ */
+/* Start with a small reservation and grow within shared foreground headroom. */
+struct ntfs_log_handle *ntfs_log_begin(struct ntfs_volume *vol,
+		unsigned int credits);
+/*
+ * Try checkpoint gates. Unlock before waiting for -EBUSY or reclaiming -EAGAIN.
+ */
+struct ntfs_log_handle *ntfs_log_begin_locked(struct ntfs_volume *vol,
+		unsigned int credits);
+/* Reserve the full credit bound before activating the transaction. */
+struct ntfs_log_handle *ntfs_log_begin_full_reservation(
+		struct ntfs_volume *vol, unsigned int credits);
+/* Fund and enforce a known maximum number of forward-record pages. */
+struct ntfs_log_handle *ntfs_log_begin_bounded(struct ntfs_volume *vol,
+		unsigned int credits);
+/* Reserve full credits while mount recovery holds s_umount exclusively. */
+struct ntfs_log_handle *ntfs_log_begin_mount_full(struct ntfs_volume *vol,
+						  unsigned int credits);
+/* Physical full-reservation ceiling, not a guarantee of current free space. */
+int ntfs_log_transaction_credits_limit(struct ntfs_volume *vol);
+/* Per-handle limit on forward records, in pages. */
+u32 ntfs_log_operation_credits(const struct ntfs_log_handle *handle);
+/*
+ * Commit shared allocator growth independently of @parent. The parent pins
+ * the recorder and its locks until this handle is finished. Unused parent
+ * credits are lent to this handle without reducing the parent's undo reserve.
+ * Space pressure returns -EAGAIN instead of checkpointing beneath the parent.
+ */
+struct ntfs_log_handle *ntfs_log_begin_independent(
+		struct ntfs_log_handle *parent, unsigned int credits);
+/* Try to fund the entire bound while retaining the parent's undo reserve. */
+struct ntfs_log_handle *ntfs_log_begin_independent_full(
+		struct ntfs_log_handle *parent, unsigned int credits);
+/*
+ * Use an empty writeback handle only as an admission pin. Its independent
+ * metadata transactions may join the normal asynchronous commit generation.
+ */
+struct ntfs_log_handle *ntfs_log_begin_independent_writeback(
+		struct ntfs_log_handle *parent, unsigned int credits);
+struct ntfs_log_handle *ntfs_log_begin_writeback(struct ntfs_volume *vol,
+		unsigned int credits);
+/*
+ * On admission deferral, return a transaction-gate pin for home writeback.
+ * The caller must release it with ntfs_log_end_inode_writeback().
+ */
+struct ntfs_log_handle *ntfs_log_begin_inode_writeback(struct ntfs_volume *vol,
+		unsigned int credits, struct ntfs_log **deferred_log);
 void ntfs_log_end_inode_writeback(struct ntfs_log *log, bool home_deferred);
+int ntfs_log_commit(struct ntfs_log_handle *handle);
+int ntfs_log_abort(struct ntfs_log_handle *handle);
 
 /* The first small undo is copied into the handle and released with it. */
 #define NTFS_LOG_HOME_UNDO_BUFFER_BYTES	128
