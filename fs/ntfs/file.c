@@ -102,6 +102,13 @@ static int ntfs_trim_prealloc(struct inode *vi)
 	ssize_t rc;
 	int err = 0;
 
+	/*
+	 * Journaled append keeps its bounded, physical, zeroed tail. Explicit
+	 * truncate (also to the same EOF) and deletion reclaim that allocation.
+	 */
+	if (vol->journal)
+		return 0;
+
 	inode_lock(vi);
 	mutex_lock(&mrec_ni->mrec_lock);
 	down_write(&ni->runlist.lock);
@@ -1045,7 +1052,7 @@ out:
 	return ret;
 }
 
-static int ntfs_expand_for_write(struct ntfs_inode *ni, loff_t end)
+static int ntfs_expand_for_write(struct ntfs_inode *ni, loff_t pos, loff_t end)
 {
 	struct ntfs_volume *vol = ni->vol;
 	struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
@@ -1054,6 +1061,13 @@ static int ntfs_expand_for_write(struct ntfs_inode *ni, loff_t end)
 
 	if (end <= ni->data_size)
 		return 0;
+
+	if (vol->journal && !NInoCompressed(ni)) {
+		if (pos > ni->data_size)
+			return ntfs_truncate_vfs(VFS_I(ni), end,
+					i_size_read(VFS_I(ni)));
+		return ntfs_extend_vfs(VFS_I(ni), end);
+	}
 
 	if (NInoCompressed(ni)) {
 		if (end > ni->allocated_size)
@@ -1145,13 +1159,62 @@ static int ntfs_zero_range_unkillable(struct inode *inode, loff_t pos,
 	return zw.err;
 }
 
+/* Keep clusters reserved by FALLOC_FL_KEEP_SIZE before this write. */
+static int ntfs_rollback_data_size(struct ntfs_inode *ni, loff_t size,
+		loff_t old_alloc_size)
+{
+	struct inode *vi = VFS_I(ni);
+	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
+	struct ntfs_log_handle *handle;
+	loff_t speculative_size = i_size_read(vi);
+	loff_t keep = max(size, old_alloc_size);
+	int credits, err = 0;
+
+	truncate_setsize(vi, size);
+	if (!ni->vol->journal) {
+		mutex_lock(&base_ni->mrec_lock);
+		if (NInoNonResident(ni) && !NInoCompressed(ni)) {
+			if (ni->allocated_size > keep)
+				err = __ntfs_attr_truncate_vfs(ni, keep, keep);
+			if (!err && ni->data_size != size)
+				err = ntfs_attr_set_data_size(ni, size);
+		} else {
+			err = __ntfs_attr_truncate_vfs(ni, size, size);
+		}
+		mutex_unlock(&base_ni->mrec_lock);
+		return err;
+	}
+	if (keep == size || !NInoNonResident(ni) || NInoCompressed(ni) ||
+	    NInoPendingEmptyEof(ni))
+		return ntfs_truncate_vfs(vi, size, speculative_size);
+	if (ni->allocated_size > keep && ni->data_size > keep) {
+		err = ntfs_truncate_vfs(vi, keep, speculative_size);
+		if (err)
+			return err;
+	}
+	credits = ntfs_attr_logical_shrink_log_credits(ni->vol, NInoSparse(ni));
+	if (credits < 0)
+		return credits;
+	handle = ntfs_log_begin_bounded(ni->vol, credits);
+	if (IS_ERR(handle))
+		return PTR_ERR(handle);
+	mutex_lock(&base_ni->mrec_lock);
+	err = ntfs_attr_logical_shrink_transacted(handle, ni, size);
+	if (err)
+		err = ntfs_log_abort(handle) ?: err;
+	else
+		err = ntfs_log_commit(handle);
+	mutex_unlock(&base_ni->mrec_lock);
+	return err;
+}
+
 /*
  * Both sizes were moved to the end of the write before the copy, so a short
  * write, like a failed one, must take back what it did not write.  @written
  * is what the write returned, a negative error if it wrote nothing.  The
  * caller holds the inode lock.
  */
-static void ntfs_write_rollback(struct kiocb *iocb, ssize_t written,
+static int ntfs_write_rollback(struct kiocb *iocb, ssize_t written,
 				loff_t pos, loff_t end, loff_t old_init_size,
 				loff_t old_data_size, loff_t old_alloc_size)
 {
@@ -1210,8 +1273,6 @@ static void ntfs_write_rollback(struct kiocb *iocb, ssize_t written,
 	/* ntfs_attr_set_initialized_size() rejects a resident one. */
 	if (ni->initialized_size != new_init_size &&
 	    NInoNonResident(ni)) {
-		struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
-
 		/*
 		 * Only reached when the zeroing above failed or did not apply.
 		 * Drop what was cached past the new initialized size, as
@@ -1221,10 +1282,7 @@ static void ntfs_write_rollback(struct kiocb *iocb, ssize_t written,
 			truncate_pagecache_range(vi, new_init_size,
 					max_t(loff_t, i_size_read(vi),
 					      ni->initialized_size) - 1);
-		mutex_lock(&mrec_ni->mrec_lock);
-		init_err = ntfs_attr_set_initialized_size(ni,
-				new_init_size);
-		mutex_unlock(&mrec_ni->mrec_lock);
+		init_err = ntfs_set_initialized_size_journaled(ni, new_init_size);
 	}
 	/*
 	 * The shrink clamps the initialized size to the data size, which can
@@ -1232,30 +1290,7 @@ static void ntfs_write_rollback(struct kiocb *iocb, ssize_t written,
 	 * so skip it unless the rollback above restored that size.
 	 */
 	if (ni->data_size != new_data_size && !init_err) {
-		struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
-
-		truncate_setsize(vi, new_data_size);
-		mutex_lock(&mrec_ni->mrec_lock);
-		if (NInoNonResident(ni) && !NInoCompressed(ni)) {
-			/*
-			 * Only free what the write allocated, not clusters that
-			 * were there before, such as space reserved with
-			 * FALLOC_FL_KEEP_SIZE.
-			 */
-			loff_t keep = max(new_data_size,
-					  old_alloc_size);
-
-			if (ni->allocated_size > keep)
-				data_err = __ntfs_attr_truncate_vfs(ni,
-						keep, keep);
-			if (!data_err && ni->data_size != new_data_size)
-				data_err = ntfs_attr_set_data_size(ni,
-						new_data_size);
-		} else {
-			data_err = __ntfs_attr_truncate_vfs(ni,
-					new_data_size, new_data_size);
-		}
-		mutex_unlock(&mrec_ni->mrec_lock);
+		data_err = ntfs_rollback_data_size(ni, new_data_size, old_alloc_size);
 		/* Like ntfs_setattr_size(): stay on the durable size. */
 		if (data_err)
 			i_size_write(vi, ni->data_size);
@@ -1269,12 +1304,460 @@ static void ntfs_write_rollback(struct kiocb *iocb, ssize_t written,
 	}
 
 	filemap_invalidate_unlock(vi->i_mapping);
+	return init_err ?: data_err;
+}
+
+static ssize_t ntfs_buffered_write(struct kiocb *iocb, struct iov_iter *from,
+		iomap_iter_next_fn next)
+{
+	ssize_t ret;
+
+	ret = iomap_file_buffered_write(iocb, from, next,
+			&ntfs_iomap_folio_ops, NULL);
+	return ret;
+}
+
+static int ntfs_zero_append_gap(struct inode *vi, loff_t start, loff_t end)
+{
+	return iomap_zero_range(vi, start, end - start, NULL,
+			ntfs_seek_iomap_next, &ntfs_iomap_folio_ops, NULL);
+}
+
+/*
+ * Write zeroes through the page cache into new gap clusters of a delayed
+ * append.  Writeback then allocates them like the appended data instead of
+ * leaving holes that would fragment the runlist into alternating extents.
+ */
+static int ntfs_fill_append_gap(struct kiocb *iocb, loff_t start, loff_t end)
+{
+	struct kiocb kiocb;
+	struct iov_iter iter;
+	struct bio_vec bv;
+	ssize_t ret;
+
+	if (WARN_ON_ONCE(end - start > PAGE_SIZE))
+		return -EIO;
+	bvec_set_page(&bv, ZERO_PAGE(0), end - start, 0);
+	iov_iter_bvec(&iter, ITER_SOURCE, &bv, 1, end - start);
+	init_sync_kiocb(&kiocb, iocb->ki_filp);
+	kiocb.ki_pos = start;
+	ret = ntfs_file_buffered_write(&kiocb, &iter);
+	if (ret < 0)
+		return ret;
+	return ret == end - start ? 0 : -ENOSPC;
 }
 
 struct ntfs_ordered_append_undo {
 	struct inode *vi;
 	loff_t old_size;
 };
+
+static int ntfs_ordered_append_restore(void *data)
+{
+	struct ntfs_ordered_append_undo *undo = data;
+
+	/* Wait for submitted I/O and discard dirty pages before freeing clusters. */
+	truncate_setsize(undo->vi, undo->old_size);
+	return 0;
+}
+
+static void ntfs_ordered_append_release(void *data)
+{
+	struct ntfs_ordered_append_undo *undo = data;
+
+	iput(undo->vi);
+	kfree(undo);
+}
+
+static int ntfs_ordered_append_register_undo(struct ntfs_log_handle *handle,
+		struct inode *vi, loff_t old_size)
+{
+	struct ntfs_ordered_append_undo *undo;
+	int err;
+
+	undo = kmalloc(sizeof(*undo), GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	undo->vi = igrab(vi);
+	if (!undo->vi) {
+		kfree(undo);
+		return -EIO;
+	}
+	undo->old_size = old_size;
+	err = ntfs_log_register_home_undo(handle, ntfs_ordered_append_restore,
+			ntfs_ordered_append_release, undo);
+	if (err)
+		ntfs_ordered_append_release(undo);
+	return err;
+}
+
+/* inode_lock is held. The iomap path cannot allocate or start another transaction. */
+static ssize_t ntfs_buffered_append(struct kiocb *iocb, struct iov_iter *from,
+		bool *retry_regular, bool ordered)
+{
+	struct inode *vi = file_inode(iocb->ki_filp);
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_log_handle *handle;
+	loff_t pos = iocb->ki_pos;
+	loff_t end = pos + iov_iter_count(from);
+	loff_t old_size = ni->data_size;
+	u64 required_clusters = 0, grow_clusters = 0;
+	s64 allocation_size;
+	ssize_t written;
+	int credits, size_credits, err, abort_err;
+	struct ntfs_ordered_io *ordered_io = NULL;
+	bool ordered_entered = false;
+
+	size_credits = ntfs_attr_logical_grow_log_credits(ni->vol, false);
+	if (size_credits < 0)
+		return size_credits;
+	if (end > ni->allocated_size) {
+		u64 allocated_clusters = ni->allocated_size >>
+				ni->vol->cluster_size_bits;
+		u64 end_clusters = DIV_ROUND_UP_ULL((u64)end,
+				ni->vol->cluster_size);
+
+		required_clusters = end_clusters - allocated_clusters;
+		grow_clusters = required_clusters;
+		if (ni->vol->preallocated_size > 0) {
+			u64 prealloc_size = min_t(u64,
+					ni->vol->preallocated_size, SZ_64K);
+			u64 prealloc_clusters;
+
+			/*
+			 * Scale the default tail only for sustained sequential
+			 * writes. Explicit preallocation settings keep their limit.
+			 */
+			if (!ni->vol->preallocated_size_set &&
+			    ntfs_can_speculate_allocation(ni->vol) &&
+			    prealloc_size == SZ_64K &&
+			    ni->allocated_size >= SZ_1M && pos == old_size &&
+			    iov_iter_count(from) >= SZ_64K)
+				prealloc_size = ni->allocated_size >= SZ_2M ?
+						SZ_1M : SZ_256K;
+			prealloc_clusters = prealloc_size >>
+					ni->vol->cluster_size_bits;
+
+			/* Align the tail to file offsets, not the old allocation. */
+			if (prealloc_clusters) {
+				u64 prealloc_end = roundup(end_clusters,
+						prealloc_clusters);
+
+				if (prealloc_end <= ((u64)S64_MAX >>
+						ni->vol->cluster_size_bits))
+					grow_clusters = prealloc_end -
+							allocated_clusters;
+			}
+			if (prealloc_size == SZ_1M &&
+			    grow_clusters > required_clusters &&
+			    NVolFreeClusterKnown(ni->vol)) {
+				s64 available = ntfs_available_data_clusters(ni->vol);
+
+				/* A stale count only affects this optional tail. */
+				if (available < 0 || (u64)available < grow_clusters)
+					grow_clusters = required_clusters;
+			}
+		}
+	}
+retry:
+	credits = size_credits;
+	if (grow_clusters) {
+		err = ntfs_attr_physical_grow_log_credits(ni->vol, grow_clusters);
+		if (err == -EOVERFLOW && grow_clusters > required_clusters) {
+			grow_clusters = required_clusters;
+			goto retry;
+		}
+		if (err < 0)
+			goto retry_minimum;
+		/*
+		 * The estimate includes worst-case extent/list growth. Ordinary
+		 * handles start small and enforce the ring's actual u32 ceiling as
+		 * records are appended. A legacy u16 estimate limit would reduce
+		 * every 64-KiB batch to a single cluster on a normal volume.
+		 */
+		if (check_add_overflow(credits, err, &credits)) {
+			err = -E2BIG;
+			goto retry_minimum;
+		}
+		if (check_add_overflow(ni->allocated_size,
+				ntfs_cluster_to_bytes(ni->vol, grow_clusters),
+				&allocation_size)) {
+			err = -EFBIG;
+			goto retry_minimum;
+		}
+	}
+	/* Reserve before locking folios or MFT records: admission can checkpoint. */
+	handle = ntfs_log_begin(ni->vol, credits);
+	if (IS_ERR(handle)) {
+		err = PTR_ERR(handle);
+		goto retry_minimum;
+	}
+	if (ordered) {
+		if (!ntfs_ordered_append_enter(ni)) {
+			abort_err = ntfs_log_abort(handle);
+			if (abort_err)
+				return abort_err;
+			*retry_regular = true;
+			return 0;
+		}
+		ordered_entered = true;
+	}
+	if (grow_clusters) {
+		mutex_lock(&ni->mrec_lock);
+		if (ordered)
+			err = ntfs_attr_physical_prealloc_transacted(handle, ni,
+					allocation_size, grow_clusters);
+		else
+			err = ntfs_attr_append_prealloc_transacted(handle, ni,
+					allocation_size, grow_clusters);
+		mutex_unlock(&ni->mrec_lock);
+		if (err) {
+			abort_err = ntfs_log_abort(handle);
+			if (abort_err) {
+				written = abort_err;
+				goto out_ordered;
+			}
+			goto retry_minimum;
+		}
+	}
+	if (ordered) {
+		err = ntfs_ordered_append_register_undo(handle, vi, old_size);
+		if (err) {
+			abort_err = ntfs_log_abort(handle);
+			written = abort_err ? abort_err : err;
+			goto out_ordered;
+		}
+		ordered_io = ntfs_log_ordered_io_begin(handle, vi);
+		if (IS_ERR(ordered_io)) {
+			err = PTR_ERR(ordered_io);
+			abort_err = ntfs_log_abort(handle);
+			written = abort_err ? abort_err : err;
+			goto out_ordered;
+		}
+		/* Pair with the ordered writeback and iomap acquire loads. */
+		smp_store_release(&ni->ordered_io, ordered_io);
+	}
+	if (pos > old_size) {
+		err = ntfs_zero_append_gap(vi, old_size, pos);
+		if (err) {
+			abort_err = ntfs_log_abort(handle);
+			written = abort_err ? abort_err : err;
+			goto out_ordered;
+		}
+	}
+	written = ntfs_buffered_write(iocb, from, ordered ?
+			ntfs_ordered_append_iomap_next : ntfs_append_iomap_next);
+	if (written <= 0) {
+		if (ordered) {
+			err = ntfs_log_ordered_io_cancel(ordered_io, vi,
+					pos, end - 1);
+			/* Cancellation has drained and released the group. */
+			smp_store_release(&ni->ordered_io, NULL);
+			if (err)
+				written = err;
+		}
+		abort_err = ntfs_log_abort(handle);
+		if (abort_err)
+			written = abort_err;
+		goto out_ordered;
+	}
+	if (pos > old_size || ordered) {
+		/* Pair with mmap setup before it observes the enlarged i_size. */
+		smp_mb();
+		if (NInoEverMapped(ni)) {
+			if (ordered) {
+				err = ntfs_log_ordered_io_cancel(ordered_io, vi,
+						pos, pos + written - 1);
+				/* Cancellation has drained and released the group. */
+				smp_store_release(&ni->ordered_io, NULL);
+				if (err) {
+					abort_err = ntfs_log_abort(handle);
+					iocb->ki_pos = pos;
+					written = abort_err ? abort_err : err;
+					goto out_ordered;
+				}
+			}
+			truncate_setsize(vi, old_size);
+			iocb->ki_pos = pos;
+			abort_err = ntfs_log_abort(handle);
+			if (abort_err) {
+				written = abort_err;
+				goto out_ordered;
+			}
+			iov_iter_revert(from, written);
+			*retry_regular = true;
+			written = 0;
+			goto out_ordered;
+		}
+	}
+	if (ordered) {
+		err = ntfs_log_ordered_io_submit(handle, vi, pos,
+				pos + written - 1, ordered_io);
+		/* Submission transferred ownership or released the group. */
+		smp_store_release(&ni->ordered_io, NULL);
+		if (err) {
+			abort_err = ntfs_log_abort(handle);
+			iocb->ki_pos = pos;
+			written = abort_err ? abort_err : err;
+			goto out_ordered;
+		}
+	}
+	mutex_lock(&ni->mrec_lock);
+	err = ntfs_attr_append_grow_transacted(handle, ni, pos + written, ordered);
+	mutex_unlock(&ni->mrec_lock);
+	if (err) {
+		abort_err = ntfs_log_abort(handle);
+		if (abort_err)
+			err = abort_err;
+	} else {
+		err = ntfs_log_commit(handle);
+	}
+	if (err) {
+		/* Undo snapshots are taken after iomap temporarily advanced i_size. */
+		truncate_setsize(vi, old_size);
+		iocb->ki_pos = pos;
+		written = err;
+	}
+out_ordered:
+	if (ordered_entered)
+		ntfs_ordered_append_exit(ni);
+	return written;
+retry_minimum:
+	if (ordered_entered) {
+		ntfs_ordered_append_exit(ni);
+		ordered_entered = false;
+	}
+	/* No user data was copied. A failed speculative tail is fully undone. */
+	if (grow_clusters > required_clusters &&
+	    (err == -ENOSPC || err == -E2BIG)) {
+		grow_clusters = required_clusters;
+		goto retry;
+	}
+	return err;
+}
+
+static ssize_t ntfs_buffered_gap_append(struct kiocb *iocb,
+		struct iov_iter *from, bool *retry_regular, bool ordered)
+{
+	struct ntfs_inode *ni = NTFS_I(file_inode(iocb->ki_filp));
+	ssize_t ret;
+
+	NInoSetGapAppend(ni);
+	/* A racing mmap must observe this bit or be seen by the check below. */
+	smp_mb__after_atomic();
+	if (NInoEverMapped(ni)) {
+		*retry_regular = true;
+		ret = 0;
+	} else {
+		ret = ntfs_buffered_append(iocb, from, retry_regular, ordered);
+	}
+	/* Publish the final sizes before mmap faults proceed. */
+	smp_mb__before_atomic();
+	NInoClearGapAppend(ni);
+	return ret;
+}
+
+/*
+ * Extend an eligible buffered append, including a gap within the EOF page,
+ * with holes.  A gap that contains a whole cluster is left to the regular
+ * path so that the cluster stays a hole.  Iomap reserves or allocates the
+ * new clusters as space permits.
+ * A physical partial-EOF cluster must still be zeroed before initialized size
+ * is published.
+ */
+static bool ntfs_begin_delalloc_append(struct ntfs_inode *ni,
+		unsigned int ki_flags, loff_t pos, loff_t end,
+		loff_t *physical_tail)
+{
+	struct inode *vi = VFS_I(ni);
+	struct ntfs_volume *vol = ni->vol;
+	loff_t old_size = ni->data_size;
+	bool empty_holes = !old_size && ni->allocated_size > 0 &&
+		NInoSparse(ni) && !ni->itype.compressed.size;
+	s64 lcn;
+
+	*physical_tail = 0;
+	if (!ntfs_iomap_can_share_delalloc(ni) || !S_ISREG(vi->i_mode) ||
+	    !vi->i_nlink || NVolDisableSparse(vol) ||
+	    NInoSparseDisabled(ni) || vol->major_ver < 3 ||
+	    (ki_flags & (IOCB_DIRECT | IOCB_NOWAIT)) ||
+	    pos < old_size || old_size != ni->initialized_size ||
+	    old_size != i_size_read(vi) || end <= pos || NInoEverMapped(ni))
+		return false;
+	if (pos > old_size &&
+	    (!NInoNonResident(ni) ||
+	     (old_size >> PAGE_SHIFT) != ((pos - 1) >> PAGE_SHIFT) ||
+	     round_up(old_size, vol->cluster_size) + vol->cluster_size <= pos))
+		return false;
+
+	if (NInoNonResident(ni)) {
+		if (old_size > S64_MAX - vol->cluster_size_mask ||
+		    (ni->allocated_size != round_up(old_size, vol->cluster_size) &&
+		     !empty_holes))
+			return false;
+		if (!IS_ALIGNED(old_size, vol->cluster_size)) {
+			down_read(&ni->runlist.lock);
+			lcn = ni->runlist.rl ?
+				ntfs_rl_vcn_to_lcn(ni->runlist.rl,
+						ntfs_bytes_to_cluster(vol, old_size)) :
+				LCN_RL_NOT_MAPPED;
+			up_read(&ni->runlist.lock);
+			if (lcn != LCN_DELALLOC) {
+				loff_t tail_end = min(end, ni->allocated_size);
+
+				if (lcn < 0)
+					return false;
+				/* Keep the existing prezeroed physical fast paths. */
+				if (!NInoSparse(ni) &&
+				    ((end <= ni->allocated_size &&
+				      ni->zeroed_size >= end) ||
+				     (pos > old_size && pos <= ni->allocated_size &&
+				      ni->zeroed_size == ni->allocated_size)))
+					return false;
+				if (ni->zeroed_size < tail_end)
+					*physical_tail = tail_end;
+			}
+		}
+	}
+
+	NInoSetGapAppend(ni);
+	/* A racing mmap must observe the gate or be seen by this check. */
+	smp_mb__after_atomic();
+	if (NInoEverMapped(ni)) {
+		/* Publish the abort before mmap faults proceed. */
+		smp_mb__before_atomic();
+		NInoClearGapAppend(ni);
+		return false;
+	}
+	return true;
+}
+
+static int ntfs_defer_empty_eof(struct ntfs_inode *ni, loff_t end)
+{
+	struct runlist_element *rl;
+	s64 last_vcn = ntfs_bytes_to_cluster(ni->vol, end - 1);
+	int err;
+
+	mutex_lock(&ni->mrec_lock);
+	down_write(&ni->runlist.lock);
+	err = ntfs_attr_map_whole_runlist(ni);
+	if (err)
+		goto out;
+	/* Preallocation entirely beyond the new EOF cannot protect it. */
+	for (rl = ni->runlist.rl; rl && rl->length && rl->vcn <= last_vcn; rl++) {
+		if (rl->lcn >= 0)
+			goto out;
+		if (rl->lcn != LCN_HOLE && rl->lcn != LCN_DELALLOC) {
+			err = -EIO;
+			goto out;
+		}
+	}
+	NInoSetPendingEmptyEof(ni);
+out:
+	up_write(&ni->runlist.lock);
+	mutex_unlock(&ni->mrec_lock);
+	return err;
+}
 
 ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
@@ -1284,10 +1767,19 @@ ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	struct ntfs_volume *vol = ni->vol;
 	ssize_t ret;
 	ssize_t count;
-	loff_t pos, end;
+	loff_t pos, end, physical_tail;
 	int err;
-	loff_t old_data_size, old_init_size, old_alloc_size;
+	loff_t old_data_size, old_init_size, old_alloc_size, keep_size;
+	bool append_gap, retry_regular, ordered_append = false;
+	bool delalloc_append;
+	bool empty_buffered_write;
+	bool retry_initialization = false;
+	bool retried_initialization = false;
 
+retry:
+	retry_initialization = false;
+	delalloc_append = false;
+	empty_buffered_write = false;
 	if (NVolShutdown(vol))
 		return -EIO;
 
@@ -1302,6 +1794,9 @@ ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	if (NInoCompressed(ni) && iocb->ki_flags & IOCB_DIRECT)
 		return -EOPNOTSUPP;
+
+	if (!(iocb->ki_flags & IOCB_NOWAIT))
+		ntfs_maybe_writeback_delalloc(vol);
 
 	if (iocb->ki_flags & IOCB_NOWAIT) {
 		if (!inode_trylock(vi))
@@ -1350,9 +1845,73 @@ ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	old_data_size = ni->data_size;
 	old_init_size = ni->initialized_size;
 	old_alloc_size = ni->allocated_size;
+	/* Only rollback discounts holes beyond the old EOF. */
+	keep_size = old_alloc_size;
 	if (NInoNonResident(ni) && !NInoCompressed(ni) &&
-	    old_alloc_size > round_up(old_data_size, vol->cluster_size))
-		old_alloc_size = ntfs_allocated_end_on_disk(ni);
+	    keep_size > round_up(old_data_size, vol->cluster_size))
+		keep_size = ntfs_allocated_end_on_disk(ni);
+	append_gap = pos > old_data_size &&
+		pos - old_data_size < vol->cluster_size &&
+		(old_data_size >> PAGE_SHIFT) == ((pos - 1) >> PAGE_SHIFT) &&
+		pos <= ni->allocated_size && !NInoEverMapped(ni);
+
+	ordered_append = pos == old_data_size &&
+		old_init_size == old_data_size && ni->zeroed_size >= old_data_size &&
+		end > ni->zeroed_size && pos <= ni->allocated_size &&
+		!NInoEverMapped(ni) && !mapping_large_folio_support(vi->i_mapping) &&
+		count <= SZ_1M &&
+		IS_ALIGNED(pos, PAGE_SIZE) && IS_ALIGNED(count, PAGE_SIZE) &&
+		IS_ALIGNED(pos, vol->cluster_size) &&
+		IS_ALIGNED(count, vol->cluster_size) &&
+		(end <= ni->allocated_size ||
+		 (end <= S64_MAX - SZ_64K &&
+		  DIV_ROUND_UP_ULL((u64)end, vol->cluster_size) -
+			(ni->allocated_size >> vol->cluster_size_bits) <=
+				NTFS_ATTR_GROW_MAX_CLUSTERS));
+
+	if ((iocb->ki_flags & IOCB_NOWAIT) && !NInoCompressed(ni) &&
+	    end > old_init_size) {
+		ret = -EAGAIN;
+		goto out_lock;
+	}
+
+	if (!old_data_size && ntfs_iomap_can_share_delalloc(ni) && S_ISREG(vi->i_mode) &&
+	    vi->i_nlink && !(iocb->ki_flags & (IOCB_DIRECT | IOCB_NOWAIT))) {
+		NInoSetEmptyBufferedWrite(ni);
+		empty_buffered_write = true;
+		if (NInoNonResident(ni) && NInoSparse(ni)) {
+			ret = ntfs_defer_empty_eof(ni, end);
+			if (ret)
+				goto out_lock;
+		}
+	}
+
+	delalloc_append = ntfs_begin_delalloc_append(ni, iocb->ki_flags,
+			pos, end, &physical_tail);
+	if (!delalloc_append && vol->journal && NInoNonResident(ni) && !NInoAttr(ni) &&
+	    !NInoCompressed(ni) && !NInoSparse(ni) &&
+	    !(iocb->ki_flags & (IOCB_DIRECT | IOCB_NOWAIT)) &&
+	    (pos == old_data_size || append_gap) &&
+	    old_init_size == old_data_size &&
+	    end > pos &&
+	    (ordered_append ||
+	     (end <= ni->allocated_size && end <= ni->zeroed_size) ||
+	     (end > ni->allocated_size &&
+	      ((pos == ni->allocated_size && pos == old_data_size) ||
+	       (append_gap && ni->zeroed_size == ni->allocated_size)) &&
+	      DIV_ROUND_UP_ULL((u64)end, vol->cluster_size) -
+		(ni->allocated_size >> vol->cluster_size_bits) <=
+			NTFS_ATTR_GROW_MAX_CLUSTERS &&
+	      end <= S64_MAX - 64 * 1024))) {
+		retry_regular = false;
+		if (append_gap || ordered_append)
+			ret = ntfs_buffered_gap_append(iocb, from, &retry_regular,
+					ordered_append);
+		else
+			ret = ntfs_buffered_append(iocb, from, &retry_regular, false);
+		if (!retry_regular)
+			goto out;
+	}
 
 	/*
 	 * Zero what lies past the old end of file and set both sizes under
@@ -1364,25 +1923,77 @@ ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	if (end > old_data_size) {
 		filemap_invalidate_lock(vi->i_mapping);
 		ntfs_pagecache_zero_eof(vi, end);
-		ret = ntfs_expand_for_write(ni, end);
-		if (!ret && NInoNonResident(ni) && !NInoCompressed(ni) &&
-		    end > old_init_size)
-			ret = ntfs_extend_initialized_size_locked(vi, pos, end, false);
-		filemap_invalidate_unlock(vi->i_mapping);
+		if (delalloc_append && NInoNonResident(ni) && !physical_tail) {
+			loff_t zero_end = min(pos, ni->allocated_size);
+
+			if (old_data_size < zero_end) {
+				ret = ntfs_zero_append_gap(vi, old_data_size,
+						zero_end);
+				/* Older iomap_zero_range() can extend i_size. */
+				i_size_write(vi, old_data_size);
+				if (ret < 0)
+					goto unlock_mapping;
+			}
+			ret = ntfs_extend_delalloc_vfs(vi, end);
+		} else {
+			ret = delalloc_append ?
+				ntfs_truncate_vfs(vi, end, i_size_read(vi)) :
+				ntfs_expand_for_write(ni, pos, end);
+		}
 		if (ret < 0)
-			goto out;
+			goto unlock_mapping;
 	} else if (NInoNonResident(ni) && !NInoCompressed(ni) &&
-		   end > old_init_size) {
-		ret = ntfs_extend_initialized_size(vi, pos, end, false);
-		if (ret < 0)
-			goto out;
+		   end > ni->initialized_size) {
+		filemap_invalidate_lock(vi->i_mapping);
+	} else {
+		goto write;
 	}
 
+	if (NInoNonResident(ni) && !NInoCompressed(ni) &&
+	    end > ni->initialized_size) {
+		ret = 0;
+		if (delalloc_append && physical_tail) {
+			ret = ntfs_extend_initialized_size_locked(vi, pos,
+					physical_tail, true);
+		}
+		/*
+		 * New clusters are holes. Writeback zeroes their media before
+		 * journaled DELALLOC conversion can publish a physical mapping.
+		 */
+		if (!ret)
+			ret = ntfs_extend_initialized_size_locked(vi, pos, end,
+					!delalloc_append &&
+					(vol->journal ||
+					 (iocb->ki_flags & IOCB_SYNC) ||
+					 iocb_is_dsync(iocb)));
+	}
+unlock_mapping:
+	filemap_invalidate_unlock(vi->i_mapping);
+	if (ret < 0) {
+		retry_initialization = ret == -EAGAIN && vol->journal &&
+			!(iocb->ki_flags & IOCB_NOWAIT) && !current_work();
+		goto out;
+	}
+
+write:
 	if (NInoNonResident(ni) && NInoCompressed(ni)) {
 		ret = ntfs_compress_write(ni, pos, count, from);
-		if (ret > 0)
+		if (ret > 0) {
+			err = ntfs_set_initialized_size_journaled(ni,
+					min_t(loff_t, pos + ret, ni->data_size));
+			if (err) {
+				ret = err;
+				goto out;
+			}
 			iocb->ki_pos += ret;
+		}
 		goto out;
+	}
+
+	if (delalloc_append && NInoNonResident(ni) && pos > old_alloc_size) {
+		ret = ntfs_fill_append_gap(iocb, old_alloc_size, pos);
+		if (ret < 0)
+			goto out;
 	}
 
 	/*
@@ -1399,11 +2010,50 @@ ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	else
 		ret = ntfs_file_buffered_write(iocb, from);
 out:
-	if (ret < count && ret != -EIOCBQUEUED)
-		ntfs_write_rollback(iocb, ret, pos, end, old_init_size,
-				    old_data_size, old_alloc_size);
+	if (delalloc_append) {
+		loff_t final_size = ret > 0 ? pos + ret : old_data_size;
+
+		if (ret != -EIOCBQUEUED && ret < count &&
+		    ni->data_size != final_size) {
+			loff_t speculative_size = i_size_read(vi);
+
+			/* Discard uncopied cache before releasing reservations. */
+			filemap_invalidate_lock(vi->i_mapping);
+			truncate_setsize(vi, final_size);
+			err = ntfs_truncate_vfs(vi, final_size, speculative_size);
+			if (err) {
+				i_size_write(vi, ni->data_size);
+				iocb->ki_pos = pos;
+				ret = err;
+				retry_initialization = false;
+			}
+			filemap_invalidate_unlock(vi->i_mapping);
+		}
+		/* Publish the final sizes before mmap faults proceed. */
+		smp_mb__before_atomic();
+		NInoClearGapAppend(ni);
+	} else if (ret < count && ret != -EIOCBQUEUED) {
+		err = ntfs_write_rollback(iocb, ret, pos, end, old_init_size,
+					  old_data_size, keep_size);
+		if (err && vol->journal) {
+			ret = err;
+			retry_initialization = false;
+		}
+	}
+	if (!ni->data_size)
+		NInoClearPendingEmptyEof(ni);
 out_lock:
+	if (empty_buffered_write)
+		NInoClearEmptyBufferedWrite(ni);
 	inode_unlock(vi);
+	if (retry_initialization && !retried_initialization) {
+		/* The speculative size is restored. Reclaim without the inode lock. */
+		err = ntfs_log_reclaim(vol);
+		if (err)
+			return err;
+		retried_initialization = true;
+		goto retry;
+	}
 	if (ret > 0)
 		ret = generic_write_sync(iocb, ret);
 	return ret;
