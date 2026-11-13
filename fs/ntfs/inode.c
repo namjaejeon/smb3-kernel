@@ -3463,6 +3463,380 @@ struct ntfs_recovery_attr_ref {
 	bool seen;
 };
 
+static int ntfs_recovery_attr_ref_compare(const void *left, const void *right)
+{
+	const struct ntfs_recovery_attr_ref *a = left;
+	const struct ntfs_recovery_attr_ref *b = right;
+
+	if (a->mft_no != b->mft_no)
+		return a->mft_no < b->mft_no ? -1 : 1;
+	if (a->instance != b->instance)
+		return a->instance < b->instance ? -1 : 1;
+	return 0;
+}
+
+/*
+ * The logical attribute-list walk must account for every physical attribute
+ * in the base and its extents before any runs or records can be freed.
+ */
+static int ntfs_recovery_check_physical_attrs(struct ntfs_inode *ni,
+		struct ntfs_recovery_attr_ref *refs, size_t count)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_inode *record_ni;
+	size_t found = 0, index, i;
+	int err = 0;
+
+	sort(refs, count, sizeof(*refs), ntfs_recovery_attr_ref_compare, NULL);
+	for (index = 1; index < count; index++) {
+		if (!ntfs_recovery_attr_ref_compare(&refs[index - 1],
+				&refs[index]))
+			return -EUCLEAN;
+	}
+	for (i = 0; i <= (size_t)ni->nr_extents; i++) {
+		record_ni = i ? ni->ext.extent_ntfs_inos[i - 1] : ni;
+		if (!record_ni)
+			return -EUCLEAN;
+		ctx = ntfs_attr_get_search_ctx(record_ni, NULL);
+		if (IS_ERR(ctx))
+			return PTR_ERR(ctx);
+		if (i && ctx->mrec->base_mft_record !=
+		    MK_LE_MREF(ni->mft_no, ni->seq_no)) {
+			err = -EUCLEAN;
+			goto put;
+		}
+		while (!(err = ntfs_attrs_walk_mft_record(ctx))) {
+			struct ntfs_recovery_attr_ref key = {
+				.mft_no = record_ni->mft_no,
+				.instance = le16_to_cpu(ctx->attr->instance),
+			};
+			size_t low = 0, high = count;
+
+			while (low < high) {
+				size_t mid = low + (high - low) / 2;
+				int cmp = ntfs_recovery_attr_ref_compare(&key,
+						&refs[mid]);
+
+				if (cmp > 0)
+					low = mid + 1;
+				else
+					high = mid;
+			}
+			if (low == count ||
+			    ntfs_recovery_attr_ref_compare(&key, &refs[low]) ||
+			    refs[low].seen) {
+				err = -EUCLEAN;
+				goto put;
+			}
+			refs[low].seen = true;
+			found++;
+		}
+		if (err == -ENOENT)
+			err = 0;
+put:
+		ntfs_attr_put_search_ctx(ctx);
+		if (err)
+			return err;
+	}
+	return found == count ? 0 : -EUCLEAN;
+}
+
+static int ntfs_recovery_check_empty_dir(struct ntfs_inode *ni,
+		const struct mft_record *mrec)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	const struct attr_record *attr;
+	const struct index_root *root;
+	const struct index_entry_header *entry;
+	int err;
+
+	if (!(mrec->flags & MFT_RECORD_IS_DIRECTORY))
+		return 0;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	err = ntfs_attr_lookup(AT_INDEX_ROOT, I30, 4, CASE_SENSITIVE, 0,
+			NULL, 0, ctx);
+	if (err)
+		goto out;
+	attr = ctx->attr;
+	if (attr->non_resident) {
+		err = -EUCLEAN;
+		goto out;
+	}
+	if (le32_to_cpu(attr->data.resident.value_length) !=
+	    sizeof(*root) + sizeof(*entry)) {
+		err = -ENOTEMPTY;
+		goto out;
+	}
+	root = (const struct index_root *)((const u8 *)attr +
+			le16_to_cpu(attr->data.resident.value_offset));
+	entry = (const struct index_entry_header *)((const u8 *)root +
+			sizeof(*root));
+	if (root->type != AT_FILE_NAME ||
+	    root->collation_rule != COLLATION_FILE_NAME ||
+	    root->index.flags != SMALL_INDEX ||
+	    le32_to_cpu(root->index.entries_offset) != sizeof(struct index_header) ||
+	    le32_to_cpu(root->index.index_length) !=
+			sizeof(struct index_header) + sizeof(*entry) ||
+	    le32_to_cpu(root->index.allocated_size) !=
+			sizeof(struct index_header) + sizeof(*entry) ||
+	    entry->flags != INDEX_ENTRY_END ||
+	    le16_to_cpu(entry->length) != sizeof(*entry) || entry->key_length)
+		err = -EUCLEAN;
+out:
+	ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+static int ntfs_recover_unlinked_inode(struct ntfs_volume *vol, u64 mft_no,
+		unsigned long expected_extents)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_recovery_attr_ref *refs = NULL;
+	struct ntfs_inode *ni;
+	struct mft_record *mrec;
+	struct inode *vi;
+	size_t count = 0, capacity = 0;
+	bool has_object_id = false, has_reparse = false;
+	int err;
+
+	vi = new_inode(vol->sb);
+	if (!vi)
+		return -ENOMEM;
+	vi->i_ino = mft_no;
+	ni = NTFS_I(vi);
+	ni->type = AT_UNUSED;
+	ni->name = NULL;
+	ni->name_len = 0;
+	err = ntfs_read_locked_inode(vi, true);
+	if (err)
+		goto out_put;
+
+	if (NInoAttrList(ni)) {
+		capacity = ni->attr_list_size /
+				offsetof(struct attr_list_entry, name) + 1;
+		refs = kvmalloc_array(capacity, sizeof(*refs), GFP_NOFS);
+		if (!refs) {
+			err = -ENOMEM;
+			goto out_put;
+		}
+	}
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		ctx = NULL;
+		goto out_put;
+	}
+	while (!(err = ntfs_attrs_walk(ctx))) {
+		if (refs) {
+			if (count == capacity) {
+				err = -EUCLEAN;
+				break;
+			}
+			refs[count].mft_no = ctx->ntfs_ino->mft_no;
+			refs[count].instance = le16_to_cpu(ctx->attr->instance);
+			refs[count++].seen = false;
+		}
+		if (ctx->attr->type == AT_FILE_NAME) {
+			err = -EUCLEAN;
+			break;
+		}
+		if (ctx->attr->type == AT_OBJECT_ID)
+			has_object_id = true;
+		else if (ctx->attr->type == AT_REPARSE_POINT)
+			has_reparse = true;
+	}
+	ntfs_attr_put_search_ctx(ctx);
+	if (err == -ENOENT)
+		err = 0;
+	if (err)
+		goto out_put;
+	if (ni->nr_extents < 0 ||
+	    (unsigned long)ni->nr_extents != expected_extents) {
+		err = -EUCLEAN;
+		goto out_put;
+	}
+	if (refs) {
+		err = ntfs_recovery_check_physical_attrs(ni, refs, count);
+		if (err)
+			goto out_put;
+	}
+
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec)) {
+		err = PTR_ERR(mrec);
+		goto out_put;
+	}
+	err = ntfs_recovery_check_empty_dir(ni, mrec);
+	unmap_mft_record(ni);
+	if (err)
+		goto out_put;
+	if (has_reparse) {
+		err = ntfs_reparse_index_check_unlinked(ni);
+		if (err)
+			goto out_put;
+	}
+	if (has_object_id) {
+		err = ntfs_object_id_index_check_unlinked(ni);
+		if (err)
+			goto out_put;
+	}
+
+	NInoSetBeingDeleted(ni);
+	err = __ntfs_delete_base_inode(ni, true);
+	if (err == -E2BIG) {
+		err = ntfs_reclaim_deleted_attributes(ni, true);
+		if (!err)
+			err = __ntfs_delete_base_inode(ni, true);
+	}
+out_put:
+	kvfree(refs);
+	iput(vi);
+	return err;
+}
+
+static int ntfs_unlinked_record_candidate(struct ntfs_volume *vol, u64 mft_no,
+		bool *candidate, bool *extent, u64 *base_mft_no)
+{
+	struct ntfs_inode *ni;
+	struct mft_record *mrec;
+	int err = 0;
+
+	ni = ntfs_new_extent_inode(vol->sb, mft_no);
+	if (!ni)
+		return -ENOMEM;
+	ni->nr_extents = -1;
+	ni->ext.base_ntfs_ino = NTFS_I(vol->mft_ino);
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec)) {
+		err = PTR_ERR(mrec);
+	} else {
+		*candidate = (mrec->flags & MFT_RECORD_IN_USE) &&
+			!mrec->base_mft_record && !mrec->link_count;
+		*extent = (mrec->flags & MFT_RECORD_IN_USE) &&
+			mrec->base_mft_record;
+		*base_mft_no = le64_to_cpu(mrec->base_mft_record) &
+			MFT_REF_MASK_CPU;
+		unmap_mft_record(ni);
+	}
+	ntfs_clear_extent_inode(ni);
+	return err;
+}
+
+static int ntfs_recovery_scan_mft(struct ntfs_volume *vol, u64 nr_records,
+		u8 *bitmap, struct xarray *extent_counts, bool count_extents,
+		u64 *recovered)
+{
+	struct address_space *mapping = vol->mftbmp_ino->i_mapping;
+	const u64 bits_per_page = (u64)PAGE_SIZE * BITS_PER_BYTE;
+	u64 first, end, mft_no;
+	int err = 0;
+
+	for (first = count_extents ? 0 : FILE_first_user;
+	     first < nr_records; first = end) {
+		pgoff_t index = first / bits_per_page;
+		struct folio *folio;
+
+		folio = read_mapping_folio(mapping, index, NULL);
+		if (IS_ERR(folio)) {
+			err = PTR_ERR(folio);
+			break;
+		}
+		memcpy_from_folio(bitmap, folio, 0, PAGE_SIZE);
+		folio_put(folio);
+		end = min_t(u64, nr_records, (index + 1) * bits_per_page);
+		for (mft_no = first; mft_no < end; mft_no++) {
+			u64 bit = mft_no % bits_per_page;
+			u64 base_mft_no;
+			bool candidate, extent;
+
+			if (!(bitmap[bit / BITS_PER_BYTE] &
+			      (1U << (bit % BITS_PER_BYTE))))
+				continue;
+			err = ntfs_unlinked_record_candidate(vol, mft_no,
+					&candidate, &extent, &base_mft_no);
+			if (!err && count_extents && extent) {
+				void *entry;
+				unsigned long count;
+
+				if (base_mft_no >= nr_records) {
+					err = -EUCLEAN;
+					goto record_error;
+				}
+				entry = xa_load(extent_counts, base_mft_no);
+				count = entry ? xa_to_value(entry) : 0;
+				if (count >= INT_MAX) {
+					err = -E2BIG;
+					goto record_error;
+				}
+				entry = xa_store(extent_counts, base_mft_no,
+						xa_mk_value(count + 1), GFP_NOFS);
+				err = xa_err(entry);
+			} else if (!err && !count_extents && candidate) {
+				void *entry = xa_load(extent_counts, mft_no);
+				unsigned long count = entry ? xa_to_value(entry) : 0;
+
+				err = ntfs_recover_unlinked_inode(vol, mft_no, count);
+				if (!err)
+					(*recovered)++;
+			}
+record_error:
+			if (err) {
+				ntfs_error(vol->sb,
+					"Cannot recover unlinked MFT record 0x%llx (error %d).",
+					(unsigned long long)mft_no, err);
+				return err;
+			}
+			if (!(mft_no & 255))
+				cond_resched();
+		}
+	}
+	return err;
+}
+
+/*
+ * Recovery runs before the mount is visible.  Count all allocated extents
+ * first so an attribute list cannot hide one from retirement.  Snapshot each
+ * bitmap page so retirement does not hold a page lock across transactions.
+ */
+int ntfs_recover_unlinked_inodes(struct ntfs_volume *vol)
+{
+	struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+	DEFINE_XARRAY(extent_counts);
+	u64 nr_records, recovered = 0;
+	s64 initialized_size, bitmap_size;
+	unsigned long flags;
+	u8 *bitmap;
+	int err;
+
+	read_lock_irqsave(&mft_ni->size_lock, flags);
+	initialized_size = mft_ni->initialized_size;
+	read_unlock_irqrestore(&mft_ni->size_lock, flags);
+	bitmap_size = i_size_read(vol->mftbmp_ino);
+	if (initialized_size < 0 || bitmap_size < 0 ||
+	    !IS_ALIGNED(initialized_size, vol->mft_record_size))
+		return -EIO;
+	nr_records = initialized_size >> vol->mft_record_size_bits;
+	if (nr_records > ULONG_MAX ||
+	    DIV_ROUND_UP_ULL(nr_records, BITS_PER_BYTE) > (u64)bitmap_size)
+		return -EIO;
+	bitmap = kmalloc(PAGE_SIZE, GFP_NOFS);
+	if (!bitmap)
+		return -ENOMEM;
+	err = ntfs_recovery_scan_mft(vol, nr_records, bitmap, &extent_counts,
+			true, &recovered);
+	if (!err)
+		err = ntfs_recovery_scan_mft(vol, nr_records, bitmap,
+				&extent_counts, false, &recovered);
+	xa_destroy(&extent_counts);
+	kfree(bitmap);
+	if (!err && recovered)
+		pr_info("ntfs: (device %s): Recovered %llu unlinked inode(s).\n",
+			vol->sb->s_id, (unsigned long long)recovered);
+	return err;
+}
+
 /*
  * ntfs_evict_big_inode - clean up the ntfs specific part of an inode
  * @vi:		vfs inode pending annihilation
