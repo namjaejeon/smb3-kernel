@@ -4085,6 +4085,25 @@ static s64 __ntfs_inode_non_resident_attr_pwrite(struct inode *vi,
 					goto err_unlock_folio;
 				}
 
+				/*
+				 * The write range was allocated by
+				 * ntfs_enlarge_attribute() above, so a negative
+				 * lcn here means a hole, an out-of-bounds vcn, or
+				 * a runlist that could not be mapped.  Bail with
+				 * an error instead of deriving a bogus bi_sector
+				 * from the sentinel and tripping the block layer's
+				 * bio_add_page() WARN_ON.
+				 */
+				if (lcn < 0) {
+					ntfs_error(vi->i_sb,
+						"Invalid lcn %lld for vcn %lld of attr %#x; refusing to write.",
+						(long long)lcn, (long long)vcn,
+						ni->type);
+					ret = -EIO;
+					up_write(&ni->runlist.lock);
+					goto err_unlock_folio;
+				}
+
 				rl_length = rl->length - (vcn - rl->vcn);
 				if (rl_length < lcn_count) {
 					lcn_count -= rl_length;
