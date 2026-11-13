@@ -4217,6 +4217,19 @@ int ntfs_attr_allocation_register_home_undo(
 	return ntfs_attr_allocation_register_undo(handle, ni, -1, NULL);
 }
 
+int ntfs_attr_update_mapping_pairs_log_credits(struct ntfs_volume *vol,
+		u16 old_len, u16 new_len, u64 max_new_extents,
+		u64 max_removed_extents)
+{
+	return -EOPNOTSUPP;
+}
+
+int ntfs_attr_update_mapping_pairs_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni)
+{
+	return -EOPNOTSUPP;
+}
+
 /*
  * ntfs_attr_update_mapping_pairs - update mapping pairs for ntfs attribute
  * @ni:		non-resident ntfs inode for which we need update
