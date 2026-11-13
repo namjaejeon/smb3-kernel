@@ -12,6 +12,7 @@
 #include "volume.h"
 #include "inode.h"
 
+bool ntfs_iomap_can_share_delalloc(struct ntfs_inode *ni);
 s64 ntfs_delalloc_metadata_clusters(struct ntfs_inode *ni, unsigned int runs, s64 clusters);
 void ntfs_maybe_writeback_delalloc(struct ntfs_volume *vol);
 DECLARE_IOMAP_ITER_NEXT(ntfs_write_iomap_next);

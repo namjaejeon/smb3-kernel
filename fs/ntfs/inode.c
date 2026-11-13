@@ -491,6 +491,40 @@ static int ntfs_non_resident_dealloc_clusters(struct ntfs_inode *ni)
 	return err;
 }
 
+bool ntfs_deleted_attribute_reclaimable(__le32 type, u8 name_len, bool recovery)
+{
+	if (type == AT_DATA)
+		return name_len || recovery;
+	if (type == AT_INDEX_ALLOCATION)
+		return name_len;
+	if (type == AT_BITMAP || type == AT_PROPERTY_SET ||
+	    type == AT_LOGGED_UTILITY_STREAM)
+		return true;
+	return !name_len &&
+		(type == AT_OBJECT_ID || type == AT_SECURITY_DESCRIPTOR ||
+		 type == AT_REPARSE_POINT || type == AT_EA);
+}
+
+static bool ntfs_deleted_reclaim_inode(struct ntfs_inode *ni)
+{
+	struct ntfs_inode *base_ni;
+
+	if (VFS_I(ni)->i_nlink)
+		return false;
+	if (!NInoAttr(ni))
+		return ni->type == AT_DATA && S_ISREG(VFS_I(ni)->i_mode) &&
+			NInoBeingDeleted(ni);
+	base_ni = ni->ext.base_ntfs_ino;
+	if (!base_ni || !NInoBeingDeleted(base_ni))
+		return false;
+	return ntfs_deleted_attribute_reclaimable(ni->type, ni->name_len,
+			!ni->vol->sb->s_root);
+}
+
+static int __ntfs_truncate_vfs(struct inode *vi, loff_t new_size,
+		loff_t i_size, bool holes, bool initialize_delalloc,
+		bool update_timestamps);
+
 /**
  * ntfs_drain_deferred_evictions - evict inodes a checkpoint kept cached
  * @vol:	ntfs volume
@@ -583,6 +617,61 @@ static struct lock_class_key attr_list_inode_mrec_lock_class;
  * normal runlist lock, so split the two lock-classes:
  */
 static struct lock_class_key attr_list_rl_lock_class;
+
+/*
+ * Exclude writeback before it clears dirty tags.  Do not wait for another
+ * writeback while holding a journal transaction. The caller can fall back to
+ * the prezeroed append path instead.
+ */
+bool ntfs_ordered_append_enter(struct ntfs_inode *ni)
+{
+	bool entered = false;
+
+	spin_lock(&ni->ordered_lock);
+	if (!ni->ordered_active && !ni->ordered_writeback_users) {
+		WRITE_ONCE(ni->ordered_owner, current);
+		WRITE_ONCE(ni->ordered_active, true);
+		entered = true;
+	}
+	spin_unlock(&ni->ordered_lock);
+	return entered;
+}
+
+void ntfs_ordered_append_exit(struct ntfs_inode *ni)
+{
+	spin_lock(&ni->ordered_lock);
+	WARN_ON_ONCE(!ni->ordered_active || ni->ordered_owner != current ||
+			ni->ordered_writeback_users || ni->ordered_io);
+	WRITE_ONCE(ni->ordered_active, false);
+	WRITE_ONCE(ni->ordered_owner, NULL);
+	spin_unlock(&ni->ordered_lock);
+	wake_up_all(&ni->ordered_wait);
+}
+
+bool ntfs_ordered_writeback_enter(struct ntfs_inode *ni,
+		struct ntfs_ordered_io **ordered)
+{
+	bool entered = false;
+
+	spin_lock(&ni->ordered_lock);
+	if (!ni->ordered_active || ni->ordered_owner == current) {
+		ni->ordered_writeback_users++;
+		if (ni->ordered_active)
+			/* Pair with the owner's group publication. */
+			*ordered = smp_load_acquire(&ni->ordered_io);
+		entered = true;
+	}
+	spin_unlock(&ni->ordered_lock);
+	return entered;
+}
+
+void ntfs_ordered_writeback_exit(struct ntfs_inode *ni)
+{
+	spin_lock(&ni->ordered_lock);
+	if (!WARN_ON_ONCE(!ni->ordered_writeback_users))
+		ni->ordered_writeback_users--;
+	spin_unlock(&ni->ordered_lock);
+}
 
 /*
  * __ntfs_init_inode - initialize ntfs specific part of an inode
@@ -2866,23 +2955,629 @@ int ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
 	return err;
 }
 
-int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size)
+static int ntfs_truncate_physical_grow_chunks(struct ntfs_inode *ni,
+		loff_t new_size)
+{
+	struct ntfs_inode *mrec_ni = NInoAttr(ni) ?
+			ni->ext.base_ntfs_ino : ni;
+	struct ntfs_log_handle *handle;
+	int abort_err;
+	int credits;
+	int err;
+
+	if (!ni || !mrec_ni || new_size <= ni->data_size ||
+	    !NInoNonResident(ni) || NInoEncrypted(ni) ||
+	    NInoCompressed(ni) || NInoSparse(ni) ||
+	    ni->allocated_size < 0 ||
+	    !IS_ALIGNED(ni->allocated_size, ni->vol->cluster_size))
+		return -EINVAL;
+	err = ntfs_attr_preallocate_chunks(ni, new_size);
+	if (err)
+		return err;
+	if (fatal_signal_pending(current))
+		return -EINTR;
+
+	credits = ntfs_attr_logical_grow_log_credits(ni->vol, false);
+	if (credits < 0)
+		return credits;
+	handle = ntfs_log_begin(ni->vol, credits);
+	if (IS_ERR(handle))
+		return PTR_ERR(handle);
+	mutex_lock(&mrec_ni->mrec_lock);
+	err = ntfs_attr_logical_grow_transacted(handle, ni, new_size);
+	if (err) {
+		abort_err = ntfs_log_abort(handle);
+		if (abort_err)
+			err = abort_err;
+	} else {
+		err = ntfs_log_commit(handle);
+	}
+	mutex_unlock(&mrec_ni->mrec_lock);
+	return err;
+}
+
+static int ntfs_truncate_relocate_stream(struct ntfs_inode *ni, u32 required_len)
+{
+	struct ntfs_inode *base_ni = ntfs_base_inode(ni);
+	struct ntfs_log_handle *handle;
+	int alloc, extent, list, record, credits, err, abort_err;
+
+	extent = ntfs_attrlist_extent_log_credits(ni->vol);
+	if (extent < 0)
+		return extent;
+	list = ntfs_attrlist_nonresident_log_credits(ni->vol);
+	if (list < 0)
+		return list;
+	alloc = ntfs_mft_record_alloc_credits(ni->vol);
+	if (alloc < 0)
+		return alloc;
+	record = ntfs_log_mft_record_credits(ni->vol);
+	if (record < 0)
+		return record;
+	if (check_mul_overflow(record, 2, &record) ||
+	    check_add_overflow(max(extent, list), alloc, &credits) ||
+	    check_add_overflow(credits, record, &credits))
+		return -EOVERFLOW;
+	handle = ntfs_log_begin(ni->vol, credits);
+	if (IS_ERR(handle))
+		return PTR_ERR(handle);
+	mutex_lock(&base_ni->mrec_lock);
+	err = ntfs_attr_relocate_resident_transacted(handle, ni, required_len);
+	if (err) {
+		abort_err = ntfs_log_abort(handle);
+		if (abort_err)
+			err = abort_err;
+	} else {
+		err = ntfs_log_commit(handle);
+	}
+	mutex_unlock(&base_ni->mrec_lock);
+	return err;
+}
+
+static int ntfs_truncate_resident_grow(struct ntfs_inode *ni,
+		loff_t new_size, bool holes)
+{
+	struct ntfs_inode *mrec_ni = NInoAttr(ni) ?
+			ni->ext.base_ntfs_ino : ni;
+	struct ntfs_log_handle *handle;
+	u64 allocated_clusters;
+	u64 grow_clusters;
+	u64 target_clusters;
+	unsigned int combined_credits;
+	int abort_err;
+	int credits;
+	int err;
+	int grow_credits;
+	int logical_credits;
+	bool relocated = false;
+
+	if (!ni || !mrec_ni || new_size <= ni->data_size ||
+	    NInoNonResident(ni) || ni->data_size < 0 ||
+	    ni->data_size > U16_MAX || NInoEncrypted(ni) ||
+	    NInoCompressed(ni) || NInoSparse(ni))
+		return -EINVAL;
+retry_resize:
+	if (new_size <= U16_MAX) {
+		credits = ntfs_resident_attr_resize_log_credits(ni->vol,
+				ni->data_size, new_size);
+		if (credits < 0)
+			return credits;
+		if (credits <= (U16_MAX - 2) / 2) {
+			handle = ntfs_log_begin(ni->vol, credits);
+			if (IS_ERR(handle))
+				return PTR_ERR(handle);
+			mutex_lock(&mrec_ni->mrec_lock);
+			err = ntfs_resident_attr_resize_transacted(handle, ni,
+					new_size);
+			if (!err) {
+				err = ntfs_log_commit(handle);
+				mutex_unlock(&mrec_ni->mrec_lock);
+				return err;
+			}
+			abort_err = ntfs_log_abort(handle);
+			mutex_unlock(&mrec_ni->mrec_lock);
+			if (abort_err)
+				return abort_err;
+			if (err != -ENOSPC)
+				return err;
+			if (ntfs_inode_is_named_stream(ni) && !relocated) {
+				u64 len = offsetof(struct attr_record,
+						data.resident.reserved) + 1 +
+					ALIGN(ni->name_len * sizeof(__le16), 8) +
+					new_size;
+
+				len = ALIGN(len, 8);
+				if (len <= ni->vol->mft_record_size &&
+				    len <= U16_MAX) {
+					err = ntfs_truncate_relocate_stream(ni, len);
+					if (!err) {
+						relocated = true;
+						goto retry_resize;
+					}
+					if (err != -ENOSPC)
+						return err;
+				}
+			}
+		}
+	}
+
+	if (ntfs_inode_is_named_stream(ni)) {
+		u64 clusters = DIV_ROUND_UP_ULL(ni->data_size,
+				ni->vol->cluster_size);
+		u64 len = offsetof(struct attr_record,
+				data.non_resident.compressed_size) +
+			ALIGN(ni->name_len * sizeof(__le16), 8) +
+			ALIGN(clusters * (1 + 2 * sizeof(s64)) + 1, 8);
+
+		if (len > U16_MAX)
+			return -E2BIG;
+		err = ntfs_truncate_relocate_stream(ni, len);
+		if (err)
+			return err;
+	}
+
+	if (ni->data_size)
+		credits = ntfs_attr_make_nonresident_log_credits(ni->vol,
+				ni->name_len, ni->data_size);
+	else
+		credits = ntfs_attr_empty_make_nonresident_log_credits(ni->vol,
+				ni->name_len);
+	if (credits < 0)
+		return credits;
+	target_clusters = DIV_ROUND_UP_ULL((u64)new_size,
+			ni->vol->cluster_size);
+	if (holes || target_clusters <= NTFS_ATTR_GROW_MAX_CLUSTERS) {
+		grow_credits = holes ?
+			ntfs_attr_sparse_grow_log_credits(ni->vol) :
+			ntfs_attr_physical_grow_log_credits(ni->vol,
+					target_clusters);
+		if (grow_credits < 0)
+			return grow_credits;
+		logical_credits = ntfs_attr_logical_grow_log_credits(ni->vol,
+				false);
+		if (logical_credits < 0)
+			return logical_credits;
+		grow_credits = max(grow_credits, logical_credits);
+		/*
+		 * Ordinary reservations grow dynamically.  For an empty file,
+		 * try the bounded physical allocation in one transaction even
+		 * when its worst-case estimate exceeds the old u16 limit.
+		 */
+		if (!check_add_overflow((unsigned int)credits,
+				(unsigned int)grow_credits, &combined_credits) &&
+		    (combined_credits <= (U16_MAX - 2) / 2 ||
+		     (!holes && !ni->data_size &&
+		      ntfs_can_speculate_allocation(ni->vol)))) {
+			bool speculative = combined_credits > (U16_MAX - 2) / 2;
+			bool converted;
+
+			handle = ntfs_log_begin(ni->vol, combined_credits);
+			if (IS_ERR(handle))
+				return PTR_ERR(handle);
+			mutex_lock(&mrec_ni->mrec_lock);
+			if (ni->data_size)
+				err = ntfs_attr_make_nonresident_transacted(handle,
+						ni);
+			else
+				err = ntfs_attr_empty_make_nonresident_transacted(
+						handle, ni);
+			converted = !err;
+			if (!err && (ni->allocated_size < 0 ||
+			    !IS_ALIGNED(ni->allocated_size,
+					ni->vol->cluster_size)))
+				err = -EIO;
+			if (!err) {
+				allocated_clusters = ni->allocated_size >>
+						ni->vol->cluster_size_bits;
+				if (target_clusters > allocated_clusters) {
+					grow_clusters = target_clusters -
+						allocated_clusters;
+					if (holes)
+						err = ntfs_attr_sparse_grow_transacted(
+								handle, ni, new_size);
+					else
+						err = ntfs_attr_physical_grow_transacted(
+								handle, ni, new_size,
+								grow_clusters);
+				} else {
+					err = ntfs_attr_logical_grow_transacted(handle,
+							ni, new_size);
+				}
+			}
+			if (err) {
+				bool retry_split = speculative && converted &&
+					(err == -ENOSPC || err == -E2BIG);
+
+				abort_err = ntfs_log_abort(handle);
+				mutex_unlock(&mrec_ni->mrec_lock);
+				if (abort_err)
+					return abort_err;
+				if (!retry_split)
+					return err;
+			} else {
+				err = ntfs_log_commit(handle);
+				mutex_unlock(&mrec_ni->mrec_lock);
+				return err;
+			}
+		}
+	}
+	handle = ntfs_log_begin(ni->vol, credits);
+	if (IS_ERR(handle))
+		return PTR_ERR(handle);
+	mutex_lock(&mrec_ni->mrec_lock);
+	if (ni->data_size)
+		err = ntfs_attr_make_nonresident_transacted(handle, ni);
+	else
+		err = ntfs_attr_empty_make_nonresident_transacted(handle, ni);
+	if (err) {
+		abort_err = ntfs_log_abort(handle);
+		mutex_unlock(&mrec_ni->mrec_lock);
+		return abort_err ? abort_err : err;
+	}
+	err = ntfs_log_commit(handle);
+	mutex_unlock(&mrec_ni->mrec_lock);
+	if (err)
+		return err;
+
+	if (holes)
+		return ntfs_truncate_vfs(VFS_I(ni), new_size,
+				i_size_read(VFS_I(ni)));
+	return ntfs_truncate_physical_grow_chunks(ni, new_size);
+}
+
+/* mrec_lock must be held. Count all possible entries, not only this stream. */
+static u64 ntfs_truncate_extent_bound(struct ntfs_inode *base_ni)
+{
+	if (!NInoAttrList(base_ni))
+		return 0;
+	if (base_ni->attr_list_size < sizeof(struct attr_list_entry))
+		return U64_MAX;
+	return base_ni->attr_list_size / sizeof(struct attr_list_entry);
+}
+
+static int ntfs_truncate_reclaim_credits(struct ntfs_inode *ni,
+		u64 max_attr_extents, u64 *max_free_clusters)
+{
+	int limit;
+	int credits;
+
+	limit = ntfs_log_transaction_credits_limit(ni->vol);
+	if (limit < 0)
+		return limit;
+	limit = min_t(int, limit, (U16_MAX - 2) / 2);
+	for (;;) {
+		credits = ntfs_attr_shrink_log_credits_bound(ni->vol,
+				*max_free_clusters,
+				NInoSparse(ni) || NInoCompressed(ni),
+				max_attr_extents);
+		if (credits >= 0 && credits <= limit)
+			return credits;
+		if (credits < 0 && credits != -E2BIG && credits != -EOVERFLOW)
+			return credits;
+		if (!*max_free_clusters)
+			return credits < 0 ? credits : -E2BIG;
+		*max_free_clusters >>= 1;
+		if (NInoCompressed(ni))
+			*max_free_clusters = round_down(*max_free_clusters,
+					(u64)ni->itype.compressed.block_clusters);
+		if (!*max_free_clusters)
+			return credits < 0 ? credits : -E2BIG;
+	}
+}
+
+static struct ntfs_log_handle *ntfs_truncate_begin_reclaim(
+		struct ntfs_inode *ni, u64 max_attr_extents,
+		u64 *max_free_clusters)
+{
+	struct ntfs_log_handle *handle;
+	u64 smaller;
+	int credits;
+
+	for (;;) {
+		credits = ntfs_truncate_reclaim_credits(ni, max_attr_extents,
+				max_free_clusters);
+		if (credits < 0)
+			return ERR_PTR(credits);
+		/* The mount owns s_umount until the root is published. */
+		if (ni->vol->sb->s_root)
+			handle = ntfs_log_begin_full_reservation(ni->vol, credits);
+		else
+			handle = ntfs_log_begin_mount_full(ni->vol, credits);
+		if (!IS_ERR(handle) || PTR_ERR(handle) != -ENOSPC)
+			return handle;
+		smaller = *max_free_clusters >> 1;
+		if (NInoCompressed(ni))
+			smaller = round_down(smaller,
+					(u64)ni->itype.compressed.block_clusters);
+		if (!smaller)
+			return handle;
+		*max_free_clusters = smaller;
+	}
+}
+
+static int __ntfs_truncate_vfs(struct inode *vi, loff_t new_size,
+		loff_t i_size, bool holes, bool initialize_delalloc,
+		bool update_timestamps)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
+	struct ntfs_log_handle *log_handle = NULL;
+	struct ntfs_log *coalesce_log = NULL;
+	u64 max_free_clusters = 0;
+	u64 max_attr_extents = U64_MAX;
+	u64 old_clusters;
+	u64 required_clusters;
+	u64 compression_units;
+	u64 grow_clusters = 0;
+	int abort_err;
+	int credits;
 	int err;
+	bool deleted_attr;
+	bool logical_grow = false;
+	bool resident_resize = false;
+	bool sparse_grow = false;
+	bool physical_grow = false;
+	bool chunked_physical_grow = false;
+
+	if (initialize_delalloc &&
+	    (!holes || !NInoGapAppend(ni) || !NInoNonResident(ni) ||
+	     !ntfs_iomap_can_share_delalloc(ni) || NVolDisableSparse(ni->vol) ||
+	     NInoSparseDisabled(ni) || ni->vol->major_ver < 3 ||
+	     ni->initialized_size != ni->data_size ||
+	     i_size_read(vi) != ni->data_size || new_size <= ni->data_size))
+		return -EINVAL;
+
+	if (new_size > ni->data_size &&
+	    new_size > S64_MAX - ni->vol->cluster_size_mask)
+		return -EFBIG;
+
+	if (initialize_delalloc && vi->i_nlink && !NInoAttr(ni) &&
+	    (new_size <= ni->allocated_size ||
+	     (NInoSparse(ni) && NInoFullyMapped(ni))))
+		coalesce_log = ntfs_log_try_pin_size_update(ni->vol);
+	if (coalesce_log) {
+		mutex_lock(&ni->mrec_lock);
+		err = new_size <= ni->allocated_size ?
+			ntfs_attr_delalloc_grow_coalesced(coalesce_log, ni, new_size) :
+			ntfs_attr_delalloc_mapping_grow_coalesced(coalesce_log, ni,
+					new_size);
+		mutex_unlock(&ni->mrec_lock);
+		ntfs_log_unpin_size_update(coalesce_log);
+		if (!err)
+			goto update_times;
+		if (err != -EAGAIN)
+			return err;
+	}
+
+	holes = holes && ni->type == AT_DATA &&
+		!NVolDisableSparse(ni->vol) && !NInoSparseDisabled(ni) &&
+		ni->vol->major_ver >= 3;
+	deleted_attr = ntfs_deleted_reclaim_inode(ni);
+	if (ni->vol->journal && S_ISREG(vi->i_mode) &&
+	    (vi->i_nlink || deleted_attr) &&
+	    new_size > ni->data_size && !NInoNonResident(ni) &&
+	    !NInoEncrypted(ni) && !NInoCompressed(ni) && !NInoSparse(ni)) {
+		err = ntfs_truncate_resident_grow(ni, new_size, holes);
+		if (err)
+			return err;
+		goto update_times;
+	}
+	if (!holes && new_size > ni->data_size && new_size >= 0 &&
+	    NInoNonResident(ni) && !NInoEncrypted(ni) &&
+	    !NInoCompressed(ni) && !NInoSparse(ni) &&
+	    ni->allocated_size >= 0 &&
+	    IS_ALIGNED(ni->allocated_size, ni->vol->cluster_size)) {
+		required_clusters = DIV_ROUND_UP_ULL((u64)new_size,
+				ni->vol->cluster_size);
+		old_clusters = ni->allocated_size >> ni->vol->cluster_size_bits;
+		if (required_clusters > old_clusters) {
+			grow_clusters = required_clusters - old_clusters;
+			physical_grow = grow_clusters <=
+					NTFS_ATTR_GROW_MAX_CLUSTERS;
+			chunked_physical_grow = !physical_grow;
+		}
+	}
+	if (ni->vol->journal && chunked_physical_grow &&
+	    S_ISREG(vi->i_mode) && (vi->i_nlink || deleted_attr)) {
+		err = ntfs_truncate_physical_grow_chunks(ni, new_size);
+		if (err)
+			return err;
+		goto update_times;
+	}
+
+reclaim_tail:
+	/*
+	 * Reserve before mrec_lock: checkpoint writeback must never wait for a
+	 * lock held by the task asking the journal for space.  After the final
+	 * filename transaction commits, drop_inode may also shrink deleted base,
+	 * named data, and EA inodes before evict handles the remainder.
+	 */
+	if (ni->vol->journal && (S_ISREG(vi->i_mode) || deleted_attr) &&
+	    (vi->i_nlink || deleted_attr) && new_size >= 0 &&
+	    new_size < ni->data_size && !NInoNonResident(ni) &&
+	    ni->data_size <= U16_MAX &&
+	    (!NInoEncrypted(ni) || deleted_attr)) {
+		credits = ntfs_resident_attr_resize_log_credits(ni->vol,
+				ni->data_size, new_size);
+		if (credits < 0)
+			return credits;
+		log_handle = ntfs_log_begin(ni->vol, credits);
+		if (IS_ERR(log_handle))
+			return PTR_ERR(log_handle);
+		resident_resize = true;
+		if (NInoAttr(ni))
+			mrec_ni = ni->ext.base_ntfs_ino;
+	} else if (ni->vol->journal &&
+	    (S_ISREG(vi->i_mode) || deleted_attr) &&
+	    (vi->i_nlink || deleted_attr) && new_size >= 0 &&
+	    (new_size < ni->data_size ||
+	     (new_size == ni->data_size && ni->allocated_size >= 0 &&
+	      DIV_ROUND_UP_ULL((u64)new_size, ni->vol->cluster_size) <
+			((u64)ni->allocated_size >> ni->vol->cluster_size_bits)) ||
+	     (new_size > ni->data_size && new_size <= ni->allocated_size) ||
+	     (new_size > ni->data_size && (holes || NInoSparse(ni)) &&
+	      !NInoCompressed(ni)) ||
+	     physical_grow ||
+	     (deleted_attr && !new_size && !ni->data_size &&
+	      ni->allocated_size > 0)) &&
+	    NInoNonResident(ni) &&
+	    (!NInoEncrypted(ni) || deleted_attr)) {
+		if (ni->allocated_size < 0 ||
+		    !IS_ALIGNED(ni->allocated_size, ni->vol->cluster_size) ||
+		    ((NInoSparse(ni) || NInoCompressed(ni)) &&
+		     (ni->itype.compressed.size < 0 ||
+		     !IS_ALIGNED(ni->itype.compressed.size,
+				ni->vol->cluster_size))))
+			return -EIO;
+		logical_grow = new_size > ni->data_size;
+		if (logical_grow) {
+			sparse_grow = new_size > ni->allocated_size;
+			if (physical_grow)
+				credits = ntfs_attr_physical_grow_log_credits(ni->vol,
+						grow_clusters);
+			else if (sparse_grow)
+				credits = ntfs_attr_sparse_grow_log_credits(ni->vol);
+			else
+				credits = ntfs_attr_logical_grow_log_credits(ni->vol,
+						NInoSparse(ni) || NInoCompressed(ni));
+			if (credits < 0)
+				return credits;
+			goto reserve;
+		}
+		old_clusters = ni->allocated_size >>
+				ni->vol->cluster_size_bits;
+		if (NInoCompressed(ni)) {
+			if (ni->itype.compressed.block_clusters !=
+					(1U << STANDARD_COMPRESSION_UNIT) ||
+			    ni->itype.compressed.block_size !=
+					(ni->vol->cluster_size <<
+					 STANDARD_COMPRESSION_UNIT) ||
+			    !IS_ALIGNED(ni->allocated_size,
+					ni->itype.compressed.block_size))
+				return -EIO;
+			compression_units = DIV_ROUND_UP_ULL((u64)new_size,
+					ni->itype.compressed.block_size);
+			if (check_mul_overflow(compression_units,
+					(u64)ni->itype.compressed.block_clusters,
+					&required_clusters))
+				return -EOVERFLOW;
+		} else {
+			required_clusters = DIV_ROUND_UP_ULL(new_size,
+					ni->vol->cluster_size);
+		}
+		if (required_clusters > old_clusters)
+			return -EIO;
+		if (NInoAttr(ni))
+			mrec_ni = ni->ext.base_ntfs_ino;
+		mutex_lock(&mrec_ni->mrec_lock);
+		max_attr_extents = ntfs_truncate_extent_bound(mrec_ni);
+		mutex_unlock(&mrec_ni->mrec_lock);
+		max_free_clusters = min_t(u64,
+				old_clusters - required_clusters,
+				NTFS_ATTR_TRUNCATE_MAX_CLUSTERS);
+		if (NInoCompressed(ni))
+			max_free_clusters = round_down(max_free_clusters,
+					(u64)ni->itype.compressed.block_clusters);
+		log_handle = ntfs_truncate_begin_reclaim(ni, max_attr_extents,
+				&max_free_clusters);
+		goto reserved;
+reserve:
+		log_handle = logical_grow && !sparse_grow && !physical_grow ?
+			ntfs_log_begin_bounded(ni->vol, credits) :
+			ntfs_log_begin(ni->vol, credits);
+reserved:
+		if (IS_ERR(log_handle))
+			return PTR_ERR(log_handle);
+		if (NInoAttr(ni))
+			mrec_ni = ni->ext.base_ntfs_ino;
+	}
 
 	mutex_lock(&mrec_ni->mrec_lock);
-	err = __ntfs_attr_truncate_vfs(ni, new_size, i_size);
+	/* Admission can run writeback that adds or grows the attribute list. */
+	if (log_handle && !resident_resize && !logical_grow &&
+	    ntfs_truncate_extent_bound(mrec_ni) > max_attr_extents) {
+		mutex_unlock(&mrec_ni->mrec_lock);
+		err = ntfs_log_abort(log_handle);
+		log_handle = NULL;
+		if (err)
+			return err;
+		goto reclaim_tail;
+	}
+	if (log_handle) {
+		if (resident_resize)
+			err = ntfs_resident_attr_resize_transacted(log_handle, ni,
+					new_size);
+		else if (initialize_delalloc)
+			err = ntfs_attr_delalloc_grow_transacted(log_handle, ni,
+					new_size);
+		else if (physical_grow)
+			err = ntfs_attr_physical_grow_transacted(log_handle, ni,
+					new_size, grow_clusters);
+		else if (sparse_grow)
+			err = ntfs_attr_sparse_grow_transacted(log_handle, ni,
+					new_size);
+		else if (logical_grow)
+			err = ntfs_attr_logical_grow_transacted(log_handle, ni,
+					new_size);
+		else
+			err = ntfs_attr_shrink_transacted(log_handle, ni, new_size,
+					max_free_clusters);
+	} else
+		err = __ntfs_attr_truncate_vfs(ni, new_size, i_size);
+	if (log_handle) {
+		if (err) {
+			abort_err = ntfs_log_abort(log_handle);
+			if (abort_err)
+				err = abort_err;
+		} else {
+			err = ntfs_log_commit(log_handle);
+		}
+	}
 	mutex_unlock(&mrec_ni->mrec_lock);
 	if (err < 0)
 		return err;
+	/*
+	 * A shrink transaction can reclaim only its reserved bitmap budget.
+	 * Keep removing the remaining allocation after EOF has been committed,
+	 * including when a caller truncates a preallocated file to the same size.
+	 */
+	if (log_handle && !resident_resize && !logical_grow &&
+	    ((u64)ni->allocated_size >> ni->vol->cluster_size_bits) >
+			required_clusters) {
+		if (((u64)ni->allocated_size >> ni->vol->cluster_size_bits) >=
+				old_clusters)
+			return -EIO;
+		log_handle = NULL;
+		cond_resched();
+		goto reclaim_tail;
+	}
 
+update_times:
+	if (!update_timestamps)
+		return 0;
 	if (ntfs_inode_is_named_stream(ni))
 		ntfs_stream_update_base_time(mrec_ni);
 	else
 		inode_set_mtime_to_ts(vi, inode_set_ctime_current(vi));
 	return 0;
+}
+
+int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size)
+{
+	return __ntfs_truncate_vfs(vi, new_size, i_size, true, false, true);
+}
+
+/* Write growth reserves physical space before buffered or direct I/O. */
+int ntfs_extend_vfs(struct inode *vi, loff_t new_size)
+{
+	return __ntfs_truncate_vfs(vi, new_size, i_size_read(vi), false, false,
+			true);
+}
+
+int ntfs_extend_delalloc_vfs(struct inode *vi, loff_t new_size)
+{
+	return __ntfs_truncate_vfs(vi, new_size, i_size_read(vi), true, true,
+			true);
 }
 
 /*
