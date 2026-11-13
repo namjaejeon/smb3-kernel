@@ -13,6 +13,7 @@
 #include "dir.h"
 #include "mft.h"
 #include "ntfs.h"
+#include "logfile.h"
 #include "index.h"
 #include "reparse.h"
 
@@ -760,6 +761,8 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 
 	ntfs_debug("Entering for inode 0x%llx, fpos 0x%llx.",
 			ndir->mft_no, actor->pos);
+	if (NInoRetired(ndir))
+		return -ESTALE;
 
 	if (file->private_data) {
 		private = file->private_data;
@@ -794,6 +797,11 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 		return -ENOMEM;
 
 	mutex_lock_nested(&ndir->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	if (NInoRetired(ndir)) {
+		mutex_unlock(&ndir->mrec_lock);
+		kfree(name);
+		return -ESTALE;
+	}
 	ictx = ntfs_index_ctx_get(ndir, I30, 4);
 	if (!ictx) {
 		kfree(name);
@@ -1094,6 +1102,8 @@ int ntfs_check_empty_dir(struct ntfs_inode *ni, struct mft_record *ni_mrec)
  */
 static int ntfs_dir_open(struct inode *vi, struct file *filp)
 {
+	if (NInoRetired(NTFS_I(vi)))
+		return -ESTALE;
 	if (sizeof(unsigned long) < 8) {
 		if (i_size_read(vi) > MAX_LFS_FILESIZE)
 			return -EFBIG;
@@ -1147,13 +1157,26 @@ static int ntfs_dir_fsync(struct file *filp, loff_t start, loff_t end,
 
 	if (NVolShutdown(vol))
 		return -EIO;
+	if (NInoRetired(ni))
+		return ntfs_log_fsync(vol);
 
 	ctx = ntfs_attr_get_search_ctx(ni, NULL);
 	if (!ctx)
 		return -ENOMEM;
 
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL_CHILD);
-	while (!(err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, 0, 0, NULL, 0, ctx))) {
+	if (NInoRetired(ni)) {
+		mutex_unlock(&ni->mrec_lock);
+		ntfs_attr_put_search_ctx(ctx);
+		return ntfs_log_fsync(vol);
+	}
+	/*
+	 * Journaled parent updates are made durable by ntfs_log_fsync() below.
+	 * Writing the parent back here would begin a transaction under
+	 * mrec_lock and deadlock against a queued checkpoint.
+	 */
+	while (!vol->journal &&
+	       !(err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, 0, 0, NULL, 0, ctx))) {
 		struct file_name_attr *fn = (struct file_name_attr *)((u8 *)ctx->attr +
 				le16_to_cpu(ctx->attr->data.resident.value_offset));
 
@@ -1178,7 +1201,7 @@ static int ntfs_dir_fsync(struct file *filp, loff_t start, loff_t end,
 	mutex_unlock(&ni->mrec_lock);
 	ntfs_attr_put_search_ctx(ctx);
 
-	err = file_write_and_wait_range(filp, start, end);
+	err = ntfs_fsync_write_and_wait_range(filp, start, end);
 	if (err)
 		return err;
 	inode_lock(vi);
@@ -1198,16 +1221,19 @@ static int ntfs_dir_fsync(struct file *filp, loff_t start, loff_t end,
 	write_inode_now(vi, !datasync);
 
 	write_inode_now(vol->mftbmp_ino, 1);
-	down_write(&vol->lcnbmp_lock);
-	write_inode_now(vol->lcnbmp_ino, 1);
-	up_write(&vol->lcnbmp_lock);
+	/* Journaled allocation updates are covered by the log flush below. */
+	if (!vol->journal) {
+		down_write(&vol->lcnbmp_lock);
+		write_inode_now(vol->lcnbmp_ino, 1);
+		up_write(&vol->lcnbmp_lock);
+	}
 	write_inode_now(vol->mft_ino, 1);
 
 	err = sync_blockdev(vi->i_sb->s_bdev);
 	if (unlikely(err && !ret))
 		ret = err;
 	if (!ret)
-		ret = blkdev_issue_flush(vi->i_sb->s_bdev);
+		ret = ntfs_log_fsync(vol);
 	if (likely(!ret))
 		ntfs_debug("Done.");
 	else
