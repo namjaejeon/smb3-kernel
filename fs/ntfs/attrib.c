@@ -5022,8 +5022,12 @@ rollback_locked:
 	/* Free allocated clusters. */
 	freed = ntfs_cluster_free(ni, ntfs_bytes_to_cluster(vol, org_alloc_size),
 				  -1, ctx);
-	if (freed < 0)
-		ntfs_debug("Leaking clusters");
+	if (freed < 0) {
+		ntfs_error(sb,
+			   "Failed to free clusters during expansion rollback for inode 0x%llx (error %lld).",
+			   (unsigned long long)ni->mft_no, freed);
+		NVolSetErrors(vol);
+	}
 
 	/*
 	 * Now, truncate the runlist itself.  Restore allocated_size before
@@ -5045,10 +5049,17 @@ rollback_locked:
 		kvfree(ni->runlist.rl);
 		ni->runlist.rl = NULL;
 		ntfs_error(sb, "Couldn't truncate runlist. Rollback failed");
+		NVolSetErrors(vol);
 	} else {
 		/* Restore mapping pairs. */
-		if (__ntfs_attr_update_mapping_pairs(ni, 0, ni, true))
-			ntfs_error(sb, "Failed to restore old mapping pairs");
+		err2 = __ntfs_attr_update_mapping_pairs(ni, 0, ni, true);
+		if (err2) {
+			ntfs_error(sb,
+				   "Failed to restore old mapping pairs for inode 0x%llx, attr 0x%x (error %d).",
+				   (unsigned long long)ni->mft_no,
+				   le32_to_cpu(ni->type), err2);
+			NVolSetErrors(vol);
+		}
 
 		if (NInoSparse(ni) || NInoCompressed(ni)) {
 			ni->itype.compressed.size =  org_compressed_size;
