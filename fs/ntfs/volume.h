@@ -17,8 +17,24 @@
 #include <linux/workqueue.h>
 #include <linux/errseq.h>
 #include <linux/math64.h>
+#include <linux/xarray.h>
 
 #include "layout.h"
+
+struct ntfs_log;
+
+enum ntfs_journal_mode {
+	NTFS_JOURNAL_ON,
+	NTFS_JOURNAL_OFF,
+	NTFS_JOURNAL_RESET,
+	NTFS_JOURNAL_REPLAY,
+};
+
+enum {
+	ON_ERRORS_PANIC = 0x01,
+	ON_ERRORS_REMOUNT_RO = 0x02,
+	ON_ERRORS_CONTINUE = 0x04,	/* Default. */
+};
 
 #define NTFS_VOL_UID	BIT(1)
 #define NTFS_VOL_GID	BIT(2)
@@ -35,6 +51,9 @@
  * @dmask: The mask for directory permissions.
  * @mft_zone_multiplier: Initial mft zone multiplier.
  * @on_errors: What to do on filesystem errors.
+ * @journal_mode: Journal recording and recovery policy for this mount.
+ * @journal_mode_set: A journal mode was explicitly supplied in the fs context.
+ * @preallocated_size_set: A preallocation size was explicitly supplied.
  * @wb_err: Writeback error tracking.
  * @sector_size: in bytes
  * @sector_size_bits: log2(sector_size)
@@ -72,6 +91,7 @@
  * @mftmirr_ino: The VFS inode of $MFTMirr.
  * @mftmirr_size: Size of mft mirror in mft records.
  * @logfile_ino: The VFS inode of LogFile.
+ * @journal: Per-volume $LogFile recording context, or NULL when stopped.
  * @lcnbmp_ino: The VFS inode of $Bitmap.
  * @lcnbmp_lock: Lock for serializing accesses to the cluster bitmap
  * @vol_ino: The VFS inode of $Volume.
@@ -89,7 +109,11 @@
  * @free_clusters: Track the number of free clusters.
  * @bad_clusters: Number of clusters recorded in $BadClus:$Bad.
  * @free_mft_records: Track the free mft records.
- * @dirty_clusters: Number of clusters that are dirty.
+ * @dirty_clusters: Number of clusters reserved for delayed allocation.
+ * @converting_clusters: Clusters allocated but still publishing their mappings.
+ * @delalloc_watermark: Clusters to leave free when admitting delayed writes.
+ * @delalloc_min: Minimum cluster allowance while conversions are pending.
+ * @delalloc_metadata: Estimated clusters for pending mapping extent splits.
  * @sparse_compression_unit: Size of compression/sparse unit in clusters.
  * @lcn_empty_bits_per_page: Number of empty bits per page in the LCN bitmap.
  * @precalc_work: Work structure for background pre-calculation tasks.
@@ -105,6 +129,9 @@ struct ntfs_volume {
 	umode_t dmask;
 	u8 mft_zone_multiplier;
 	u8 on_errors;
+	enum ntfs_journal_mode journal_mode;
+	bool journal_mode_set;
+	bool preallocated_size_set;
 	errseq_t wb_err;
 	u16 sector_size;
 	u8 sector_size_bits;
@@ -144,9 +171,24 @@ struct ntfs_volume {
 	struct inode *mft_ino;
 	struct inode *mftbmp_ino;
 	struct rw_semaphore mftbmp_lock;
+	/* Freed directory records still held by a VFS inode. */
+	struct xarray retired_mft_records;
+	/* Unlinked inodes whose eviction a checkpoint deferred. */
+	struct xarray deferred_evictions;
+	/* Task running inode writeback on behalf of a journal checkpoint. */
+	struct task_struct *checkpoint_owner;
 	struct inode *mftmirr_ino;
 	int mftmirr_size;
 	struct inode *logfile_ino;
+	/* Protects publication and lifetime of @journal. */
+	struct rw_semaphore journal_lock;
+	/* Serializes system-index transactions before inode and directory locks. */
+	struct mutex system_index_lock;
+	struct ntfs_log *journal;
+	/* Durable tail discovered beyond the last published restart area. */
+	u64 journal_recovery_lsn;
+	/* Home writeback deferrals that could not reach @journal to pin pages. */
+	atomic_t journal_unranged_defers;
 	struct inode *lcnbmp_ino;
 	struct rw_semaphore lcnbmp_lock;
 	struct mutex volume_label_lock;
@@ -164,11 +206,21 @@ struct ntfs_volume {
 	atomic64_t free_clusters;
 	atomic64_t free_mft_records;
 	atomic64_t dirty_clusters;
+	atomic64_t converting_clusters;
+	s64 delalloc_watermark;
+	s64 delalloc_min;
+	atomic64_t delalloc_metadata;
 	u8 sparse_compression_unit;
 	unsigned int *lcn_empty_bits_per_page;
 	struct work_struct precalc_work;
 	loff_t preallocated_size;
 };
+
+/* Allocation ENOSPC may invoke a strict error policy before retry is possible. */
+static inline bool ntfs_can_speculate_allocation(const struct ntfs_volume *vol)
+{
+	return vol->on_errors == ON_ERRORS_CONTINUE;
+}
 
 /*
  * Defined bits for the flags field in the ntfs_volume structure.
@@ -199,6 +251,10 @@ struct ntfs_volume {
  * NV_NativeSymlinkRel		Translate absolute Windows reparse targets (native_symlink=rel).
  * NV_MftBootstrap		Mount is still assembling $MFT's own runlist.
  * NV_StreamsWindows		Interpret the final path component as file:stream.
+ * NV_Replaying			$LogFile redo pass is in progress. MFT records
+ *				may be momentarily inconsistent.
+ * NV_RecoveryNeeded		An unclean volume has not completed writable recovery.
+ * NV_NoRecovery		Do not perform recovery on a read-only mount.
  * NV_Unmounting		Unmount has started; stop background scans.
  */
 enum {
@@ -222,6 +278,9 @@ enum {
 	NV_SymlinkNative,
 	NV_MftBootstrap,
 	NV_StreamsWindows,
+	NV_Replaying,
+	NV_RecoveryNeeded,
+	NV_NoRecovery,
 	NV_Unmounting,
 };
 
@@ -264,6 +323,9 @@ DEFINE_NVOL_BIT_OPS(NativeSymlinkRel)
 DEFINE_NVOL_BIT_OPS(SymlinkNative)
 DEFINE_NVOL_BIT_OPS(MftBootstrap)
 DEFINE_NVOL_BIT_OPS(StreamsWindows)
+DEFINE_NVOL_BIT_OPS(Replaying)
+DEFINE_NVOL_BIT_OPS(RecoveryNeeded)
+DEFINE_NVOL_BIT_OPS(NoRecovery)
 DEFINE_NVOL_BIT_OPS(Unmounting)
 
 static inline s64 ntfs_available_clusters(struct ntfs_volume *vol)
@@ -272,12 +334,46 @@ static inline s64 ntfs_available_clusters(struct ntfs_volume *vol)
 		atomic64_read(&vol->dirty_clusters);
 }
 
+static inline s64 ntfs_delalloc_headroom(struct ntfs_volume *vol)
+{
+	return vol->delalloc_min + atomic64_read(&vol->delalloc_metadata);
+}
+
+/*
+ * Ordinary data must leave room to publish outstanding mappings. Metadata
+ * allocations can use this space, including those outside the MFT zone.
+ * Once the last conversion commits the entire remainder is available.
+ */
+static inline s64 ntfs_available_data_clusters(struct ntfs_volume *vol)
+{
+	s64 dirty = atomic64_read(&vol->dirty_clusters);
+	s64 available = atomic64_read(&vol->free_clusters) - dirty;
+
+	if (READ_ONCE(vol->journal) &&
+	    (dirty || atomic64_read(&vol->converting_clusters)))
+		available -= ntfs_delalloc_headroom(vol);
+	return max_t(s64, available, 0);
+}
+
+/*
+ * Leave room for a metadata burst. With D delayed clusters and I
+ * conversions in progress, leave at least ceil((D + I) / 2) clusters
+ * after the data reservations, i.e. 3D + I <= 2F.
+ */
 static inline s64 ntfs_delalloc_limit(struct ntfs_volume *vol, s64 free)
 {
-	s64 allowance = max_t(s64, div_u64(vol->nr_clusters, 20), 1);
+	s64 converting = atomic64_read(&vol->converting_clusters);
+	s64 allowance;
+	s64 limit;
 
+	if (READ_ONCE(vol->journal))
+		allowance = max(vol->delalloc_watermark, ntfs_delalloc_headroom(vol));
+	else
+		/* Unjournaled mapping updates can outlive data writeback. */
+		allowance = max_t(s64, div_u64(vol->nr_clusters, 20), 1);
 	free = max_t(s64, free, 0);
-	return max_t(s64, min(free - allowance, div_s64(2 * free, 3)), 0);
+	limit = div_s64(2 * free - converting, 3);
+	return max_t(s64, min(free - allowance, limit), 0);
 }
 
 static inline void ntfs_inc_free_clusters(struct ntfs_volume *vol, s64 nr)
@@ -319,6 +415,18 @@ static inline void ntfs_set_lcn_empty_bits(struct ntfs_volume *vol, unsigned lon
 static __always_inline void ntfs_hold_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters)
 {
 	atomic64_add(nr_clusters, &vol->dirty_clusters);
+}
+
+static inline bool ntfs_consume_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters)
+{
+	s64 dirty = atomic64_read(&vol->dirty_clusters);
+
+	do {
+		if (dirty < nr_clusters)
+			return false;
+	} while (!atomic64_try_cmpxchg(&vol->dirty_clusters, &dirty,
+				      dirty - nr_clusters));
+	return true;
 }
 
 static __always_inline void ntfs_release_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters)
