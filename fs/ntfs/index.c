@@ -3046,7 +3046,7 @@ static int ntfs_index_tail_runlist(struct ntfs_inode *ni, s64 start_vcn,
 	return 0;
 }
 
-static __maybe_unused int ntfs_index_allocation_truncate_tail_transacted(
+static int ntfs_index_allocation_truncate_tail_transacted(
 		struct ntfs_log_handle *handle, struct ntfs_index_context *icx)
 {
 	struct ntfs_attr_search_ctx *actx;
@@ -3169,7 +3169,7 @@ out_unlock:
 	return err;
 }
 
-static __maybe_unused int ntfs_index_empty_allocation_remove_transacted(
+static int ntfs_index_empty_allocation_remove_transacted(
 		struct ntfs_log_handle *handle, struct ntfs_index_context *icx)
 {
 	struct ntfs_attr_search_ctx *actx;
@@ -4821,7 +4821,7 @@ out:
 	return err;
 }
 
-static __maybe_unused int ntfs_index_internal_block_split_transacted(
+static int ntfs_index_internal_block_split_transacted(
 		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
 		int depth, struct index_block *old_ib,
 		struct index_block *expanded)
@@ -5168,6 +5168,98 @@ static int ntfs_index_allocation_add_transacted(
 			"Transacted index allocation block write failed for inode %llu (VCN %lld, error %d).",
 			(unsigned long long)icx->idx_ni->mft_no,
 			le64_to_cpu(icx->ib->index_block_vcn), err);
+	return err;
+}
+
+static int ntfs_index_single_leaf_remove_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx);
+static int ntfs_index_leaf_balance_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		bool *handled);
+
+static __maybe_unused int ntfs_index_allocation_remove_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx)
+{
+	struct index_header *ih;
+	u32 index_len;
+	u32 new_index_len;
+	u64 operation_lsn;
+	u64 byte_pos;
+	u16 attr_off;
+	u16 entry_len;
+	bool handled;
+	int err;
+
+	if (!handle)
+		return -EINVAL;
+	err = ntfs_index_allocation_metadata(icx, &ih, &byte_pos, &attr_off);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index leaf metadata validation failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+	if (icx->entry->flags & (INDEX_ENTRY_NODE | INDEX_ENTRY_END)) {
+		err = -EOPNOTSUPP;
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index leaf entry has invalid flags for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		return -EOPNOTSUPP;
+	}
+	if (ntfs_ih_one_entry(ih)) {
+		err = ntfs_index_single_leaf_remove_transacted(handle, icx);
+		if (err)
+			ntfs_error(icx->idx_ni->vol->sb,
+				   "Single-leaf index removal failed for inode %llu (error %d).",
+				   (unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+	err = ntfs_index_leaf_balance_transacted(handle, icx, &handled);
+	if (err || handled) {
+		if (err)
+			ntfs_error(icx->idx_ni->vol->sb,
+				   "Index leaf balancing failed for inode %llu (error %d).",
+				   (unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+
+	entry_len = le16_to_cpu(icx->entry->length);
+	index_len = le32_to_cpu(ih->index_length);
+	if (index_len < entry_len) {
+		err = -EIO;
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index leaf length underflow for inode %llu (index %u entry %u, error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no,
+			   index_len, entry_len, err);
+		return -EIO;
+	}
+	new_index_len = index_len - entry_len;
+
+	err = ntfs_log_index_allocation_delete(handle, VFS_I(icx->ia_ni),
+			icx->block_size, byte_pos, attr_off, icx->entry, entry_len,
+			&operation_lsn);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index leaf delete journal failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+	err = ntfs_index_block_register_home_undo(handle, icx);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index leaf delete undo registration failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		return err;
+	}
+
+	ntfs_ie_delete(ih, icx->entry);
+	WARN_ON_ONCE(le32_to_cpu(ih->index_length) != new_index_len);
+	icx->ib->lsn = cpu_to_le64(operation_lsn);
+	err = ntfs_icx_ib_write(icx);
+	if (err)
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index leaf delete write failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
 	return err;
 }
 
@@ -6005,6 +6097,1595 @@ static int ntfs_index_root_replace_transacted(
 	mrec->lsn = cpu_to_le64(operation_lsn);
 	mark_mft_record_dirty(icx->actx->ntfs_ino);
 	return 0;
+}
+
+static int ntfs_index_root_collapse_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		s64 *retired_vcns, unsigned int *retired_count)
+{
+	struct index_entry *root_entry;
+	struct index_block *child = NULL;
+	struct index_header *child_ih;
+	struct index_header *root_ih;
+	struct index_root *new_root = NULL;
+	struct index_root *old_root;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	s64 child_vcn;
+	u32 attr_len;
+	u32 child_allocated;
+	u32 child_entries_len;
+	u32 child_entries_off;
+	u32 child_index_len;
+	u32 mrec_allocated;
+	u32 mrec_used;
+	u32 new_allocated;
+	u32 new_attr_len;
+	u32 new_mrec_used;
+	u32 new_root_len;
+	u32 old_root_len;
+	u32 root_allocated;
+	u32 root_entries_off;
+	u32 root_index_len;
+	u16 value_off;
+	unsigned int i;
+	bool child_node;
+	int err = 0;
+
+	if (!handle || !icx || !retired_vcns || !retired_count)
+		return -EINVAL;
+	if (*retired_count >= MAX_RETIRED_INDEX_VCNS)
+		return 0;
+	attr = icx->actx ? icx->actx->attr : NULL;
+	mrec = icx->actx ? icx->actx->mrec : NULL;
+	old_root = icx->ir;
+	if (!attr || !mrec || !old_root ||
+	    attr->type != AT_INDEX_ROOT || attr->non_resident)
+		return -EIO;
+	attr_len = le32_to_cpu(attr->length);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	old_root_len = le32_to_cpu(attr->data.resident.value_length);
+	mrec_used = le32_to_cpu(mrec->bytes_in_use);
+	mrec_allocated = le32_to_cpu(mrec->bytes_allocated);
+	if (value_off > attr_len || old_root_len > attr_len - value_off ||
+	    old_root_len > U16_MAX || mrec_used > mrec_allocated ||
+	    old_root != (struct index_root *)((u8 *)attr + value_off))
+		return -EIO;
+	root_ih = &old_root->index;
+	root_entries_off = le32_to_cpu(root_ih->entries_offset);
+	root_index_len = le32_to_cpu(root_ih->index_length);
+	root_allocated = le32_to_cpu(root_ih->allocated_size);
+	/*
+	 * Detaching the only child can leafify the root before this helper is
+	 * called.  There is then no remaining root parent to collapse. The
+	 * retired child is still handled by the caller's bitmap/tail cleanup.
+	 */
+	if ((root_ih->flags & NODE_MASK) == SMALL_INDEX)
+		return 0;
+	if ((root_ih->flags & NODE_MASK) != LARGE_INDEX ||
+	    root_entries_off < sizeof(struct index_header) ||
+	    !IS_ALIGNED(root_entries_off, 8) ||
+	    !IS_ALIGNED(root_index_len, 8) ||
+	    !IS_ALIGNED(root_allocated, 8) ||
+	    root_entries_off > root_index_len ||
+	    root_index_len > root_allocated ||
+	    old_root_len != offsetof(struct index_root, index) +
+			root_allocated ||
+	    ntfs_index_entries_validate(root_ih, true))
+		return -EIO;
+	if (!ntfs_ih_zero_entry(root_ih))
+		return 0;
+	if (!icx->ia_ni)
+		return -EIO;
+	root_entry = ntfs_ie_get_first(root_ih);
+	child_vcn = ntfs_ie_get_vcn(root_entry);
+	if (child_vcn < 0)
+		return -EIO;
+	for (i = 0; i < *retired_count; i++) {
+		if (retired_vcns[i] == child_vcn)
+			return -EIO;
+	}
+
+	child = kvzalloc(icx->block_size, GFP_NOFS);
+	if (!child)
+		return -ENOMEM;
+	if (ntfs_ib_read(icx, child_vcn, child) ||
+	    le64_to_cpu(child->index_block_vcn) != child_vcn) {
+		err = -EIO;
+		goto out;
+	}
+	child_ih = &child->index;
+	child_entries_off = le32_to_cpu(child_ih->entries_offset);
+	child_index_len = le32_to_cpu(child_ih->index_length);
+	child_allocated = le32_to_cpu(child_ih->allocated_size);
+	child_node = (child_ih->flags & NODE_MASK) == INDEX_NODE;
+	if (child_entries_off < sizeof(struct index_header) ||
+	    !IS_ALIGNED(child_entries_off, 8) ||
+	    !IS_ALIGNED(child_index_len, 8) ||
+	    !IS_ALIGNED(child_allocated, 8) ||
+	    child_entries_off > child_index_len ||
+	    child_index_len > child_allocated ||
+	    child_allocated > icx->block_size -
+			offsetof(struct index_block, index) ||
+	    ntfs_index_entries_validate(child_ih, child_node)) {
+		err = -EIO;
+		goto out;
+	}
+	child_entries_len = child_index_len - child_entries_off;
+	if (check_add_overflow(root_entries_off, child_entries_len,
+			&new_allocated) ||
+	    check_add_overflow((u32)offsetof(struct index_root, index),
+			new_allocated, &new_root_len) ||
+	    new_root_len > U16_MAX ||
+	    check_add_overflow((u32)value_off, new_root_len, &new_attr_len))
+		goto out;
+	new_attr_len = ALIGN(new_attr_len, 8);
+	if (new_attr_len > attr_len) {
+		if (check_add_overflow(mrec_used, new_attr_len - attr_len,
+				&new_mrec_used) || new_mrec_used > mrec_allocated)
+			goto out;
+		if (new_mrec_used + 120 > mrec_allocated &&
+		    mrec_used + 120 <= mrec_allocated)
+			goto out;
+	}
+
+	new_root = kvzalloc(new_root_len, GFP_NOFS);
+	if (!new_root) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(new_root, old_root, offsetof(struct index_root, index) +
+			sizeof(struct index_header));
+	new_root->index.index_length = cpu_to_le32(new_allocated);
+	new_root->index.allocated_size = cpu_to_le32(new_allocated);
+	new_root->index.flags = child_node ? LARGE_INDEX : SMALL_INDEX;
+	memcpy(ntfs_ie_get_first(&new_root->index),
+			ntfs_ie_get_first(child_ih), child_entries_len);
+	if (ntfs_index_entries_validate(&new_root->index, child_node)) {
+		err = -EIO;
+		goto out;
+	}
+	if (!child_node) {
+		err = ntfs_index_state_register_home_undo(handle, icx->idx_ni);
+		if (err)
+			goto out;
+	}
+	err = ntfs_index_root_replace_transacted(handle, icx, new_root,
+			new_root_len);
+	if (err)
+		goto out;
+	if (!child_node)
+		NInoClearIndexAllocPresent(icx->idx_ni);
+	retired_vcns[(*retired_count)++] = child_vcn;
+out:
+	kvfree(new_root);
+	kvfree(child);
+	return err;
+}
+
+static int ntfs_index_leaf_redistribution_pivot(u8 *entries,
+		u32 entries_len, u32 entries_off, u32 left_allocated,
+		u32 right_allocated, u16 left_end_len, u32 *pivot_off)
+{
+	struct index_entry *entry;
+	u32 best_off = 0;
+	u32 best_score = U32_MAX;
+	u32 end_off;
+	u32 entry_len;
+	u32 key_len;
+	u32 left_len;
+	u32 left_used;
+	u32 node_len;
+	u32 off = 0;
+	u32 right_len;
+	u32 right_used;
+	u32 score;
+
+	if (!entries || entries_len < sizeof(struct index_entry_header) ||
+	    !pivot_off)
+		return -EINVAL;
+	for (;;) {
+		if (off > entries_len - sizeof(struct index_entry_header))
+			return -EIO;
+		entry = (struct index_entry *)(entries + off);
+		entry_len = le16_to_cpu(entry->length);
+		key_len = le16_to_cpu(entry->key_length);
+		if (entry_len < sizeof(struct index_entry_header) ||
+		    !IS_ALIGNED(entry_len, 8) || entry_len > entries_len - off ||
+		    entry->flags & INDEX_ENTRY_NODE ||
+		    key_len > entry_len - sizeof(struct index_entry_header))
+			return -EIO;
+		if (entry->flags & INDEX_ENTRY_END) {
+			if (key_len || off + entry_len != entries_len)
+				return -EIO;
+			end_off = off;
+			break;
+		}
+		off += entry_len;
+	}
+
+	for (off = 0; off < end_off; off += entry_len) {
+		entry = (struct index_entry *)(entries + off);
+		entry_len = le16_to_cpu(entry->length);
+		if (!off || off + entry_len >= end_off ||
+		    check_add_overflow(entry_len, (u32)sizeof(s64), &node_len) ||
+		    node_len > U16_MAX)
+			continue;
+		if (check_add_overflow(entries_off, off, &left_len) ||
+		    check_add_overflow(left_len, (u32)left_end_len, &left_len) ||
+		    check_add_overflow(entries_off,
+			entries_len - off - entry_len, &right_len))
+			return -EOVERFLOW;
+		if (left_len > left_allocated || right_len > right_allocated)
+			continue;
+		left_used = left_len - entries_off;
+		right_used = right_len - entries_off;
+		score = left_used > right_used ? left_used - right_used :
+			right_used - left_used;
+		if (score < best_score) {
+			best_score = score;
+			best_off = off;
+		}
+	}
+	if (best_score == U32_MAX)
+		return -ENOSPC;
+	*pivot_off = best_off;
+	return 0;
+}
+
+static int ntfs_index_internal_redistribution_pivot(u8 *entries,
+		u32 entries_len, u32 entries_off, u32 left_allocated,
+		u32 right_allocated, u16 left_end_len, u32 *pivot_off)
+{
+	struct index_entry *entry;
+	u32 best_off = 0;
+	u32 best_score = U32_MAX;
+	u32 end_off;
+	u32 entry_len;
+	u32 key_len;
+	u32 left_len;
+	u32 left_used;
+	u32 off = 0;
+	u32 right_len;
+	u32 right_used;
+	u32 score;
+
+	if (!entries || entries_len < sizeof(struct index_entry_header) ||
+	    !pivot_off)
+		return -EINVAL;
+	for (;;) {
+		if (off > entries_len - sizeof(struct index_entry_header))
+			return -EIO;
+		entry = (struct index_entry *)(entries + off);
+		entry_len = le16_to_cpu(entry->length);
+		key_len = le16_to_cpu(entry->key_length);
+		if (entry_len < sizeof(struct index_entry_header) + sizeof(s64) ||
+		    !IS_ALIGNED(entry_len, 8) || entry_len > entries_len - off ||
+		    !(entry->flags & INDEX_ENTRY_NODE) ||
+		    key_len > entry_len - sizeof(struct index_entry_header) -
+				sizeof(s64))
+			return -EIO;
+		if (entry->flags & INDEX_ENTRY_END) {
+			if (key_len || off + entry_len != entries_len)
+				return -EIO;
+			end_off = off;
+			break;
+		}
+		off += entry_len;
+	}
+
+	for (off = 0; off < end_off; off += entry_len) {
+		entry = (struct index_entry *)(entries + off);
+		entry_len = le16_to_cpu(entry->length);
+		if (!off || off + entry_len >= end_off)
+			continue;
+		if (check_add_overflow(entries_off, off, &left_len) ||
+		    check_add_overflow(left_len, (u32)left_end_len, &left_len) ||
+		    check_add_overflow(entries_off,
+			entries_len - off - entry_len, &right_len))
+			return -EOVERFLOW;
+		if (left_len > left_allocated || right_len > right_allocated)
+			continue;
+		left_used = left_len - entries_off;
+		right_used = right_len - entries_off;
+		score = left_used > right_used ? left_used - right_used :
+			right_used - left_used;
+		if (score < best_score) {
+			best_score = score;
+			best_off = off;
+		}
+	}
+	if (best_score == U32_MAX)
+		return -ENOSPC;
+	*pivot_off = best_off;
+	return 0;
+}
+
+static int ntfs_index_internal_merge_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		int depth, s64 current_vcn, s64 *retired_vcns,
+		unsigned int *retired_count)
+{
+	struct index_entry *left_end;
+	struct index_entry *left_end_copy = NULL;
+	struct index_entry *next_entry;
+	struct index_entry *parent_entry;
+	struct index_entry *pivot;
+	struct index_entry *promoted = NULL;
+	struct index_entry *separator;
+	struct index_entry *separator_down = NULL;
+	struct index_block *current_ib = NULL;
+	struct index_block *left_new = NULL;
+	struct index_block *left_old;
+	struct index_block *parent_new = NULL;
+	struct index_block *parent_old = NULL;
+	struct index_block *right_new = NULL;
+	struct index_block *right_old;
+	struct index_block *sibling = NULL;
+	struct index_header *current_ih;
+	struct index_header *parent_ih;
+	struct index_root *new_root = NULL;
+	struct index_root *old_root;
+	struct attr_record *attr;
+	u8 *combined_entries = NULL;
+	size_t parent_buffer_size;
+	s64 left_vcn;
+	s64 parent_vcn;
+	s64 right_vcn;
+	s64 sibling_vcn;
+	u32 allocated;
+	u32 attr_len;
+	u32 combined_entries_len;
+	u32 combined_len;
+	u32 entries_capacity;
+	u32 entries_off;
+	u32 expanded_allocated;
+	u32 index_len;
+	u32 left_end_len;
+	u32 left_prefix_len;
+	u32 new_parent_index_len;
+	u32 new_root_len = 0;
+	u32 next_off;
+	u32 old_root_len = 0;
+	u32 parent_allocated;
+	u32 parent_delta;
+	u32 parent_entries_off;
+	u32 parent_index_len;
+	u32 pivot_len;
+	u32 pivot_off;
+	u32 promoted_len;
+	u32 right_entries_len;
+	u32 right_tail_len;
+	u32 separator_off;
+	u16 old_separator_len;
+	u16 separator_len;
+	u16 value_off;
+	int entry_count;
+	int err = 0;
+	int parent_pos;
+	bool current_is_left;
+	bool fallback_left;
+	bool parent_is_root;
+	bool parent_split = false;
+	bool try_left = false;
+
+	if (!handle || !icx || !retired_vcns || !retired_count ||
+	    depth < 1 || depth >= MAX_PARENT_VCN || current_vcn < 0)
+		return -EINVAL;
+	current_ib = kvzalloc(icx->block_size, GFP_NOFS);
+	if (!current_ib)
+		return -ENOMEM;
+	if (ntfs_ib_read(icx, current_vcn, current_ib)) {
+		err = -EIO;
+		goto out;
+	}
+	current_ih = &current_ib->index;
+	entries_off = le32_to_cpu(current_ih->entries_offset);
+	index_len = le32_to_cpu(current_ih->index_length);
+	allocated = le32_to_cpu(current_ih->allocated_size);
+	if ((current_ih->flags & NODE_MASK) != INDEX_NODE ||
+	    entries_off > index_len || index_len > allocated ||
+	    ntfs_index_entries_validate(current_ih, true)) {
+		err = -EIO;
+		goto out;
+	}
+	entries_capacity = allocated - entries_off;
+	if (index_len - entries_off >= DIV_ROUND_UP(entries_capacity, 2))
+		goto out;
+
+	parent_vcn = icx->parent_vcn[depth - 1];
+	parent_is_root = parent_vcn == VCN_INDEX_ROOT_PARENT;
+	if (!parent_is_root && parent_vcn < 0) {
+		err = -EIO;
+		goto out;
+	}
+	if (parent_is_root) {
+		attr = icx->actx ? icx->actx->attr : NULL;
+		old_root = icx->ir;
+		if (!attr || !old_root || attr->non_resident ||
+		    attr->type != AT_INDEX_ROOT) {
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+		attr_len = le32_to_cpu(attr->length);
+		value_off = le16_to_cpu(attr->data.resident.value_offset);
+		old_root_len = le32_to_cpu(attr->data.resident.value_length);
+		if (value_off > attr_len || old_root_len > U16_MAX ||
+		    old_root_len > attr_len - value_off ||
+		    old_root != (struct index_root *)((u8 *)attr + value_off)) {
+			err = -EIO;
+			goto out;
+		}
+		parent_ih = &old_root->index;
+	} else {
+		if (depth == 1) {
+			err = -EIO;
+			goto out;
+		}
+		parent_old = kvzalloc(icx->block_size, GFP_NOFS);
+		if (!parent_old) {
+			err = -ENOMEM;
+			goto out;
+		}
+		if (ntfs_ib_read(icx, parent_vcn, parent_old)) {
+			err = -EIO;
+			goto out;
+		}
+		parent_ih = &parent_old->index;
+	}
+	parent_entries_off = le32_to_cpu(parent_ih->entries_offset);
+	parent_index_len = le32_to_cpu(parent_ih->index_length);
+	parent_allocated = le32_to_cpu(parent_ih->allocated_size);
+	if ((parent_ih->flags & NODE_MASK) != INDEX_NODE ||
+	    parent_entries_off < sizeof(struct index_header) ||
+	    parent_entries_off > parent_index_len ||
+	    parent_index_len > parent_allocated ||
+	    (parent_is_root &&
+	     old_root_len != offsetof(struct index_root, index) +
+			parent_allocated) ||
+	    (!parent_is_root &&
+	     parent_allocated > icx->block_size -
+			offsetof(struct index_block, index)) ||
+	    ntfs_index_entries_validate(parent_ih, true)) {
+		err = -EIO;
+		goto out;
+	}
+	parent_pos = icx->parent_pos[depth - 1];
+	err = ntfs_index_parent_entry(parent_ih, parent_pos, current_vcn,
+			&parent_entry, NULL);
+	if (err)
+		goto out;
+	entry_count = ntfs_ih_numof_entries(parent_ih);
+	if (!entry_count)
+		goto out;
+	fallback_left = parent_pos > 0 &&
+		!(parent_entry->flags & INDEX_ENTRY_END);
+
+select_sibling:
+	if (!try_left && !(parent_entry->flags & INDEX_ENTRY_END)) {
+		separator = parent_entry;
+		next_entry = ntfs_ie_get_next(parent_entry);
+		left_vcn = current_vcn;
+		right_vcn = ntfs_ie_get_vcn(next_entry);
+		current_is_left = true;
+	} else {
+		separator = ntfs_ie_prev(parent_ih, parent_entry);
+		if (!separator)
+			goto out;
+		next_entry = parent_entry;
+		left_vcn = ntfs_ie_get_vcn(separator);
+		right_vcn = current_vcn;
+		current_is_left = false;
+	}
+	if (separator->flags & INDEX_ENTRY_END ||
+	    !(separator->flags & INDEX_ENTRY_NODE) ||
+	    !(next_entry->flags & INDEX_ENTRY_NODE) ||
+	    left_vcn < 0 || right_vcn < 0 || left_vcn == right_vcn) {
+		err = -EIO;
+		goto out;
+	}
+	separator_off = (u8 *)separator -
+		(u8 *)ntfs_ie_get_first(parent_ih);
+	next_off = (u8 *)next_entry - (u8 *)ntfs_ie_get_first(parent_ih);
+	sibling_vcn = current_is_left ? right_vcn : left_vcn;
+	sibling = kvzalloc(icx->block_size, GFP_NOFS);
+	if (!sibling) {
+		err = -ENOMEM;
+		goto out;
+	}
+	if (ntfs_ib_read(icx, sibling_vcn, sibling) ||
+	    (sibling->index.flags & NODE_MASK) != INDEX_NODE ||
+	    ntfs_index_entries_validate(&sibling->index, true)) {
+		err = -EIO;
+		goto out;
+	}
+	left_old = current_is_left ? current_ib : sibling;
+	right_old = current_is_left ? sibling : current_ib;
+	if (le64_to_cpu(left_old->index_block_vcn) != left_vcn ||
+	    le64_to_cpu(right_old->index_block_vcn) != right_vcn ||
+	    le32_to_cpu(left_old->index.entries_offset) !=
+			le32_to_cpu(right_old->index.entries_offset)) {
+		err = -EIO;
+		goto out;
+	}
+	left_new = ntfs_index_kvmemdup(left_old, icx->block_size, GFP_NOFS);
+	separator_down = ntfs_ie_dup(separator);
+	if (!left_new || !separator_down) {
+		err = -ENOMEM;
+		goto out;
+	}
+	left_end = ntfs_ie_get_last(ntfs_ie_get_first(&left_new->index),
+			(char *)ntfs_ie_get_end(&left_new->index));
+	left_end_len = le16_to_cpu(left_end->length);
+	separator_len = le16_to_cpu(separator_down->length);
+	if (!(left_end->flags & INDEX_ENTRY_END) ||
+	    !(left_end->flags & INDEX_ENTRY_NODE) ||
+	    le32_to_cpu(left_new->index.index_length) <
+			le32_to_cpu(left_new->index.entries_offset) + left_end_len) {
+		err = -EIO;
+		goto out;
+	}
+	ntfs_ie_set_vcn(separator_down, ntfs_ie_get_vcn(left_end));
+	left_prefix_len = le32_to_cpu(left_new->index.index_length) -
+		le32_to_cpu(left_new->index.entries_offset) - left_end_len;
+	right_entries_len = le32_to_cpu(right_old->index.index_length) -
+		le32_to_cpu(right_old->index.entries_offset);
+	if (check_add_overflow(le32_to_cpu(left_new->index.entries_offset),
+			left_prefix_len, &combined_len) ||
+	    check_add_overflow(combined_len, (u32)separator_len,
+			&combined_len) ||
+	    check_add_overflow(combined_len, right_entries_len,
+			&combined_len)) {
+		err = -EOVERFLOW;
+		goto out;
+	}
+	if (combined_len > le32_to_cpu(left_new->index.allocated_size)) {
+		if (fallback_left && !try_left) {
+			try_left = true;
+			kfree(separator_down);
+			separator_down = NULL;
+			kvfree(left_new);
+			left_new = NULL;
+			kvfree(sibling);
+			sibling = NULL;
+			goto select_sibling;
+		}
+		combined_entries_len = combined_len -
+			le32_to_cpu(left_new->index.entries_offset);
+		combined_entries = kvmalloc(combined_entries_len, GFP_NOFS);
+		right_new = ntfs_index_kvmemdup(right_old, icx->block_size,
+				GFP_NOFS);
+		left_end_copy = kmemdup(left_end, left_end_len, GFP_NOFS);
+		if (!combined_entries || !right_new || !left_end_copy) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(combined_entries, ntfs_ie_get_first(&left_new->index),
+				left_prefix_len);
+		memcpy(combined_entries + left_prefix_len, separator_down,
+				separator_len);
+		memcpy(combined_entries + left_prefix_len + separator_len,
+				ntfs_ie_get_first(&right_old->index),
+				right_entries_len);
+		old_separator_len = le16_to_cpu(separator->length);
+		err = ntfs_index_internal_redistribution_pivot(
+				combined_entries, combined_entries_len,
+				le32_to_cpu(left_new->index.entries_offset),
+				le32_to_cpu(left_new->index.allocated_size),
+				le32_to_cpu(right_new->index.allocated_size),
+				left_end_len, &pivot_off);
+		if (err == -ENOSPC) {
+			err = 0;
+			goto out;
+		}
+		if (err)
+			goto out;
+		pivot = (struct index_entry *)(combined_entries + pivot_off);
+		pivot_len = le16_to_cpu(pivot->length);
+		promoted_len = max_t(u32, pivot_len, old_separator_len);
+		promoted = kzalloc(promoted_len, GFP_NOFS);
+		if (!promoted) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(promoted, pivot, pivot_len - sizeof(s64));
+		promoted->length = cpu_to_le16(promoted_len);
+		promoted->flags |= INDEX_ENTRY_NODE;
+		ntfs_ie_set_vcn(promoted, left_vcn);
+		ntfs_ie_set_vcn(left_end_copy, ntfs_ie_get_vcn(pivot));
+
+		memcpy(ntfs_ie_get_first(&left_new->index), combined_entries,
+				pivot_off);
+		memcpy((u8 *)ntfs_ie_get_first(&left_new->index) + pivot_off,
+				left_end_copy, left_end_len);
+		left_new->index.index_length = cpu_to_le32(
+				le32_to_cpu(left_new->index.entries_offset) +
+				pivot_off + left_end_len);
+		right_tail_len = combined_entries_len - pivot_off - pivot_len;
+		memcpy(ntfs_ie_get_first(&right_new->index),
+				combined_entries + pivot_off + pivot_len,
+				right_tail_len);
+		right_new->index.index_length = cpu_to_le32(
+				le32_to_cpu(right_new->index.entries_offset) +
+				right_tail_len);
+		if (ntfs_index_entries_validate(&left_new->index, true) ||
+		    ntfs_index_entries_validate(&right_new->index, true)) {
+			err = -EIO;
+			goto out;
+		}
+
+		parent_delta = promoted_len - old_separator_len;
+		if (check_add_overflow(parent_index_len, parent_delta,
+				&new_parent_index_len)) {
+			err = -EOVERFLOW;
+			goto out;
+		}
+		if (parent_is_root) {
+			if (check_add_overflow(parent_allocated, parent_delta,
+					&expanded_allocated) ||
+			    check_add_overflow(old_root_len, parent_delta,
+					&new_root_len) || new_root_len > U16_MAX) {
+				err = -EOVERFLOW;
+				goto out;
+			}
+			new_root = kvzalloc(new_root_len, GFP_NOFS);
+			if (!new_root) {
+				err = -ENOMEM;
+				goto out;
+			}
+			memcpy(new_root, old_root, old_root_len);
+			parent_ih = &new_root->index;
+			parent_ih->allocated_size =
+				cpu_to_le32(expanded_allocated);
+		} else {
+			if (new_parent_index_len > parent_allocated) {
+				if (check_add_overflow(parent_allocated,
+						parent_delta, &expanded_allocated) ||
+				    check_add_overflow((size_t)icx->block_size,
+						(size_t)parent_delta,
+						&parent_buffer_size)) {
+					err = -EOVERFLOW;
+					goto out;
+				}
+				parent_split = true;
+			} else {
+				parent_buffer_size = icx->block_size;
+			}
+			parent_new = kvzalloc(parent_buffer_size, GFP_NOFS);
+			if (!parent_new) {
+				err = -ENOMEM;
+				goto out;
+			}
+			memcpy(parent_new, parent_old, icx->block_size);
+			parent_ih = &parent_new->index;
+			if (parent_split)
+				parent_ih->allocated_size =
+					cpu_to_le32(expanded_allocated);
+		}
+		separator = (struct index_entry *)
+			((u8 *)ntfs_ie_get_first(parent_ih) + separator_off);
+		if (le16_to_cpu(separator->length) != old_separator_len) {
+			err = -EIO;
+			goto out;
+		}
+		ntfs_ie_delete(parent_ih, separator);
+		ntfs_ie_insert(parent_ih, promoted, separator);
+		if (WARN_ON_ONCE(le32_to_cpu(parent_ih->index_length) !=
+				new_parent_index_len) ||
+		    ntfs_index_entries_validate(parent_ih, true)) {
+			err = -EIO;
+			goto out;
+		}
+
+		err = ntfs_index_block_update_transacted(handle, icx, left_old,
+				left_new);
+		if (err)
+			goto out;
+		err = ntfs_index_block_update_transacted(handle, icx, right_old,
+				right_new);
+		if (err)
+			goto out;
+		if (parent_is_root)
+			err = ntfs_index_root_replace_transacted(handle, icx,
+					new_root, new_root_len);
+		else if (parent_split)
+			err = ntfs_index_internal_block_split_transacted(handle,
+					icx, depth - 1, parent_old, parent_new);
+		else
+			err = ntfs_index_block_update_transacted(handle, icx,
+					parent_old, parent_new);
+		goto out;
+	}
+	memcpy((u8 *)ntfs_ie_get_first(&left_new->index) + left_prefix_len,
+			separator_down, separator_len);
+	memcpy((u8 *)ntfs_ie_get_first(&left_new->index) + left_prefix_len +
+			separator_len, ntfs_ie_get_first(&right_old->index),
+			right_entries_len);
+	left_new->index.index_length = cpu_to_le32(combined_len);
+	if (ntfs_index_entries_validate(&left_new->index, true)) {
+		err = -EIO;
+		goto out;
+	}
+
+	separator_len = le16_to_cpu(separator->length);
+	if (parent_allocated < separator_len ||
+	    parent_index_len < separator_len) {
+		err = -EIO;
+		goto out;
+	}
+	if (parent_is_root) {
+		if (old_root_len < separator_len) {
+			err = -EIO;
+			goto out;
+		}
+		new_root_len = old_root_len - separator_len;
+		new_root = ntfs_index_kvmemdup(old_root, old_root_len, GFP_NOFS);
+		if (!new_root) {
+			err = -ENOMEM;
+			goto out;
+		}
+		parent_ih = &new_root->index;
+		parent_ih->allocated_size =
+			cpu_to_le32(parent_allocated - separator_len);
+	} else {
+		parent_new = ntfs_index_kvmemdup(parent_old, icx->block_size,
+				GFP_NOFS);
+		if (!parent_new) {
+			err = -ENOMEM;
+			goto out;
+		}
+		parent_ih = &parent_new->index;
+	}
+	separator = (struct index_entry *)
+		((u8 *)ntfs_ie_get_first(parent_ih) + separator_off);
+	next_entry = (struct index_entry *)
+		((u8 *)ntfs_ie_get_first(parent_ih) + next_off);
+	ntfs_ie_set_vcn(next_entry, left_vcn);
+	ntfs_ie_delete(parent_ih, separator);
+	if (ntfs_index_entries_validate(parent_ih, true)) {
+		err = -EIO;
+		goto out;
+	}
+	if (*retired_count >= MAX_RETIRED_INDEX_VCNS) {
+		err = -EOVERFLOW;
+		goto out;
+	}
+
+	err = ntfs_index_block_update_transacted(handle, icx, left_old,
+			left_new);
+	if (err)
+		goto out;
+	if (parent_is_root)
+		err = ntfs_index_root_replace_transacted(handle, icx, new_root,
+				new_root_len);
+	else
+		err = ntfs_index_block_update_transacted(handle, icx, parent_old,
+				parent_new);
+	if (err)
+		goto out;
+	retired_vcns[(*retired_count)++] = right_vcn;
+	if (!parent_is_root)
+		err = ntfs_index_internal_merge_transacted(handle, icx,
+				depth - 1, parent_vcn, retired_vcns,
+				retired_count);
+out:
+	kfree(promoted);
+	kfree(left_end_copy);
+	kfree(separator_down);
+	kvfree(combined_entries);
+	kvfree(new_root);
+	kvfree(right_new);
+	kvfree(left_new);
+	kvfree(sibling);
+	kvfree(parent_new);
+	kvfree(parent_old);
+	kvfree(current_ib);
+	return err;
+}
+
+static int ntfs_index_leaf_balance_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		bool *handled)
+{
+	struct index_entry *current_entry;
+	struct index_entry *left_end;
+	struct index_entry *left_end_copy = NULL;
+	struct index_entry *next_entry;
+	struct index_entry *parent_entry;
+	struct index_entry *pivot;
+	struct index_entry *promoted = NULL;
+	struct index_entry *separator;
+	struct index_entry *separator_leaf = NULL;
+	struct index_block *left_new = NULL;
+	struct index_block *left_old;
+	struct index_block *parent_new = NULL;
+	struct index_block *parent_old = NULL;
+	struct index_block *right_new = NULL;
+	struct index_block *right_old;
+	struct index_block *sibling = NULL;
+	struct index_header *current_ih;
+	struct index_header *parent_ih;
+	struct index_root *new_root = NULL;
+	struct index_root *old_root;
+	struct attr_record *attr;
+	u8 *combined_entries = NULL;
+	ptrdiff_t current_entry_off;
+	size_t parent_buffer_size;
+	s64 current_vcn;
+	s64 left_vcn;
+	s64 parent_vcn;
+	s64 retired_vcns[MAX_RETIRED_INDEX_VCNS];
+	s64 right_vcn;
+	s64 sibling_vcn;
+	unsigned int i;
+	unsigned int retired_count = 0;
+	u32 allocated;
+	u32 attr_len;
+	u32 combined_entries_len;
+	u32 combined_len;
+	u32 current_entries_off;
+	u32 current_index_len;
+	u32 current_used_after;
+	u32 entries_capacity;
+	u32 expanded_allocated;
+	u32 left_entries_off;
+	u32 left_index_len;
+	u32 left_prefix_len;
+	u32 new_root_len = 0;
+	u32 new_parent_index_len;
+	u32 next_off;
+	u32 old_root_len = 0;
+	u32 parent_allocated;
+	u32 parent_delta;
+	u32 parent_entries_off;
+	u32 parent_index_len;
+	u32 pivot_len;
+	u32 pivot_off;
+	u32 promoted_len;
+	u32 right_entries_len;
+	u32 right_tail_len;
+	u32 separator_off;
+	u16 current_entry_len;
+	u16 left_end_len;
+	u16 old_separator_len;
+	u16 separator_len;
+	u16 value_off;
+	int depth;
+	int entry_count;
+	int err = 0;
+	int parent_pos;
+	bool current_is_left;
+	bool fallback_left;
+	bool parent_is_root;
+	bool parent_split = false;
+	bool try_left = false;
+
+	if (!handle || !icx || !icx->ib || !icx->entry || !handled ||
+	    icx->is_in_root || icx->pindex < 1)
+		return -EINVAL;
+	*handled = false;
+	current_ih = &icx->ib->index;
+	if ((current_ih->flags & NODE_MASK) != LEAF_NODE ||
+	    ntfs_index_entries_validate(current_ih, false))
+		return -EIO;
+	current_entries_off = le32_to_cpu(current_ih->entries_offset);
+	current_index_len = le32_to_cpu(current_ih->index_length);
+	allocated = le32_to_cpu(current_ih->allocated_size);
+	current_entry_len = le16_to_cpu(icx->entry->length);
+	if (current_index_len < current_entries_off ||
+	    current_entry_len > current_index_len - current_entries_off ||
+	    allocated < current_index_len)
+		return -EIO;
+	current_used_after = current_index_len - current_entries_off -
+		current_entry_len;
+	entries_capacity = allocated - current_entries_off;
+	if (current_used_after >= DIV_ROUND_UP(entries_capacity, 2))
+		return 0;
+
+	current_vcn = le64_to_cpu(icx->ib->index_block_vcn);
+	depth = icx->pindex - 1;
+	parent_vcn = icx->parent_vcn[depth];
+	parent_is_root = parent_vcn == VCN_INDEX_ROOT_PARENT;
+	if (current_vcn < 0 || (!parent_is_root && parent_vcn < 0))
+		return -EIO;
+	if (parent_is_root) {
+		attr = icx->actx ? icx->actx->attr : NULL;
+		old_root = icx->ir;
+		if (!attr || !old_root || attr->non_resident ||
+		    attr->type != AT_INDEX_ROOT) {
+			err = -EIO;
+			goto out;
+		}
+		attr_len = le32_to_cpu(attr->length);
+		value_off = le16_to_cpu(attr->data.resident.value_offset);
+		old_root_len = le32_to_cpu(attr->data.resident.value_length);
+		if (value_off > attr_len || old_root_len > U16_MAX ||
+		    old_root_len > attr_len - value_off ||
+		    old_root != (struct index_root *)((u8 *)attr + value_off)) {
+			err = -EIO;
+			goto out;
+		}
+		parent_ih = &old_root->index;
+	} else {
+		if (depth == 0)
+			return -EIO;
+		parent_old = kvzalloc(icx->block_size, GFP_NOFS);
+		if (!parent_old)
+			return -ENOMEM;
+		if (ntfs_ib_read(icx, parent_vcn, parent_old)) {
+			err = -EIO;
+			goto out;
+		}
+		parent_ih = &parent_old->index;
+	}
+
+	parent_allocated = le32_to_cpu(parent_ih->allocated_size);
+	parent_entries_off = le32_to_cpu(parent_ih->entries_offset);
+	parent_index_len = le32_to_cpu(parent_ih->index_length);
+	if ((parent_ih->flags & NODE_MASK) != INDEX_NODE ||
+	    parent_entries_off < sizeof(struct index_header) ||
+	    !IS_ALIGNED(parent_entries_off, 8) ||
+	    !IS_ALIGNED(parent_index_len, 8) ||
+	    !IS_ALIGNED(parent_allocated, 8) ||
+	    parent_entries_off > parent_index_len ||
+	    parent_index_len > parent_allocated ||
+	    (parent_is_root &&
+	     old_root_len != offsetof(struct index_root, index) +
+			parent_allocated) ||
+	    (!parent_is_root &&
+	     parent_allocated > icx->block_size -
+			offsetof(struct index_block, index)) ||
+	    ntfs_index_entries_validate(parent_ih, true)) {
+		err = -EIO;
+		goto out;
+	}
+	parent_pos = icx->parent_pos[depth];
+	err = ntfs_index_parent_entry(parent_ih, parent_pos,
+			current_vcn, &parent_entry, NULL);
+	if (err)
+		goto out;
+	entry_count = ntfs_ih_numof_entries(parent_ih);
+	if (!entry_count)
+		goto out;
+	fallback_left = parent_pos > 0 &&
+		!(parent_entry->flags & INDEX_ENTRY_END);
+
+select_sibling:
+	if (!try_left && !(parent_entry->flags & INDEX_ENTRY_END)) {
+		separator = parent_entry;
+		next_entry = ntfs_ie_get_next(parent_entry);
+		left_vcn = current_vcn;
+		right_vcn = ntfs_ie_get_vcn(next_entry);
+		current_is_left = true;
+	} else {
+		separator = ntfs_ie_prev(parent_ih, parent_entry);
+		if (!separator)
+			goto out;
+		next_entry = parent_entry;
+		left_vcn = ntfs_ie_get_vcn(separator);
+		right_vcn = current_vcn;
+		current_is_left = false;
+	}
+	if (separator->flags & INDEX_ENTRY_END ||
+	    !(separator->flags & INDEX_ENTRY_NODE) ||
+	    !(next_entry->flags & INDEX_ENTRY_NODE) ||
+	    left_vcn < 0 || right_vcn < 0 || left_vcn == right_vcn) {
+		err = -EIO;
+		goto out;
+	}
+	separator_off = (u8 *)separator -
+		(u8 *)ntfs_ie_get_first(parent_ih);
+	next_off = (u8 *)next_entry - (u8 *)ntfs_ie_get_first(parent_ih);
+	sibling_vcn = current_is_left ? right_vcn : left_vcn;
+	sibling = kvzalloc(icx->block_size, GFP_NOFS);
+	if (!sibling) {
+		err = -ENOMEM;
+		goto out;
+	}
+	if (ntfs_ib_read(icx, sibling_vcn, sibling) ||
+	    (sibling->index.flags & NODE_MASK) != LEAF_NODE ||
+	    ntfs_index_entries_validate(&sibling->index, false)) {
+		err = -EIO;
+		goto out;
+	}
+	left_old = current_is_left ? icx->ib : sibling;
+	right_old = current_is_left ? sibling : icx->ib;
+	if (le64_to_cpu(left_old->index_block_vcn) != left_vcn ||
+	    le64_to_cpu(right_old->index_block_vcn) != right_vcn ||
+	    le32_to_cpu(left_old->index.entries_offset) !=
+			le32_to_cpu(right_old->index.entries_offset)) {
+		err = -EIO;
+		goto out;
+	}
+
+	left_new = ntfs_index_kvmemdup(left_old, icx->block_size, GFP_NOFS);
+	right_new = ntfs_index_kvmemdup(right_old, icx->block_size, GFP_NOFS);
+	separator_leaf = ntfs_ie_dup_novcn(separator);
+	if (!left_new || !right_new || !separator_leaf) {
+		err = -ENOMEM;
+		goto out;
+	}
+	current_entry_off = (u8 *)icx->entry - (u8 *)icx->ib;
+	if (current_entry_off < 0 || current_entry_off > U16_MAX) {
+		err = -EIO;
+		goto out;
+	}
+	current_entry = (struct index_entry *)
+		((u8 *)(current_is_left ? left_new : right_new) +
+		 current_entry_off);
+	ntfs_ie_delete(current_is_left ? &left_new->index : &right_new->index,
+			current_entry);
+	if (ntfs_index_entries_validate(&left_new->index, false) ||
+	    ntfs_index_entries_validate(&right_new->index, false)) {
+		err = -EIO;
+		goto out;
+	}
+
+	left_entries_off = le32_to_cpu(left_new->index.entries_offset);
+	left_index_len = le32_to_cpu(left_new->index.index_length);
+	left_end = ntfs_ie_get_last(ntfs_ie_get_first(&left_new->index),
+			(char *)ntfs_ie_get_end(&left_new->index));
+	left_end_len = le16_to_cpu(left_end->length);
+	separator_len = le16_to_cpu(separator_leaf->length);
+	if (!(left_end->flags & INDEX_ENTRY_END) ||
+	    left_index_len < left_entries_off + left_end_len) {
+		err = -EIO;
+		goto out;
+	}
+	left_prefix_len = left_index_len - left_entries_off - left_end_len;
+	right_entries_len = le32_to_cpu(right_new->index.index_length) -
+		left_entries_off;
+	if (check_add_overflow(left_entries_off, left_prefix_len,
+			&combined_len) ||
+	    check_add_overflow(combined_len, (u32)separator_len,
+			&combined_len) ||
+	    check_add_overflow(combined_len, right_entries_len,
+			&combined_len)) {
+		err = -EOVERFLOW;
+		goto out;
+	}
+	if (combined_len > le32_to_cpu(left_new->index.allocated_size)) {
+		if (fallback_left && !try_left) {
+			try_left = true;
+			kfree(separator_leaf);
+			separator_leaf = NULL;
+			kvfree(right_new);
+			right_new = NULL;
+			kvfree(left_new);
+			left_new = NULL;
+			kvfree(sibling);
+			sibling = NULL;
+			goto select_sibling;
+		}
+		combined_entries_len = combined_len - left_entries_off;
+		combined_entries = kvmalloc(combined_entries_len, GFP_NOFS);
+		left_end_copy = kmemdup(left_end, left_end_len, GFP_NOFS);
+		if (!combined_entries || !left_end_copy) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(combined_entries,
+				ntfs_ie_get_first(&left_new->index), left_prefix_len);
+		memcpy(combined_entries + left_prefix_len, separator_leaf,
+				separator_len);
+		memcpy(combined_entries + left_prefix_len + separator_len,
+				ntfs_ie_get_first(&right_new->index),
+				right_entries_len);
+		err = ntfs_index_leaf_redistribution_pivot(combined_entries,
+				combined_entries_len, left_entries_off,
+				le32_to_cpu(left_new->index.allocated_size),
+				le32_to_cpu(right_new->index.allocated_size),
+				left_end_len, &pivot_off);
+		if (err == -ENOSPC) {
+			err = 0;
+			goto out;
+		}
+		if (err)
+			goto out;
+		pivot = (struct index_entry *)(combined_entries + pivot_off);
+		pivot_len = le16_to_cpu(pivot->length);
+		old_separator_len = le16_to_cpu(separator->length);
+		if (check_add_overflow(pivot_len, (u32)sizeof(s64),
+				&promoted_len) || promoted_len > U16_MAX) {
+			err = -EOVERFLOW;
+			goto out;
+		}
+		promoted_len = max(promoted_len, (u32)old_separator_len);
+		promoted = kzalloc(promoted_len, GFP_NOFS);
+		if (!promoted) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(promoted, pivot, pivot_len);
+		promoted->length = cpu_to_le16(promoted_len);
+		promoted->flags |= INDEX_ENTRY_NODE;
+		ntfs_ie_set_vcn(promoted, left_vcn);
+
+		memcpy(ntfs_ie_get_first(&left_new->index), combined_entries,
+				pivot_off);
+		memcpy((u8 *)ntfs_ie_get_first(&left_new->index) + pivot_off,
+				left_end_copy, left_end_len);
+		left_new->index.index_length = cpu_to_le32(left_entries_off +
+				pivot_off + left_end_len);
+		right_tail_len = combined_entries_len - pivot_off - pivot_len;
+		memcpy(ntfs_ie_get_first(&right_new->index),
+				combined_entries + pivot_off + pivot_len,
+				right_tail_len);
+		right_new->index.index_length = cpu_to_le32(left_entries_off +
+				right_tail_len);
+		if (ntfs_index_entries_validate(&left_new->index, false) ||
+		    ntfs_index_entries_validate(&right_new->index, false)) {
+			err = -EIO;
+			goto out;
+		}
+
+		parent_delta = promoted_len - old_separator_len;
+		if (check_add_overflow(parent_index_len, parent_delta,
+				&new_parent_index_len)) {
+			err = -EOVERFLOW;
+			goto out;
+		}
+		if (parent_is_root) {
+			if (check_add_overflow(parent_allocated, parent_delta,
+					&expanded_allocated) ||
+			    check_add_overflow(old_root_len, parent_delta,
+					&new_root_len) || new_root_len > U16_MAX) {
+				err = -EOVERFLOW;
+				goto out;
+			}
+			new_root = kvzalloc(new_root_len, GFP_NOFS);
+			if (!new_root) {
+				err = -ENOMEM;
+				goto out;
+			}
+			memcpy(new_root, old_root, old_root_len);
+			parent_ih = &new_root->index;
+			parent_ih->allocated_size =
+				cpu_to_le32(expanded_allocated);
+		} else {
+			if (new_parent_index_len > parent_allocated) {
+				if (check_add_overflow(parent_allocated,
+						parent_delta, &expanded_allocated) ||
+				    check_add_overflow((size_t)icx->block_size,
+						(size_t)parent_delta,
+						&parent_buffer_size)) {
+					err = -EOVERFLOW;
+					goto out;
+				}
+				parent_split = true;
+			} else {
+				parent_buffer_size = icx->block_size;
+			}
+			parent_new = kvzalloc(parent_buffer_size, GFP_NOFS);
+			if (!parent_new) {
+				err = -ENOMEM;
+				goto out;
+			}
+			memcpy(parent_new, parent_old, icx->block_size);
+			parent_ih = &parent_new->index;
+			if (parent_split)
+				parent_ih->allocated_size =
+					cpu_to_le32(expanded_allocated);
+		}
+		separator = (struct index_entry *)
+			((u8 *)ntfs_ie_get_first(parent_ih) + separator_off);
+		ntfs_ie_delete(parent_ih, separator);
+		ntfs_ie_insert(parent_ih, promoted, separator);
+		if (WARN_ON_ONCE(le32_to_cpu(parent_ih->index_length) !=
+				new_parent_index_len) ||
+		    ntfs_index_entries_validate(parent_ih, true)) {
+			err = -EIO;
+			goto out;
+		}
+
+		err = ntfs_index_block_update_transacted(handle, icx, left_old,
+				left_new);
+		if (err)
+			goto out;
+		err = ntfs_index_block_update_transacted(handle, icx, right_old,
+				right_new);
+		if (err)
+			goto out;
+		if (parent_is_root)
+			err = ntfs_index_root_replace_transacted(handle, icx,
+					new_root, new_root_len);
+		else if (parent_split)
+			err = ntfs_index_internal_block_split_transacted(handle,
+					icx, depth, parent_old, parent_new);
+		else
+			err = ntfs_index_block_update_transacted(handle, icx,
+					parent_old, parent_new);
+		if (!err)
+			*handled = true;
+		goto out;
+	}
+	memcpy((u8 *)ntfs_ie_get_first(&left_new->index) + left_prefix_len,
+			separator_leaf, separator_len);
+	memcpy((u8 *)ntfs_ie_get_first(&left_new->index) + left_prefix_len +
+			separator_len, ntfs_ie_get_first(&right_new->index),
+			right_entries_len);
+	left_new->index.index_length = cpu_to_le32(combined_len);
+	if (ntfs_index_entries_validate(&left_new->index, false)) {
+		err = -EIO;
+		goto out;
+	}
+
+	separator_len = le16_to_cpu(separator->length);
+	if (parent_allocated < separator_len ||
+	    parent_index_len < separator_len) {
+		err = -EIO;
+		goto out;
+	}
+	if (parent_is_root) {
+		if (old_root_len < separator_len) {
+			err = -EIO;
+			goto out;
+		}
+		new_root_len = old_root_len - separator_len;
+		new_root = ntfs_index_kvmemdup(old_root, old_root_len, GFP_NOFS);
+		if (!new_root) {
+			err = -ENOMEM;
+			goto out;
+		}
+		parent_ih = &new_root->index;
+		parent_ih->allocated_size =
+			cpu_to_le32(parent_allocated - separator_len);
+	} else {
+		parent_new = ntfs_index_kvmemdup(parent_old, icx->block_size,
+				GFP_NOFS);
+		if (!parent_new) {
+			err = -ENOMEM;
+			goto out;
+		}
+		parent_ih = &parent_new->index;
+	}
+	separator = (struct index_entry *)
+		((u8 *)ntfs_ie_get_first(parent_ih) + separator_off);
+	next_entry = (struct index_entry *)
+		((u8 *)ntfs_ie_get_first(parent_ih) + next_off);
+	ntfs_ie_set_vcn(next_entry, left_vcn);
+	ntfs_ie_delete(parent_ih, separator);
+	if (ntfs_index_entries_validate(parent_ih, true)) {
+		err = -EIO;
+		goto out;
+	}
+
+	err = ntfs_index_block_update_transacted(handle, icx, left_old,
+			left_new);
+	if (err)
+		goto out;
+	if (parent_is_root)
+		err = ntfs_index_root_replace_transacted(handle, icx, new_root,
+				new_root_len);
+	else
+		err = ntfs_index_block_update_transacted(handle, icx, parent_old,
+				parent_new);
+	if (err)
+		goto out;
+	retired_vcns[retired_count++] = right_vcn;
+	if (!parent_is_root) {
+		err = ntfs_index_internal_merge_transacted(handle, icx, depth,
+				parent_vcn, retired_vcns, &retired_count);
+		if (err)
+			goto out;
+	}
+	err = ntfs_index_root_collapse_transacted(handle, icx, retired_vcns,
+			&retired_count);
+	if (err)
+		goto out;
+	for (i = 0; i < retired_count; i++) {
+		err = ntfs_index_bitmap_modify_transacted(handle, icx,
+				retired_vcns[i], false);
+		if (err)
+			goto out;
+	}
+	err = ntfs_index_allocation_truncate_tail_transacted(handle, icx);
+	if (err)
+		goto out;
+	err = ntfs_index_empty_allocation_remove_transacted(handle, icx);
+	if (err)
+		goto out;
+	*handled = true;
+out:
+	kfree(promoted);
+	kfree(left_end_copy);
+	kfree(separator_leaf);
+	kvfree(combined_entries);
+	kvfree(new_root);
+	kvfree(right_new);
+	kvfree(left_new);
+	kvfree(sibling);
+	kvfree(parent_new);
+	kvfree(parent_old);
+	return err;
+}
+
+static int ntfs_index_detach_empty_child_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		int depth, s64 child_vcn, s64 *retired_vcns,
+		unsigned int *retired_count, struct index_entry **roam_out)
+{
+	struct index_entry *parent_entry;
+	struct index_entry *previous;
+	struct index_entry *roam = NULL;
+	struct index_block *parent_new = NULL;
+	struct index_block *parent_old = NULL;
+	struct index_header *ih;
+	struct index_root *new_root = NULL;
+	struct index_root *old_root;
+	struct attr_record *attr;
+	u32 allocated;
+	u32 entries_off;
+	u32 entry_off;
+	u32 index_len;
+	u32 new_root_len;
+	u32 old_root_len;
+	u32 previous_off;
+	u16 removed_len;
+	s64 parent_vcn;
+	bool leafify = false;
+	int err;
+
+	if (!handle || !icx || depth < 0 || depth >= MAX_PARENT_VCN ||
+	    child_vcn < 0 || !retired_vcns || !retired_count || !roam_out)
+		return -EINVAL;
+	if (*retired_count >= MAX_RETIRED_INDEX_VCNS)
+		return -EOVERFLOW;
+	retired_vcns[(*retired_count)++] = child_vcn;
+	parent_vcn = icx->parent_vcn[depth];
+	if (parent_vcn == VCN_INDEX_ROOT_PARENT) {
+		attr = icx->actx ? icx->actx->attr : NULL;
+		old_root = icx->ir;
+		if (!attr || !old_root || attr->non_resident ||
+		    attr->type != AT_INDEX_ROOT)
+			return -EOPNOTSUPP;
+		old_root_len = le32_to_cpu(attr->data.resident.value_length);
+		if (old_root_len > U16_MAX || old_root_len < sizeof(*old_root))
+			return -EIO;
+		ih = &old_root->index;
+		entries_off = le32_to_cpu(ih->entries_offset);
+		index_len = le32_to_cpu(ih->index_length);
+		allocated = le32_to_cpu(ih->allocated_size);
+		if ((ih->flags & NODE_MASK) != LARGE_INDEX ||
+		    entries_off < sizeof(struct index_header) ||
+		    !IS_ALIGNED(entries_off, 8) || !IS_ALIGNED(index_len, 8) ||
+		    !IS_ALIGNED(allocated, 8) || entries_off > index_len ||
+		    index_len > allocated ||
+		    old_root_len != offsetof(struct index_root, index) +
+				allocated ||
+		    ntfs_index_entries_validate(ih, true))
+			return -EIO;
+		err = ntfs_index_parent_entry(ih, icx->parent_pos[depth],
+				child_vcn, &parent_entry, &entry_off);
+		if (err)
+			return err;
+		new_root = ntfs_index_kvmemdup(old_root, old_root_len, GFP_NOFS);
+		if (!new_root)
+			return -ENOMEM;
+		ih = &new_root->index;
+		parent_entry = (struct index_entry *)
+			((u8 *)ntfs_ie_get_first(ih) + entry_off);
+		if (!(parent_entry->flags & INDEX_ENTRY_END)) {
+			roam = ntfs_ie_dup_novcn(parent_entry);
+			if (!roam) {
+				err = -ENOMEM;
+				goto root_out;
+			}
+			removed_len = le16_to_cpu(parent_entry->length);
+			ntfs_ie_delete(ih, parent_entry);
+		} else if (ntfs_ih_zero_entry(ih)) {
+			removed_len = sizeof(s64);
+			if (le16_to_cpu(parent_entry->length) <
+					sizeof(struct index_entry_header) + removed_len) {
+				err = -EIO;
+				goto root_out;
+			}
+			parent_entry->flags &= ~INDEX_ENTRY_NODE;
+			parent_entry->length = cpu_to_le16(
+					le16_to_cpu(parent_entry->length) - removed_len);
+			ih->index_length = cpu_to_le32(index_len - removed_len);
+			ih->flags = SMALL_INDEX;
+			leafify = true;
+		} else {
+			previous = ntfs_ie_prev(ih, parent_entry);
+			if (!previous) {
+				err = -EIO;
+				goto root_out;
+			}
+			roam = ntfs_ie_dup_novcn(previous);
+			if (!roam) {
+				err = -ENOMEM;
+				goto root_out;
+			}
+			removed_len = le16_to_cpu(previous->length);
+			ntfs_ie_set_vcn(parent_entry, ntfs_ie_get_vcn(previous));
+			ntfs_ie_delete(ih, previous);
+		}
+		if (allocated < removed_len || old_root_len < removed_len) {
+			err = -EIO;
+			goto root_out;
+		}
+		ih->allocated_size = cpu_to_le32(allocated - removed_len);
+		new_root_len = old_root_len - removed_len;
+		if (leafify) {
+			err = ntfs_index_state_register_home_undo(handle,
+					icx->idx_ni);
+			if (err)
+				goto root_out;
+		}
+		err = ntfs_index_root_replace_transacted(handle, icx, new_root,
+				new_root_len);
+		if (err)
+			goto root_out;
+		if (leafify)
+			NInoClearIndexAllocPresent(icx->idx_ni);
+		*roam_out = roam;
+		roam = NULL;
+root_out:
+		kfree(roam);
+		kvfree(new_root);
+		return err;
+	}
+	if (parent_vcn < 0 || depth == 0)
+		return -EIO;
+
+	parent_old = kvzalloc(icx->block_size, GFP_NOFS);
+	if (!parent_old)
+		return -ENOMEM;
+	if (ntfs_ib_read(icx, parent_vcn, parent_old)) {
+		err = -EIO;
+		goto out;
+	}
+	ih = &parent_old->index;
+	entries_off = le32_to_cpu(ih->entries_offset);
+	index_len = le32_to_cpu(ih->index_length);
+	allocated = le32_to_cpu(ih->allocated_size);
+	if ((ih->flags & NODE_MASK) != INDEX_NODE ||
+	    entries_off < sizeof(struct index_header) ||
+	    !IS_ALIGNED(entries_off, 8) || !IS_ALIGNED(index_len, 8) ||
+	    !IS_ALIGNED(allocated, 8) || entries_off > index_len ||
+	    index_len > allocated ||
+	    allocated > icx->block_size -
+			offsetof(struct index_block, index) ||
+	    ntfs_index_entries_validate(ih, true)) {
+		err = -EIO;
+		goto out;
+	}
+	err = ntfs_index_parent_entry(ih, icx->parent_pos[depth], child_vcn,
+			&parent_entry, &entry_off);
+	if (err)
+		goto out;
+	if ((parent_entry->flags & INDEX_ENTRY_END) &&
+	    ntfs_ih_zero_entry(ih)) {
+		err = ntfs_index_detach_empty_child_transacted(handle, icx,
+				depth - 1, parent_vcn, retired_vcns,
+				retired_count, roam_out);
+		goto out;
+	}
+
+	parent_new = ntfs_index_kvmemdup(parent_old, icx->block_size, GFP_NOFS);
+	if (!parent_new) {
+		err = -ENOMEM;
+		goto out;
+	}
+	ih = &parent_new->index;
+	parent_entry = (struct index_entry *)
+		((u8 *)ntfs_ie_get_first(ih) + entry_off);
+	if (!(parent_entry->flags & INDEX_ENTRY_END)) {
+		roam = ntfs_ie_dup_novcn(parent_entry);
+		if (!roam) {
+			err = -ENOMEM;
+			goto out;
+		}
+		ntfs_ie_delete(ih, parent_entry);
+	} else {
+		previous = ntfs_ie_prev(ih, parent_entry);
+		if (!previous) {
+			err = -EIO;
+			goto out;
+		}
+		previous_off = (u8 *)previous - (u8 *)ntfs_ie_get_first(ih);
+		roam = ntfs_ie_dup_novcn(previous);
+		if (!roam) {
+			err = -ENOMEM;
+			goto out;
+		}
+		parent_entry = (struct index_entry *)
+			((u8 *)ntfs_ie_get_first(ih) + entry_off);
+		previous = (struct index_entry *)
+			((u8 *)ntfs_ie_get_first(ih) + previous_off);
+		ntfs_ie_set_vcn(parent_entry, ntfs_ie_get_vcn(previous));
+		ntfs_ie_delete(ih, previous);
+	}
+	err = ntfs_index_block_update_transacted(handle, icx, parent_old,
+			parent_new);
+	if (err)
+		goto out;
+	*roam_out = roam;
+	roam = NULL;
+out:
+	kfree(roam);
+	kvfree(parent_new);
+	kvfree(parent_old);
+	return err;
+}
+
+static int ntfs_index_single_leaf_remove_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx)
+{
+	struct index_entry *roam = NULL;
+	s64 retired_vcns[MAX_RETIRED_INDEX_VCNS];
+	s64 source_vcn;
+	unsigned int retired_count = 0;
+	unsigned int i;
+	int err;
+
+	if (!handle || !icx || !icx->ib || icx->pindex < 1)
+		return -EINVAL;
+	source_vcn = le64_to_cpu(icx->ib->index_block_vcn);
+	if (source_vcn < 0) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Single-leaf removal found invalid source VCN for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, -EIO);
+		return -EIO;
+	}
+	err = ntfs_index_detach_empty_child_transacted(handle, icx,
+			icx->pindex - 1, source_vcn, retired_vcns,
+			&retired_count, &roam);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Single-leaf parent detach failed for inode %llu (source VCN %lld, error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no,
+			   (long long)source_vcn, err);
+		goto out;
+	}
+	/* Keep retired VCNs allocated until reinsertion can no longer reuse them. */
+	if (roam) {
+		ntfs_index_ctx_reinit(icx);
+		err = ntfs_index_root_add_transacted(handle, icx, roam);
+		if (err == -EOPNOTSUPP && !icx->is_in_root && icx->ib)
+			err = ntfs_index_allocation_add_transacted(handle, icx,
+					roam);
+		if (err) {
+			ntfs_error(icx->idx_ni->vol->sb,
+				   "Single-leaf roam reinsertion failed for inode %llu (error %d).",
+				   (unsigned long long)icx->idx_ni->mft_no, err);
+			goto out;
+		}
+	}
+	err = ntfs_index_root_collapse_transacted(handle, icx, retired_vcns,
+			&retired_count);
+	if (err) {
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Single-leaf root collapse failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+		goto out;
+	}
+	for (i = 0; i < retired_count; i++) {
+		err = ntfs_index_bitmap_modify_transacted(handle, icx,
+				retired_vcns[i], false);
+		if (err) {
+			ntfs_error(icx->idx_ni->vol->sb,
+				   "Single-leaf bitmap clear failed for inode %llu (VCN %lld, error %d).",
+				   (unsigned long long)icx->idx_ni->mft_no,
+				   (long long)retired_vcns[i], err);
+			goto out;
+		}
+	}
+	err = ntfs_index_allocation_truncate_tail_transacted(handle, icx);
+	if (err)
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Single-leaf allocation tail truncation failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+	else
+		err = ntfs_index_empty_allocation_remove_transacted(handle, icx);
+	if (err)
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Single-leaf empty allocation removal failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+out:
+	kfree(roam);
+	return err;
 }
 
 static int ntfs_ih_takeout(struct ntfs_index_context *icx, struct index_header *ih,
