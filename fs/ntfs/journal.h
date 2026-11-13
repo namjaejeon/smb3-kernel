@@ -18,6 +18,13 @@ struct ntfs_volume;
 struct restart_page_header;
 struct runlist_element;
 
+/* Journal statistics. */
+int ntfs_log_replay_stats_init(void);
+void ntfs_log_replay_stats_exit(void);
+void ntfs_log_account_metadata_home_flush(u64 nanoseconds);
+void ntfs_log_account_unmount_final_flush(u64 nanoseconds);
+void ntfs_log_account_lifecycle_fallback_flush(u64 nanoseconds);
+
 /* Mount, recovery and shutdown. */
 bool ntfs_check_logfile(struct inode *log_vi,
 		struct restart_page_header **rp, u64 *restart_pos);
