@@ -219,7 +219,7 @@ static void ntfs_mft_bitmap_home_release(void *data)
 	kfree(data);
 }
 
-static __maybe_unused int ntfs_mft_bitmap_register_free_home_undo(
+static int ntfs_mft_bitmap_register_free_home_undo(
 		struct ntfs_log_handle *handle, struct ntfs_volume *vol,
 		s64 start_bit, s64 count, bool lock_bitmap)
 {
@@ -253,7 +253,7 @@ static __maybe_unused int ntfs_mft_bitmap_register_free_home_undo(
 	return err;
 }
 
-static __maybe_unused int ntfs_mft_free_register_home_undo(
+static int ntfs_mft_free_register_home_undo(
 		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
 		const struct mft_record *mrec, bool close_on_commit,
 		struct ntfs_mft_free_home_undo **undo_out)
@@ -4921,6 +4921,109 @@ int ntfs_mft_record_alloc_credits(struct ntfs_volume *vol)
 	return ntfs_mft_record_alloc_credits_batch(vol, MFT_RECORD_INIT_BATCH);
 }
 
+int ntfs_mft_record_free_credits(struct ntfs_volume *vol)
+{
+	int bitmap_credits;
+	int record_credits;
+	int credits;
+
+	record_credits = ntfs_log_mft_record_credits(vol);
+	if (record_credits < 0)
+		return record_credits;
+	bitmap_credits = ntfs_log_bitmap_update_credits(0, 1);
+	if (bitmap_credits < 0)
+		return bitmap_credits;
+	if (check_add_overflow(record_credits, bitmap_credits, &credits))
+		return -EOVERFLOW;
+	return credits;
+}
+
+static int ntfs_mft_retire_records_validate(
+		const struct ntfs_mft_retire_record *records, u64 nr_records)
+{
+	u64 index;
+
+	if (!records || !nr_records)
+		return -EINVAL;
+	for (index = 0; index < nr_records; index++) {
+		if (!records[index].ni || records[index].mft_no >= S64_MAX ||
+		    records[index].ni->mft_no != records[index].mft_no ||
+		    (index && records[index].mft_no <=
+			    records[index - 1].mft_no))
+			return -EIO;
+	}
+	return 0;
+}
+
+static const struct ntfs_mft_retire_record *ntfs_mft_retire_record_find(
+		const struct ntfs_mft_retire_record *records, u64 nr_records,
+		u64 mft_no)
+{
+	u64 high = nr_records;
+	u64 low = 0;
+
+	while (low < high) {
+		u64 middle = low + (high - low) / 2;
+
+		if (records[middle].mft_no < mft_no)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	if (low < nr_records && records[low].mft_no == mft_no)
+		return &records[low];
+	return NULL;
+}
+
+int ntfs_mft_records_retire_credits(struct ntfs_volume *vol,
+		const struct ntfs_mft_retire_record *records, u64 nr_records)
+{
+	u64 bitmap_credits = 1;
+	u64 bitmap_end;
+	u64 credits;
+	u64 index;
+	int err;
+	int record_credits;
+	int range_credits;
+
+	if (!vol)
+		return -EINVAL;
+	err = ntfs_mft_retire_records_validate(records, nr_records);
+	if (err)
+		return err;
+	record_credits = ntfs_log_mft_record_credits(vol);
+	if (record_credits < 0)
+		return record_credits;
+	if (!record_credits)
+		return -EIO;
+	/* Every image operation shares one MFT data open record. */
+	if (check_mul_overflow(nr_records, (u64)record_credits - 1,
+			&credits) ||
+	    check_add_overflow(credits, 1ULL, &credits))
+		return -E2BIG;
+	for (index = 0; index < nr_records; index = bitmap_end) {
+		for (bitmap_end = index + 1;
+		     bitmap_end < nr_records &&
+		     records[bitmap_end].mft_no ==
+			     records[bitmap_end - 1].mft_no + 1;
+		     bitmap_end++)
+			;
+		range_credits = ntfs_log_bitmap_update_credits(
+				records[index].mft_no, bitmap_end - index);
+		if (range_credits < 0)
+			return range_credits;
+		if (!range_credits ||
+		    check_add_overflow(bitmap_credits,
+				(u64)range_credits - 1, &bitmap_credits))
+			return -E2BIG;
+	}
+	/* Every range operation shares one MFT bitmap open record. */
+	if (check_add_overflow(credits, bitmap_credits, &credits) ||
+	    credits > INT_MAX)
+		return -E2BIG;
+	return credits;
+}
+
 int ntfs_mft_record_alloc(struct ntfs_volume *vol, const int mode,
 		struct ntfs_inode **ni, struct ntfs_inode *base_ni,
 		struct mft_record **ni_mrec, const s64 mft_data_vcn)
@@ -4964,6 +5067,322 @@ int ntfs_mft_record_alloc_transacted(struct ntfs_log_handle *handle,
 	return err;
 }
 
+static int ntfs_mft_record_free_image_validate(u64 mft_no,
+		struct ntfs_inode *base_ni, const struct mft_record *mrec,
+		bool require_empty)
+{
+	u32 attrs_off;
+	u32 used;
+	bool is_extent;
+
+	if (!base_ni || !mrec)
+		return -EINVAL;
+	is_extent = !!mrec->base_mft_record;
+	if ((is_extent &&
+	     MREF_LE(mrec->base_mft_record) != base_ni->mft_no) ||
+	    (!is_extent && mft_no != base_ni->mft_no))
+		return -EINVAL;
+	used = le32_to_cpu(mrec->bytes_in_use);
+	attrs_off = le16_to_cpu(mrec->attrs_offset);
+	if (!(mrec->flags & MFT_RECORD_IN_USE) || attrs_off > used ||
+	    (require_empty && used - attrs_off != 8) ||
+	    (!is_extent && mrec->link_count))
+		return -EINVAL;
+	return 0;
+}
+
+static int ntfs_mft_record_retire_image_preflight(struct ntfs_inode *ni,
+		struct ntfs_inode *base_ni)
+{
+	struct mft_record *mrec;
+	int err;
+
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	err = ntfs_mft_record_free_image_validate(ni->mft_no, base_ni, mrec,
+			false);
+	unmap_mft_record(ni);
+	return err;
+}
+
+/* Retire an MFT record while retaining its live inode until transaction end. */
+static int __ntfs_mft_record_free_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
+		bool require_empty, bool allow_base, bool update_bitmap)
+{
+	struct ntfs_mft_free_home_undo *undo;
+	struct ntfs_inode *base_ni;
+	struct mft_record *mrec;
+	unsigned int memalloc_flags;
+	u64 operation_lsn;
+	u16 seq_no;
+	bool close_on_commit;
+	bool is_extent;
+	int err;
+
+	if (!handle || !ni)
+		return -EINVAL;
+	if (ni->nr_extents == -1) {
+		base_ni = ni->ext.base_ntfs_ino;
+		is_extent = true;
+		if (!base_ni)
+			return -EINVAL;
+	} else {
+		base_ni = ni;
+		is_extent = false;
+		if (!allow_base || NInoAttr(ni))
+			return -EINVAL;
+	}
+	close_on_commit = is_extent && (require_empty || allow_base);
+	if (!require_empty && !NInoBeingDeleted(base_ni))
+		return -EOPNOTSUPP;
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	err = ntfs_mft_record_free_image_validate(ni->mft_no, base_ni, mrec,
+			require_empty);
+	if (err)
+		goto out_unmap;
+	err = ntfs_mft_free_register_home_undo(handle, ni, mrec,
+			close_on_commit, &undo);
+	if (err)
+		goto out_unmap;
+	err = ntfs_log_mft_record_deallocate(handle, ni->mft_no, mrec,
+			&operation_lsn);
+	if (err)
+		goto out_unmap;
+	mrec->flags &= ~MFT_RECORD_IN_USE;
+	seq_no = le16_to_cpu(mrec->sequence_number);
+	if (seq_no == 0xffff)
+		seq_no = 1;
+	else if (seq_no)
+		seq_no++;
+	mrec->sequence_number = cpu_to_le16(seq_no);
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	err = ntfs_prepare_mft_record_write(ni);
+	if (err)
+		goto out_unmap;
+	NInoSetDirty(ni);
+	err = write_mft_record(ni, mrec, 0);
+	if (err)
+		goto out_unmap;
+	unmap_mft_record(ni);
+
+	if (!update_bitmap)
+		return 0;
+	memalloc_flags = memalloc_nofs_save();
+	if (base_ni->mft_no != FILE_MFT)
+		down_write(&ni->vol->mftbmp_lock);
+	err = ntfs_bitmap_validate_run(ni->vol->mftbmp_ino, ni->mft_no, 1, 1);
+	if (!err)
+		err = ntfs_mft_bitmap_register_free_home_undo(handle,
+				ni->vol, ni->mft_no, 1,
+				base_ni->mft_no != FILE_MFT);
+	if (!err)
+		err = ntfs_log_bitmap_update(handle,
+				ni->vol->mftbmp_ino, ni->mft_no, 1, 0);
+	if (base_ni->mft_no != FILE_MFT)
+		up_write(&ni->vol->mftbmp_lock);
+	memalloc_nofs_restore(memalloc_flags);
+	if (err)
+		return err;
+	return 0;
+out_unmap:
+	unmap_mft_record(ni);
+	return err;
+}
+
+int ntfs_mft_record_free_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni)
+{
+	return __ntfs_mft_record_free_transacted(handle, ni, true, false,
+			true);
+}
+
+/* Retire a deleted base or attached extent record regardless of contents. */
+int ntfs_mft_record_retire_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni)
+{
+	return __ntfs_mft_record_free_transacted(handle, ni, false, true,
+			true);
+}
+
+static int ntfs_mft_record_retire_image_transacted(
+		struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni)
+{
+	return __ntfs_mft_record_free_transacted(handle, ni, false, true,
+			false);
+}
+
+static int ntfs_mft_records_bitmap_validate(
+		struct ntfs_inode *base_ni,
+		const struct ntfs_mft_retire_record *records, u64 nr_records)
+{
+	u64 bitmap_end;
+	u64 index;
+	int err;
+
+	for (index = 0; index < nr_records; index = bitmap_end) {
+		for (bitmap_end = index + 1;
+		     bitmap_end < nr_records &&
+		     records[bitmap_end].mft_no ==
+			     records[bitmap_end - 1].mft_no + 1;
+		     bitmap_end++)
+			;
+		err = ntfs_bitmap_validate_run(base_ni->vol->mftbmp_ino,
+				records[index].mft_no, bitmap_end - index, 1);
+		if (err) {
+			ntfs_error(base_ni->vol->sb,
+				   "MFT retirement bitmap preflight failed for records 0x%llx-0x%llx (base 0x%llx, error %d).",
+				   (unsigned long long)records[index].mft_no,
+				   (unsigned long long)records[bitmap_end - 1].mft_no,
+				   (unsigned long long)base_ni->mft_no, err);
+			return err;
+		}
+	}
+	return 0;
+}
+
+static int ntfs_mft_records_bitmap_preflight(
+		struct ntfs_inode *base_ni,
+		const struct ntfs_mft_retire_record *records, u64 nr_records)
+{
+	unsigned int memalloc_flags;
+	int err;
+
+	memalloc_flags = memalloc_nofs_save();
+	if (base_ni->mft_no != FILE_MFT)
+		down_read(&base_ni->vol->mftbmp_lock);
+	err = ntfs_mft_records_bitmap_validate(base_ni, records, nr_records);
+	if (base_ni->mft_no != FILE_MFT)
+		up_read(&base_ni->vol->mftbmp_lock);
+	memalloc_nofs_restore(memalloc_flags);
+	return err;
+}
+
+static int ntfs_mft_records_bitmap_free_transacted(
+		struct ntfs_log_handle *handle,
+		struct ntfs_inode *base_ni,
+		const struct ntfs_mft_retire_record *records, u64 nr_records)
+{
+	unsigned int memalloc_flags;
+	u64 bitmap_end;
+	u64 index;
+	int err = 0;
+
+	if (!handle || !base_ni || !NInoBeingDeleted(base_ni))
+		return -EINVAL;
+	err = ntfs_mft_retire_records_validate(records, nr_records);
+	if (err)
+		return err;
+	memalloc_flags = memalloc_nofs_save();
+	if (base_ni->mft_no != FILE_MFT)
+		down_write(&base_ni->vol->mftbmp_lock);
+	err = ntfs_mft_records_bitmap_validate(base_ni, records, nr_records);
+	if (err)
+		goto out_unlock;
+	for (index = 0; index < nr_records; index = bitmap_end) {
+		for (bitmap_end = index + 1;
+		     bitmap_end < nr_records &&
+		     records[bitmap_end].mft_no ==
+			     records[bitmap_end - 1].mft_no + 1;
+		     bitmap_end++)
+			;
+		err = ntfs_mft_bitmap_register_free_home_undo(handle,
+				base_ni->vol, records[index].mft_no,
+				bitmap_end - index,
+				base_ni->mft_no != FILE_MFT);
+		if (err)
+			break;
+		err = ntfs_log_bitmap_update(handle,
+				base_ni->vol->mftbmp_ino,
+				records[index].mft_no,
+				bitmap_end - index, 0);
+		if (err)
+			break;
+	}
+out_unlock:
+	if (base_ni->mft_no != FILE_MFT)
+		up_write(&base_ni->vol->mftbmp_lock);
+	memalloc_nofs_restore(memalloc_flags);
+	return err;
+}
+
+/* Validate a retirement snapshot while the caller holds base mrec_lock. */
+int ntfs_mft_records_retire_preflight(struct ntfs_inode *base_ni,
+		const struct ntfs_mft_retire_record *records, u64 nr_records)
+{
+	const struct ntfs_mft_retire_record *record;
+	struct ntfs_inode *ext_ni;
+	u64 index;
+	int i;
+	int err;
+
+	if (!base_ni || !records || base_ni->nr_extents < 0 ||
+	    nr_records != (u64)base_ni->nr_extents + 1 ||
+	    !NInoBeingDeleted(base_ni))
+		return -EINVAL;
+	err = ntfs_mft_retire_records_validate(records, nr_records);
+	if (err)
+		return err;
+	record = ntfs_mft_retire_record_find(records, nr_records,
+			base_ni->mft_no);
+	if (!record || record->ni != base_ni)
+		return -EIO;
+	for (i = 0; i < base_ni->nr_extents; i++) {
+		ext_ni = base_ni->ext.extent_ntfs_inos[i];
+		if (!ext_ni)
+			return -EIO;
+		record = ntfs_mft_retire_record_find(records, nr_records,
+				ext_ni->mft_no);
+		if (!record || record->ni != ext_ni || ext_ni->nr_extents != -1 ||
+		    ext_ni->ext.base_ntfs_ino != base_ni)
+			return -EIO;
+	}
+	for (index = 0; index < nr_records; index++) {
+		err = ntfs_mft_record_retire_image_preflight(records[index].ni,
+				base_ni);
+		if (err) {
+			ntfs_error(base_ni->vol->sb,
+				   "MFT retirement image preflight failed for record 0x%llx (base 0x%llx, error %d).",
+				   (unsigned long long)records[index].mft_no,
+				   (unsigned long long)base_ni->mft_no, err);
+			return err;
+		}
+	}
+	return ntfs_mft_records_bitmap_preflight(base_ni, records,
+			nr_records);
+}
+
+int ntfs_mft_records_retire_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *base_ni,
+		const struct ntfs_mft_retire_record *records, u64 nr_records)
+{
+	u64 index;
+	int err;
+
+	if (!handle)
+		return -EINVAL;
+	err = ntfs_mft_records_retire_preflight(base_ni, records, nr_records);
+	if (err)
+		return err;
+	for (index = 0; index < nr_records; index++) {
+		if (records[index].ni == base_ni)
+			continue;
+		err = ntfs_mft_record_retire_image_transacted(handle,
+				records[index].ni);
+		if (err)
+			return err;
+	}
+	err = ntfs_mft_record_retire_image_transacted(handle, base_ni);
+	if (err)
+		return err;
+	return ntfs_mft_records_bitmap_free_transacted(handle, base_ni,
+			records, nr_records);
+}
+
 /*
  * ntfs_mft_record_free - free an mft record on an ntfs volume
  * @vol:	volume on which to free the mft record
@@ -4977,36 +5396,75 @@ int ntfs_mft_record_alloc_transacted(struct ntfs_log_handle *handle,
  */
 int ntfs_mft_record_free(struct ntfs_volume *vol, struct ntfs_inode *ni)
 {
-	u64 mft_no;
-	int err;
-	u16 seq_no;
-	__le16 old_seq_no;
-	__le64 old_base_mft_record;
+	struct ntfs_log_handle *log_handle = NULL;
+	struct mft_record *old_mrec = NULL;
 	struct mft_record *ni_mrec;
 	unsigned int memalloc_flags;
 	struct ntfs_inode *base_ni;
-	bool keep_reserved;
+	u64 operation_lsn = 0;
+	u64 mft_no;
+	bool bitmap_changed = false, keep_reserved;
+	int rollback_err = 0;
+	int credits;
+	int err;
+	u16 seq_no;
 
 	if (!vol || !ni)
 		return -EINVAL;
 
 	ntfs_debug("Entering for inode 0x%llx.\n", (long long)ni->mft_no);
-
-	ni_mrec = map_mft_record(ni);
-	if (IS_ERR(ni_mrec))
-		return -EIO;
-
-	/* Cache the mft reference for later. */
 	mft_no = ni->mft_no;
 	if (likely(ni->nr_extents >= 0))
 		base_ni = ni;
 	else
 		base_ni = ni->ext.base_ntfs_ino;
+	if (!base_ni)
+		return -EINVAL;
 	keep_reserved = mft_no >= FILE_reserved12 &&
 			mft_no <= FILE_reserved15 &&
 			base_ni->mft_no == FILE_MFT;
+	memalloc_flags = memalloc_nofs_save();
+	if (base_ni->mft_no != FILE_MFT)
+		down_read(&vol->mftbmp_lock);
+	err = ntfs_bitmap_validate_run(vol->mftbmp_ino, mft_no, 1, 1);
+	if (base_ni->mft_no != FILE_MFT)
+		up_read(&vol->mftbmp_lock);
+	memalloc_nofs_restore(memalloc_flags);
+	if (err)
+		goto out_abort;
 
-	old_base_mft_record = ni_mrec->base_mft_record;
+	ni_mrec = map_mft_record(ni);
+	if (IS_ERR(ni_mrec))
+		return -EIO;
+	err = ntfs_mft_record_free_image_validate(mft_no, base_ni, ni_mrec,
+			false);
+	if (err)
+		goto out_unmap_abort;
+	old_mrec = kmemdup(ni_mrec, vol->mft_record_size, GFP_NOFS);
+	if (!old_mrec) {
+		err = -ENOMEM;
+		goto out_unmap_abort;
+	}
+	if (!keep_reserved && vol->journal) {
+		credits = ntfs_mft_record_free_credits(vol);
+		if (credits < 0) {
+			err = credits;
+			goto out_unmap_abort;
+		}
+		log_handle = ntfs_log_begin(vol, credits);
+		if (IS_ERR(log_handle)) {
+			err = PTR_ERR(log_handle);
+			log_handle = NULL;
+			goto out_unmap_abort;
+		}
+	}
+	if (log_handle) {
+		err = ntfs_log_mft_record_deallocate(log_handle, mft_no,
+				old_mrec, &operation_lsn);
+		if (err)
+			goto out_unmap_abort;
+	}
+
 	if (keep_reserved) {
 		/* Restore the special, unnamed form used by reserved records. */
 		ni_mrec->base_mft_record = 0;
@@ -5017,21 +5475,18 @@ int ntfs_mft_record_free(struct ntfs_volume *vol, struct ntfs_inode *ni)
 	}
 
 	/* Increment the sequence number, skipping zero, if it is not zero. */
-	old_seq_no = ni_mrec->sequence_number;
-	seq_no = le16_to_cpu(old_seq_no);
+	seq_no = le16_to_cpu(ni_mrec->sequence_number);
 	if (seq_no == 0xffff)
 		seq_no = 1;
 	else if (seq_no)
 		seq_no++;
 	ni_mrec->sequence_number = cpu_to_le16(seq_no);
+	if (operation_lsn)
+		ni_mrec->lsn = cpu_to_le64(operation_lsn);
 
-	down_read(&NTFS_I(vol->mft_ino)->runlist.lock);
-	err = ntfs_get_block_mft_record(NTFS_I(vol->mft_ino), ni);
-	up_read(&NTFS_I(vol->mft_ino)->runlist.lock);
-	if (err) {
-		unmap_mft_record(ni);
-		return err;
-	}
+	err = ntfs_prepare_mft_record_write(ni);
+	if (err)
+		goto restore_record;
 
 	/*
 	 * Set the ntfs inode dirty and write it out.  We do not need to worry
@@ -5041,10 +5496,11 @@ int ntfs_mft_record_free(struct ntfs_volume *vol, struct ntfs_inode *ni)
 	NInoSetDirty(ni);
 	err = write_mft_record(ni, ni_mrec, 1);
 	if (err)
-		goto sync_rollback;
+		goto restore_record;
 
 	if (keep_reserved) {
 		unmap_mft_record(ni);
+		kfree(old_mrec);
 		return 0;
 	}
 
@@ -5052,40 +5508,69 @@ int ntfs_mft_record_free(struct ntfs_volume *vol, struct ntfs_inode *ni)
 	memalloc_flags = memalloc_nofs_save();
 	if (base_ni->mft_no != FILE_MFT)
 		down_write(&vol->mftbmp_lock);
-	err = ntfs_bitmap_clear_bit(vol->mftbmp_ino, mft_no);
-	if (!err)
-		ntfs_inc_free_mft_records(vol, 1);
-	if (!err && base_ni->mft_no == FILE_MFT &&
-	    mft_no + 1 == vol->mft_record_reserve_pos &&
-	    mft_no < vol->mft_record_reserve_end)
-		vol->mft_record_reserve_pos = mft_no;
+	err = ntfs_bitmap_validate_run(vol->mftbmp_ino, mft_no, 1, 1);
+	if (!err && log_handle)
+		err = ntfs_bitmap_set_bits_in_run_transacted(log_handle,
+				vol->mftbmp_ino, mft_no, 1, 0);
+	else if (!err)
+		err = ntfs_bitmap_clear_bit(vol->mftbmp_ino, mft_no);
 	if (base_ni->mft_no != FILE_MFT)
 		up_write(&vol->mftbmp_lock);
 	memalloc_nofs_restore(memalloc_flags);
 	if (err)
-		goto bitmap_rollback;
+		goto restore_record;
+	bitmap_changed = true;
+
+	if (log_handle) {
+		err = ntfs_log_commit(log_handle);
+		log_handle = NULL;
+		if (err)
+			goto restore_record;
+	}
+	ntfs_inc_free_mft_records(vol, 1);
+	if (base_ni->mft_no == FILE_MFT &&
+	    mft_no + 1 == vol->mft_record_reserve_pos &&
+	    mft_no < vol->mft_record_reserve_end)
+		vol->mft_record_reserve_pos = mft_no;
 	unmap_mft_record(ni);
+	kfree(old_mrec);
 	return 0;
 
-	/* Rollback what we did... */
-bitmap_rollback:
-	memalloc_flags = memalloc_nofs_save();
-	if (base_ni->mft_no != FILE_MFT)
-		down_write(&vol->mftbmp_lock);
-	if (ntfs_bitmap_set_bit(vol->mftbmp_ino, mft_no))
-		ntfs_error(vol->sb, "ntfs_bitmap_set_bit failed in bitmap_rollback\n");
-	if (base_ni->mft_no != FILE_MFT)
-		up_write(&vol->mftbmp_lock);
-	memalloc_nofs_restore(memalloc_flags);
-sync_rollback:
-	ntfs_error(vol->sb,
-		"Eeek! Rollback failed in %s. Leaving inconsistent metadata!\n", __func__);
-	ni_mrec->flags |= MFT_RECORD_IN_USE;
-	ni_mrec->sequence_number = old_seq_no;
-	ni_mrec->base_mft_record = old_base_mft_record;
+	/* Restore home metadata before emitting compensation records. */
+restore_record:
+	if (bitmap_changed) {
+		memalloc_flags = memalloc_nofs_save();
+		if (base_ni->mft_no != FILE_MFT)
+			down_write(&vol->mftbmp_lock);
+		rollback_err = __ntfs_bitmap_set_bits_in_run(vol->mftbmp_ino,
+				mft_no, 1, 1, true);
+		if (base_ni->mft_no != FILE_MFT)
+			up_write(&vol->mftbmp_lock);
+		memalloc_nofs_restore(memalloc_flags);
+	}
+	memcpy(ni_mrec, old_mrec, vol->mft_record_size);
 	NInoSetDirty(ni);
-	write_mft_record(ni, ni_mrec, 0);
+	if (write_mft_record(ni, ni_mrec, 0) && !rollback_err)
+		rollback_err = -EIO;
+	if (rollback_err) {
+		ntfs_error(vol->sb,
+			"Failed to rollback MFT record free (error %i).", rollback_err);
+		NVolSetErrors(vol);
+	}
+out_unmap_abort:
 	unmap_mft_record(ni);
+out_abort:
+	if (log_handle) {
+		int abort_err = ntfs_log_abort(log_handle);
+
+		if (abort_err) {
+			ntfs_error(vol->sb,
+				"Failed to abort MFT record free transaction (error %i).",
+				abort_err);
+			NVolSetErrors(vol);
+		}
+	}
+	kfree(old_mrec);
 	return err;
 }
 

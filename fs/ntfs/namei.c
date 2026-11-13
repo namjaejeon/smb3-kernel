@@ -726,6 +726,7 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 	/* Add FILE_NAME attribute to index. */
 	err = ntfs_index_add_filename(dir_ni, fn, child_mft_ref);
 	if (err) {
+		ni_mrec->link_count = 0;
 		ntfs_debug("Failed to add entry to the index");
 		goto err_out;
 	}
