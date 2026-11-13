@@ -782,7 +782,7 @@ int ntfs_log_datasync_flush(struct ntfs_volume *vol)
 	return blkdev_issue_flush(vol->sb->s_bdev);
 }
 
-static __maybe_unused void ntfs_log_flush_work(struct work_struct *work)
+static void ntfs_log_flush_work(struct work_struct *work)
 {
 	struct ntfs_log *log = container_of(to_delayed_work(work),
 			struct ntfs_log, flush_work);
@@ -804,7 +804,7 @@ static __maybe_unused void ntfs_log_flush_work(struct work_struct *work)
 	mutex_unlock(&log->append_lock);
 }
 
-static __maybe_unused void ntfs_log_deferred_flush_work(struct work_struct *work)
+static void ntfs_log_deferred_flush_work(struct work_struct *work)
 {
 	struct ntfs_log *log = container_of(to_delayed_work(work),
 			struct ntfs_log, deferred_flush_work);
@@ -1317,7 +1317,7 @@ static __maybe_unused void ntfs_log_note_mft_commit(struct ntfs_log *log, u64 mf
 }
 
 /* Publish the MFT records of a committed transaction for fdatasync. */
-static __maybe_unused void ntfs_log_publish_mft_commit(struct ntfs_log_handle *handle)
+static void ntfs_log_publish_mft_commit(struct ntfs_log_handle *handle)
 {
 	struct ntfs_log *log = handle->log;
 	u64 lsn = handle->prev_lsn;
@@ -1940,7 +1940,7 @@ static u32 ntfs_log_spare_credits(const struct ntfs_log_handle *handle)
 		handle->reserved_credits - required : 0;
 }
 
-static __maybe_unused void ntfs_log_independent_reservation(
+static void ntfs_log_independent_reservation(
 		const struct ntfs_log_handle *parent, bool full_reservation,
 		u32 *reserved, u32 *borrowed)
 {
@@ -2054,7 +2054,7 @@ static void ntfs_log_request_checkpoint(struct ntfs_log *log)
  * or dirty page names them.  Start reclaiming once three quarters are in use
  * so that the remaining slots cover transactions already in flight.
  */
-static __maybe_unused bool ntfs_log_open_attr_pressure(struct ntfs_log *log)
+static bool ntfs_log_open_attr_pressure(struct ntfs_log *log)
 {
 	return READ_ONCE(log->open_attr_count) >
 		NTFS_LOG_OPEN_ATTR_SLOTS / 4 * 3;
@@ -2545,7 +2545,7 @@ static int ntfs_log_read_rcrd_page(struct ntfs_log *log, u64 file_off,
  * reuses those slots.  Process the older copy first when both refer to the
  * same page, and never replace a valid ring page with an older image.
  */
-static __maybe_unused int ntfs_log_restore_tail_copies(struct ntfs_log *log)
+static int ntfs_log_restore_tail_copies(struct ntfs_log *log)
 {
 	struct ntfs_record_page_hdr *copy, *ring;
 	unsigned int order[NTFS_LOG_V1_TAIL_COPIES] = { 0, 1 };
@@ -2629,7 +2629,7 @@ out:
  * those chains. Seed the writer from the durable tail record's type instead
  * of treating the restart area's current_lsn as an unconditional client LSN.
  */
-static __maybe_unused int ntfs_log_restore_client_chain(struct ntfs_log *log)
+static int ntfs_log_restore_client_chain(struct ntfs_log *log)
 {
 	struct ntfs_lfs_record_hdr hdr;
 	void *payload = NULL;
@@ -4324,7 +4324,7 @@ out_checkpoint:
 	return err;
 }
 
-static __maybe_unused void ntfs_log_checkpoint_work(struct work_struct *work)
+static void ntfs_log_checkpoint_work(struct work_struct *work)
 {
 	struct ntfs_log *log = container_of(to_delayed_work(work),
 			struct ntfs_log, checkpoint_work);
@@ -4339,7 +4339,7 @@ static __maybe_unused void ntfs_log_checkpoint_work(struct work_struct *work)
 				NTFS_LOG_BACKGROUND_CHECKPOINT_DELAY);
 }
 
-static __maybe_unused void ntfs_log_reclaim_work(struct work_struct *work)
+static void ntfs_log_reclaim_work(struct work_struct *work)
 {
 	struct ntfs_log *log = container_of(to_delayed_work(work),
 			struct ntfs_log, reclaim_work);
@@ -4448,7 +4448,7 @@ static void ntfs_log_promote_deferred(struct ntfs_log *log,
 	}
 }
 
-static __maybe_unused void ntfs_log_deferred_work(struct work_struct *work)
+static void ntfs_log_deferred_work(struct work_struct *work)
 {
 	struct ntfs_log_deferred_queue *queue =
 		container_of(work, struct ntfs_log_deferred_queue, work);
@@ -4504,7 +4504,7 @@ static __maybe_unused void ntfs_log_deferred_work(struct work_struct *work)
 	}
 }
 
-static __maybe_unused int ntfs_log_restore_home_metadata(struct ntfs_log_handle *handle)
+static int ntfs_log_restore_home_metadata(struct ntfs_log_handle *handle)
 {
 	struct ntfs_log_home_undo *entry;
 	int err;
@@ -4517,7 +4517,7 @@ static __maybe_unused int ntfs_log_restore_home_metadata(struct ntfs_log_handle 
 	return 0;
 }
 
-static __maybe_unused int ntfs_log_commit_home_metadata(struct ntfs_log_handle *handle)
+static int ntfs_log_commit_home_metadata(struct ntfs_log_handle *handle)
 {
 	struct ntfs_log_home_undo *entry;
 	int err;
@@ -4532,7 +4532,7 @@ static __maybe_unused int ntfs_log_commit_home_metadata(struct ntfs_log_handle *
 	return 0;
 }
 
-static __maybe_unused int ntfs_log_abort_home_metadata(struct ntfs_log_handle *handle)
+static int ntfs_log_abort_home_metadata(struct ntfs_log_handle *handle)
 {
 	struct ntfs_log_home_undo *entry;
 	int err;
@@ -4562,7 +4562,7 @@ static void ntfs_log_free_handle_entries(struct list_head *home_undo_entries,
 		ntfs_log_free_undo_entry(entry);
 }
 
-static __maybe_unused void ntfs_log_free_handle(struct ntfs_log_handle *handle)
+static void ntfs_log_free_handle(struct ntfs_log_handle *handle)
 {
 	LIST_HEAD(home_undo_entries);
 	LIST_HEAD(undo_entries);
@@ -5135,7 +5135,7 @@ static void ntfs_log_aggregate_reset(struct ntfs_log *log)
 }
 
 /* append_lock must be held. Records stay batch-visible but not handle-owned. */
-static __maybe_unused void ntfs_log_aggregate_release_handle(struct ntfs_log_handle *handle)
+static void ntfs_log_aggregate_release_handle(struct ntfs_log_handle *handle)
 {
 	struct ntfs_log_aggregate_record *record;
 	struct ntfs_log_aggregate_record *next;
@@ -5715,7 +5715,1593 @@ out:
 	return err;
 }
 
+static int ntfs_log_write_marker(struct ntfs_log_handle *handle, u16 marker,
+		bool wait_durable)
+{
+	struct ntfs_log_operation_desc operation = { };
+
+	operation.redo_op = marker;
+	operation.undo_op = Noop;
+	return __ntfs_log_write_operation(handle, &operation,
+			handle->undo_next_lsn, false, wait_durable, NULL);
+}
+
 static int ntfs_log_transaction_id_index(u32 id)
 {
 	return ntfs_log_transaction_slot_index(id);
+}
+
+/* append_lock must be held. */
+static int ntfs_log_alloc_transaction_id(struct ntfs_log *log, u32 *id)
+{
+	const u32 first = sizeof(struct ntfs_log_restart_table);
+	const u32 stride = sizeof(struct ntfs_transaction_entry);
+	struct ntfs_log_handle *handle;
+	u32 candidate;
+	u32 start;
+	bool used;
+
+	if (!id)
+		return -EINVAL;
+	candidate = log->next_transaction_id;
+	if (candidate < first || candidate > U16_MAX - stride ||
+	    (candidate - first) % stride)
+		candidate = first;
+	start = candidate;
+	do {
+		int index = ntfs_log_transaction_id_index(candidate);
+
+		used = index == 0;
+		if (index < 0)
+			return index;
+		if (test_bit(index, log->retired_transaction_ids))
+			used = true;
+		list_for_each_entry(handle, &log->active_handles, active_list) {
+			if (handle->transaction_id == candidate) {
+				used = true;
+				break;
+			}
+		}
+		if (!used) {
+			*id = candidate;
+			candidate += stride;
+			if (candidate > U16_MAX - stride)
+				candidate = first;
+			log->next_transaction_id = candidate;
+			return 0;
+		}
+		candidate += stride;
+		if (candidate > U16_MAX - stride)
+			candidate = first;
+	} while (candidate != start);
+
+	return -ENOSPC;
+}
+
+static int ntfs_log_transaction_reservation(const struct ntfs_log *log,
+					    unsigned int requested,
+					    bool full_reservation,
+					    u32 *operation_credits,
+					    u32 *reserved_credits)
+{
+	u64 data_pages;
+	u64 max_credits;
+	u32 initial_credits;
+
+	if (!log || !operation_credits || !reserved_credits ||
+	    !log->layout.page_size || log->layout.log_size <=
+			log->layout.first_page)
+		return -EINVAL;
+	data_pages = div_u64(log->layout.log_size - log->layout.first_page,
+			     log->layout.page_size);
+	if (data_pages <= NTFS_LOG_EMERGENCY_PAGES + 3)
+		return -E2BIG;
+	/*
+	 * Forward records and their CLRs share at most half of the data ring.
+	 * Keep the other half available for the current tail, checkpoints, and
+	 * transactions that were admitted concurrently.
+	 */
+	max_credits = (data_pages - NTFS_LOG_EMERGENCY_PAGES - 3) / 4;
+	max_credits = min_t(u64, max_credits, (U32_MAX - 2) / 2);
+	if (full_reservation && (!max_credits || requested > max_credits))
+		return -E2BIG;
+	/*
+	 * Keep the physical ceiling independent of the caller's worst-case
+	 * estimate.  Ordinary transactions reserve a small initial budget and
+	 * grow from shared foreground slack as records are appended.  Charging
+	 * every large estimate the ceiling can make even two handles exceed the
+	 * entire ring.  Full reservations still validate and fund their bound.
+	 */
+	*operation_credits = max_credits;
+	if (full_reservation) {
+		initial_credits = max_t(u32, requested, 1);
+	} else {
+		initial_credits = clamp_t(u64, requested, 1,
+				NTFS_LOG_INITIAL_TRANSACTION_CREDITS);
+		initial_credits = min_t(u64, initial_credits, max_credits);
+	}
+	*reserved_credits = initial_credits * 2 + 2;
+	return 0;
+}
+
+int ntfs_log_transaction_credits_limit(struct ntfs_volume *vol)
+{
+	struct ntfs_log *log;
+	u32 credits;
+	u32 reserved;
+	int err;
+
+	if (!vol)
+		return -EINVAL;
+	down_read(&vol->journal_lock);
+	log = vol->journal;
+	if (!log) {
+		err = -EROFS;
+		goto out_journal;
+	}
+	mutex_lock(&log->append_lock);
+	if (NVolShutdown(vol))
+		err = -EIO;
+	else if (!log->running || log->aborted || log->stopping)
+		err = -EROFS;
+	else
+		err = ntfs_log_transaction_reservation(log, 1, true,
+				&credits, &reserved);
+	mutex_unlock(&log->append_lock);
+out_journal:
+	up_read(&vol->journal_lock);
+	if (err)
+		return err;
+	return credits;
+}
+
+static bool ntfs_log_in_workqueue(void)
+{
+	/*
+	 * Begin can run in the writeback that a checkpoint would wait for.
+	 * Defer reclaim rather than checkpoint beneath those caller locks.
+	 * The dedicated reclaim worker starts without such locks. Any nested
+	 * begin in its writeback callbacks must still defer another checkpoint.
+	 * The exact writeback callback is not exported, so use workqueue context
+	 * as the stable boundary here.
+	 */
+	return current_work();
+}
+
+struct ntfs_log *ntfs_log_try_pin_size_update(struct ntfs_volume *vol)
+{
+	struct ntfs_log *log;
+
+	if (!vol || NVolShutdown(vol) || ntfs_log_in_workqueue() ||
+	    !down_read_trylock(&vol->journal_lock))
+		return NULL;
+	log = vol->journal;
+	if (!log || !log->async_commit || READ_ONCE(log->stopping) ||
+	    !READ_ONCE(log->running) || READ_ONCE(log->aborted) ||
+	    (vol->sb->s_flags & (SB_SYNCHRONOUS | SB_DIRSYNC)) ||
+	    !down_read_trylock(&log->admission_lock))
+		goto out_journal;
+	if (!down_read_trylock(&log->transaction_lock))
+		goto out_admission;
+	up_read(&vol->journal_lock);
+	return log;
+
+out_admission:
+	up_read(&log->admission_lock);
+out_journal:
+	up_read(&vol->journal_lock);
+	return NULL;
+}
+
+void ntfs_log_unpin_size_update(struct ntfs_log *log)
+{
+	up_read(&log->transaction_lock);
+	up_read(&log->admission_lock);
+}
+
+enum ntfs_log_begin_flags {
+	NTFS_LOG_BEGIN_NOWAIT = 1U << 0,
+	NTFS_LOG_BEGIN_MOUNT_LOCKED = 1U << 1,
+	NTFS_LOG_BEGIN_BOUNDED = 1U << 2,
+};
+
+static struct ntfs_log_handle *__ntfs_log_begin(struct ntfs_volume *vol,
+		unsigned int credits, bool writeback, bool full_reservation,
+		unsigned int flags, unsigned long caller_ip,
+		struct ntfs_log_handle *parent,
+		struct ntfs_log **deferred_log)
+{
+	struct ntfs_log_handle *handle;
+	struct ntfs_log *log;
+	bool nowait = flags & NTFS_LOG_BEGIN_NOWAIT;
+	bool mount_locked = flags & NTFS_LOG_BEGIN_MOUNT_LOCKED;
+	bool bounded = flags & NTFS_LOG_BEGIN_BOUNDED;
+	u64 ignored_lsn;
+	u64 ignored_next;
+	u64 reclaim_oldest_lsn = 0;
+	u64 reclaim_home_generation = 0;
+	u64 reclaim_id_lsn = 0;
+	u32 borrowed = 0;
+	u32 growth_headroom = 0;
+	u32 required_pages;
+	u32 reserved = 0;
+	bool reclaimed = false;
+	bool id_retried = false;
+	unsigned int attr_reclaims = 0;
+	bool reuse_growth;
+	int err;
+
+	if (deferred_log)
+		*deferred_log = NULL;
+	if (!vol)
+		return ERR_PTR(-EROFS);
+	if (bounded && (!full_reservation || parent || writeback || !credits))
+		return ERR_PTR(-EINVAL);
+	if (NVolShutdown(vol))
+		return ERR_PTR(-EIO);
+	if (mount_locked)
+		lockdep_assert_held_write(&vol->sb->s_umount);
+	if (parent && (!parent->active || !parent->log ||
+	    parent->log->vol != vol || parent->owner != current ||
+	    parent->committed || parent->aborted))
+		return ERR_PTR(-EPERM);
+
+	handle = kzalloc(sizeof(*handle), GFP_NOFS);
+	if (!handle)
+		return ERR_PTR(-ENOMEM);
+	INIT_LIST_HEAD(&handle->undo_entries);
+	INIT_LIST_HEAD(&handle->home_undo_entries);
+	INIT_LIST_HEAD(&handle->revoke_entries);
+	INIT_LIST_HEAD(&handle->aggregate_records);
+	INIT_LIST_HEAD(&handle->active_list);
+	handle->owner = current;
+	handle->parent = parent;
+	handle->caller_ip = caller_ip;
+	handle->independent = parent != NULL;
+	handle->bounded_credits = bounded ? credits : 0;
+	handle->writeback = writeback || (parent && parent->writeback);
+	handle->nowait = nowait || (parent && parent->nowait);
+	handle->force_durable_commit = parent != NULL;
+
+retry:
+	reuse_growth = false;
+	if (parent) {
+		log = parent->log;
+	} else {
+		if (nowait) {
+			if (!down_read_trylock(&vol->journal_lock)) {
+				err = -EBUSY;
+				goto out_free;
+			}
+		} else {
+			down_read(&vol->journal_lock);
+		}
+		log = vol->journal;
+	}
+	if (!log) {
+		err = -EROFS;
+		goto out_journal;
+	}
+	handle->log = log;
+	if (!parent && !writeback && !ntfs_log_in_workqueue()) {
+		if (nowait) {
+			if (!down_read_trylock(&log->admission_lock)) {
+				err = -EBUSY;
+				goto out_journal;
+			}
+		} else {
+			down_read(&log->admission_lock);
+		}
+		handle->admitted = true;
+	}
+	if (!parent) {
+		if (nowait) {
+			if (!down_read_trylock(&log->transaction_lock)) {
+				err = -EBUSY;
+				goto out_admission;
+			}
+		} else {
+			down_read(&log->transaction_lock);
+		}
+	}
+	mutex_lock(&log->append_lock);
+	if (NVolShutdown(vol)) {
+		err = -EIO;
+		goto out_unlock;
+	}
+	if (!log->running || log->aborted ||
+	    (log->stopping && !parent && !(writeback &&
+			READ_ONCE(log->checkpoint_collecting)))) {
+		err = -EROFS;
+		goto out_unlock;
+	}
+	/*
+	 * Blocking producers here quiesces the volume, so the checkpoint can
+	 * find home clean and release the open-attribute table.  Bound the
+	 * retries so a stalled checkpoint falls back to the remaining slots.
+	 */
+	if (!parent && ntfs_log_open_attr_pressure(log)) {
+		if (writeback || nowait || ntfs_log_in_workqueue()) {
+			ntfs_log_request_checkpoint(log);
+		} else if (attr_reclaims < 8) {
+			attr_reclaims++;
+			mutex_unlock(&log->append_lock);
+			up_read(&log->transaction_lock);
+			if (handle->admitted) {
+				up_read(&log->admission_lock);
+				handle->admitted = false;
+			}
+			up_read(&vol->journal_lock);
+			if (!mount_locked)
+				down_read(&vol->sb->s_umount);
+			err = ntfs_log_checkpoint_reason(vol, false,
+							 NTFS_LOG_RECORDING_SPACE_CHECKPOINT,
+							 NULL);
+			if (!mount_locked)
+				up_read(&vol->sb->s_umount);
+			if (!err)
+				goto retry;
+			goto out_free;
+		}
+	}
+	err = ntfs_log_transaction_reservation(log, credits,
+					       full_reservation,
+					       &handle->operation_credits,
+					       &reserved);
+	if (err) {
+		ntfs_error(vol->sb,
+			"Journal transaction reservation failed (requested %u, log size %llu, page size %u, error %d).",
+			credits, (unsigned long long)log->layout.log_size,
+			log->layout.page_size, err);
+		goto out_unlock;
+	}
+	if (parent)
+		ntfs_log_independent_reservation(parent, full_reservation,
+				&reserved, &borrowed);
+	handle->reserved_credits = reserved;
+	growth_headroom = handle->writeback ? 0 : handle->operation_credits;
+	if (parent)
+		growth_headroom = ntfs_log_growth_headroom(handle, reserved - borrowed);
+	else if (full_reservation) {
+		struct ntfs_log_handle *active;
+		bool growing = false;
+
+		/* Strict bounds are funded separately, not from shared growth. */
+		list_for_each_entry(active, &log->active_handles, active_list) {
+			if (!bounded || !active->bounded_credits) {
+				growing = true;
+				break;
+			}
+		}
+		growth_headroom = growing ?
+			ntfs_log_growth_headroom(handle, 0) : 0;
+	}
+	err = ntfs_log_reservation_pages(log->reserved_pages, reserved - borrowed,
+			handle->operation_credits, handle->writeback,
+			growth_headroom, &required_pages);
+	if (err) {
+		ntfs_error(vol->sb,
+			"Journal transaction reservation overflow (requested %u, operation credits %u, reserved credits %u, log reserved pages %u).",
+			credits, handle->operation_credits, reserved,
+			log->reserved_pages);
+		goto out_unlock;
+	}
+	err = reserved == borrowed ? 0 :
+		ntfs_log_reserve_pages(log, required_pages, &ignored_lsn,
+				&ignored_next);
+	if (err == -ENOSPC &&
+	    (parent || writeback || nowait || ntfs_log_in_workqueue())) {
+		ntfs_log_request_checkpoint(log);
+		err = -EAGAIN;
+		goto out_unlock;
+	}
+	/*
+	 * A checkpoint can retain dirty history when concurrent writes changed
+	 * the home generation during collection.  One successful checkpoint
+	 * therefore need not have reclaimed enough space for this reservation.
+	 * Keep collecting while home writeback or the recovery tail advances.
+	 * Stop if a successful checkpoint made no progress at either boundary.
+	 */
+	if (err == -ENOSPC && (!reclaimed ||
+	    reclaim_oldest_lsn != log->oldest_lsn ||
+	    reclaim_home_generation != atomic64_read(&log->home_generation))) {
+		reclaimed = true;
+		reclaim_oldest_lsn = log->oldest_lsn;
+		reclaim_home_generation = atomic64_read(&log->home_generation);
+		mutex_unlock(&log->append_lock);
+		up_read(&log->transaction_lock);
+		if (handle->admitted) {
+			up_read(&log->admission_lock);
+			handle->admitted = false;
+		}
+		up_read(&vol->journal_lock);
+		if (!mount_locked)
+			down_read(&vol->sb->s_umount);
+		err = ntfs_log_checkpoint_reason(vol, false,
+				NTFS_LOG_RECORDING_SPACE_CHECKPOINT, NULL);
+		if (!mount_locked)
+			up_read(&vol->sb->s_umount);
+		if (!err)
+			goto retry;
+		goto out_free;
+	}
+	/*
+	 * If reclamation stalled, charge the initial reservation against any
+	 * existing growth headroom rather than requiring a full refill.  Keep
+	 * the remaining pool and checkpoint headroom protected for other handles.
+	 */
+	if (err == -ENOSPC && reclaimed && !full_reservation) {
+		growth_headroom = ntfs_log_growth_headroom(handle, reserved);
+		err = ntfs_log_reservation_pages(log->reserved_pages, reserved,
+				handle->operation_credits, false, growth_headroom,
+				&required_pages);
+		if (!err)
+			err = ntfs_log_reserve_pages(log, required_pages,
+					&ignored_lsn, &ignored_next);
+		if (!err)
+			reuse_growth = true;
+	}
+	if (err)
+		if (err != -EAGAIN)
+			ntfs_error(vol->sb,
+				"Journal transaction page reservation failed (requested %u, operation credits %u, reserved credits %u, checkpoint headroom %u, growth headroom %u, growth credits %u, required pages %u, log reserved pages %u, head LSN 0x%llx, oldest LSN 0x%llx, error %d).",
+				credits, handle->operation_credits, reserved,
+				handle->writeback ? 0 : handle->operation_credits,
+				growth_headroom, log->growth_credits,
+				required_pages, log->reserved_pages,
+				(unsigned long long)log->head_lsn,
+				(unsigned long long)log->oldest_lsn, err);
+	if (err)
+		goto out_unlock;
+	err = ntfs_log_alloc_transaction_id(log, &handle->transaction_id);
+	if (err == -ENOSPC && nowait) {
+		if (log->pending_lsn)
+			mod_delayed_work(system_long_wq, &log->flush_work, 0);
+		err = -EAGAIN;
+		goto out_unlock;
+	}
+	/* Concurrent producers may consume the slots released by our flush. */
+	if (err == -ENOSPC && (!id_retried ||
+	    reclaim_id_lsn != READ_ONCE(log->durable_lsn)) &&
+	    (log->pending_lsn || log->flush_inflight)) {
+		id_retried = true;
+		reclaim_id_lsn = READ_ONCE(log->durable_lsn);
+		if (parent) {
+			u64 flush_lsn = log->last_client_lsn;
+
+			mutex_unlock(&log->append_lock);
+			err = ntfs_log_flush_group(log, flush_lsn, false, NULL);
+			if (!err)
+				goto retry;
+			goto out_free;
+		}
+		if (writeback || nowait || ntfs_log_in_workqueue()) {
+			if (log->pending_lsn)
+				mod_delayed_work(system_long_wq,
+						&log->flush_work, 0);
+			err = -EAGAIN;
+			goto out_unlock;
+		}
+		mutex_unlock(&log->append_lock);
+		up_read(&log->transaction_lock);
+		if (handle->admitted) {
+			up_read(&log->admission_lock);
+			handle->admitted = false;
+		}
+		up_read(&vol->journal_lock);
+		ntfs_log_recording_account(NTFS_LOG_RECORDING_ID_PRESSURE_FLUSH, 1);
+		err = ntfs_log_flush(vol);
+		if (!err)
+			goto retry;
+		ntfs_error(vol->sb,
+			"Journal flush after transaction ID exhaustion failed (error %d).",
+			err);
+		goto out_free;
+	}
+	if (err) {
+		ntfs_error(vol->sb,
+			"Journal transaction ID allocation failed (requested %u, pending LSN 0x%llx, flush in flight %u, retired IDs %u, error %d).",
+			credits, (unsigned long long)log->pending_lsn,
+			log->flush_inflight,
+			bitmap_weight(log->retired_transaction_ids,
+					NTFS_LOG_TRANSACTION_SLOT_COUNT), err);
+		goto out_unlock;
+	}
+
+	/* All outstanding reservations were included when funding this pool. */
+	if (!parent && !handle->writeback && !full_reservation && !reuse_growth)
+		log->growth_credits = 0;
+	else if (!reuse_growth && list_empty(&log->active_handles))
+		log->growth_credits = handle->operation_credits;
+	if (borrowed)
+		parent->reserved_credits -= borrowed;
+	if (parent || handle->writeback || reuse_growth)
+		ntfs_log_charge_growth(handle, reserved - borrowed);
+	log->reserved_pages += reserved - borrowed;
+	handle->active = true;
+	list_add_tail(&handle->active_list, &log->active_handles);
+	mutex_unlock(&log->append_lock);
+	if (!parent)
+		up_read(&vol->journal_lock);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_BEGIN, 1);
+	return handle;
+
+out_unlock:
+	mutex_unlock(&log->append_lock);
+	if (!parent) {
+		if (writeback && err == -EAGAIN && deferred_log)
+			*deferred_log = log;
+		else
+			up_read(&log->transaction_lock);
+	}
+out_admission:
+	if (handle->admitted)
+		up_read(&log->admission_lock);
+out_journal:
+	if (!parent)
+		up_read(&vol->journal_lock);
+out_free:
+	ntfs_log_free_handle(handle);
+	if (nowait && (err == -EAGAIN || err == -EBUSY))
+		ntfs_log_recording_account(NTFS_LOG_RECORDING_LOCKED_BEGIN_DEFER, 1);
+	return ERR_PTR(err);
+}
+
+struct ntfs_log_handle *ntfs_log_begin(struct ntfs_volume *vol,
+		unsigned int credits)
+{
+	struct ntfs_log_handle *handle;
+	u64 started = ntfs_log_task_cpu_time();
+
+	handle = __ntfs_log_begin(vol, credits, false, false, 0, _RET_IP_, NULL, NULL);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_TRANSACTION_BEGIN_CPU_NS,
+			ntfs_log_task_cpu_time() - started);
+	return handle;
+}
+
+struct ntfs_log_handle *ntfs_log_begin_locked(struct ntfs_volume *vol,
+		unsigned int credits)
+{
+	struct ntfs_log_handle *handle;
+	u64 started = ntfs_log_task_cpu_time();
+
+	handle = __ntfs_log_begin(vol, credits, false, false,
+				  NTFS_LOG_BEGIN_NOWAIT, _RET_IP_, NULL, NULL);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_TRANSACTION_BEGIN_CPU_NS,
+			ntfs_log_task_cpu_time() - started);
+	return handle;
+}
+
+struct ntfs_log_handle *ntfs_log_begin_full_reservation(
+		struct ntfs_volume *vol, unsigned int credits)
+{
+	struct ntfs_log_handle *handle;
+	u64 started = ntfs_log_task_cpu_time();
+
+	handle = __ntfs_log_begin(vol, credits, false, true, 0, _RET_IP_, NULL, NULL);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_TRANSACTION_BEGIN_CPU_NS,
+			ntfs_log_task_cpu_time() - started);
+	return handle;
+}
+
+struct ntfs_log_handle *ntfs_log_begin_bounded(struct ntfs_volume *vol,
+		unsigned int credits)
+{
+	struct ntfs_log_handle *handle;
+	u64 started = ntfs_log_task_cpu_time();
+
+	handle = __ntfs_log_begin(vol, credits, false, true,
+				  NTFS_LOG_BEGIN_BOUNDED, _RET_IP_, NULL, NULL);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_TRANSACTION_BEGIN_CPU_NS,
+			ntfs_log_task_cpu_time() - started);
+	return handle;
+}
+
+struct ntfs_log_handle *ntfs_log_begin_mount_full(struct ntfs_volume *vol,
+						  unsigned int credits)
+{
+	struct ntfs_log_handle *handle;
+	u64 started = ntfs_log_task_cpu_time();
+
+	handle = __ntfs_log_begin(vol, credits, false, true,
+				  NTFS_LOG_BEGIN_MOUNT_LOCKED, _RET_IP_, NULL, NULL);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_TRANSACTION_BEGIN_CPU_NS,
+				   ntfs_log_task_cpu_time() - started);
+	return handle;
+}
+
+static struct ntfs_log_handle *ntfs_log_begin_independent_common(
+		struct ntfs_log_handle *parent, unsigned int credits,
+		bool full_reservation)
+{
+	struct ntfs_log_handle *handle;
+	u64 started = ntfs_log_task_cpu_time();
+
+	if (!parent || !parent->log)
+		return ERR_PTR(-EINVAL);
+	handle = __ntfs_log_begin(parent->log->vol, credits, false,
+			full_reservation,
+			parent->nowait ? NTFS_LOG_BEGIN_NOWAIT : 0,
+			_RET_IP_, parent, NULL);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_TRANSACTION_BEGIN_CPU_NS,
+			ntfs_log_task_cpu_time() - started);
+	return handle;
+}
+
+struct ntfs_log_handle *ntfs_log_begin_independent(
+		struct ntfs_log_handle *parent, unsigned int credits)
+{
+	return ntfs_log_begin_independent_common(parent, credits, false);
+}
+
+struct ntfs_log_handle *ntfs_log_begin_independent_full(
+		struct ntfs_log_handle *parent, unsigned int credits)
+{
+	return ntfs_log_begin_independent_common(parent, credits, true);
+}
+
+struct ntfs_log_handle *ntfs_log_begin_independent_writeback(
+		struct ntfs_log_handle *parent, unsigned int credits)
+{
+	struct ntfs_log_handle *handle;
+	u64 started = ntfs_log_task_cpu_time();
+
+	if (!parent || !parent->log || !parent->writeback || parent->prev_lsn ||
+	    !list_empty(&parent->undo_entries) ||
+	    !list_empty(&parent->home_undo_entries))
+		return ERR_PTR(-EINVAL);
+	handle = __ntfs_log_begin(parent->log->vol, credits, false, false,
+			parent->nowait ? NTFS_LOG_BEGIN_NOWAIT : 0,
+			_RET_IP_, parent, NULL);
+	if (!IS_ERR(handle))
+		handle->force_durable_commit = false;
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_TRANSACTION_BEGIN_CPU_NS,
+			ntfs_log_task_cpu_time() - started);
+	return handle;
+}
+
+static struct ntfs_log_handle *ntfs_log_begin_writeback_pinned(
+		struct ntfs_volume *vol, unsigned int credits,
+		unsigned long caller_ip, struct ntfs_log **deferred_log)
+{
+	struct ntfs_log_handle *handle;
+	u64 started = ntfs_log_task_cpu_time();
+
+	handle = __ntfs_log_begin(vol, credits, true, false, 0, caller_ip, NULL, deferred_log);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_TRANSACTION_BEGIN_CPU_NS,
+			ntfs_log_task_cpu_time() - started);
+	return handle;
+}
+
+/* Writeback must progress while a checkpoint quiesces producers. */
+struct ntfs_log_handle *ntfs_log_begin_writeback(struct ntfs_volume *vol,
+		unsigned int credits)
+{
+	return ntfs_log_begin_writeback_pinned(vol, credits, _RET_IP_, NULL);
+}
+
+struct ntfs_log_handle *ntfs_log_begin_inode_writeback(struct ntfs_volume *vol,
+		unsigned int credits, struct ntfs_log **deferred_log)
+{
+	return ntfs_log_begin_writeback_pinned(vol, credits, _RET_IP_, deferred_log);
+}
+
+static struct ntfs_log_open_attr *ntfs_log_find_open_attr(struct ntfs_log *log,
+		u64 mref, u32 type, u32 bytes_per_index, const __le16 *name,
+		u8 name_len, bool is_dirty_pages)
+{
+	struct ntfs_log_open_attr *entry;
+
+	hash_for_each_possible(log->open_attr_hash, entry, hash_node,
+			ntfs_log_open_attr_key(mref, type)) {
+		if (entry->mref == mref && entry->type == type &&
+		    entry->bytes_per_index == bytes_per_index &&
+		    entry->name_len == name_len &&
+		    entry->is_dirty_pages == is_dirty_pages &&
+		    (!name_len || !memcmp(entry->name, name,
+				name_len * sizeof(*name))))
+			return entry;
+	}
+	return NULL;
+}
+
+int ntfs_log_open_attribute(struct ntfs_log_handle *handle, u64 mref,
+		u32 type, u32 bytes_per_index, const __le16 *name, u8 name_len,
+		bool is_dirty_pages, u16 *target_attr)
+{
+	struct ntfs_log_operation_desc operation = { };
+	struct ntfs_open_attr_entry_disk disk = { };
+	struct ntfs_log_open_attr *entry;
+	struct ntfs_log *log;
+	size_t size;
+	u64 open_record_lsn;
+	unsigned long index;
+	u16 slot;
+	int err;
+
+	if (!handle || !handle->log || !target_attr || (name_len && !name))
+		return -EINVAL;
+	log = handle->log;
+	if (!handle->active || current != handle->owner)
+		return -EPERM;
+
+	mutex_lock(&log->open_attr_lock);
+	entry = ntfs_log_find_open_attr(log, mref, type, bytes_per_index,
+			name, name_len, is_dirty_pages);
+	if (entry) {
+		*target_attr = entry->slot;
+		err = 0;
+		goto out_unlock;
+	}
+
+	/* Released slots are reused; the restart table keeps them as holes. */
+	index = find_first_zero_bit(log->open_attr_slot_map,
+			NTFS_LOG_OPEN_ATTR_SLOTS);
+	if (index >= NTFS_LOG_OPEN_ATTR_SLOTS) {
+		if (log->vol && log->vol->sb)
+			ntfs_error(log->vol->sb, "Journal open attribute table exhausted.");
+		err = -ENOSPC;
+		goto out_unlock;
+	}
+	size = struct_size(entry, name, name_len);
+	entry = kzalloc(size, GFP_NOFS);
+	if (!entry) {
+		err = -ENOMEM;
+		goto out_unlock;
+	}
+	entry->mref = mref;
+	entry->type = type;
+	slot = ntfs_log_open_attr_slot(index);
+	entry->bytes_per_index = bytes_per_index;
+	entry->slot = slot;
+	entry->name_len = name_len;
+	entry->is_dirty_pages = is_dirty_pages;
+	if (name_len)
+		memcpy(entry->name, name, name_len * sizeof(*name));
+
+	disk.next = RESTART_ENTRY_ALLOCATED_LE;
+	disk.bytes_per_index = cpu_to_le32(bytes_per_index);
+	disk.type = cpu_to_le32(type);
+	disk.is_dirty_pages = is_dirty_pages;
+	disk.is_attr_name = !!name_len;
+	disk.name_len = name_len;
+	disk.mref = cpu_to_le64(mref);
+	operation.redo_op = OpenNonresidentAttribute;
+	operation.undo_op = Noop;
+	operation.target_attr = slot;
+	operation.undo_data = name;
+	operation.undo_len = name_len * sizeof(*name);
+	operation.redo_data = &disk;
+	operation.redo_len = sizeof(disk);
+	err = ntfs_log_write_operation(handle, &operation, &open_record_lsn);
+	if (err) {
+		kfree(entry);
+		goto out_unlock;
+	}
+
+	INIT_LIST_HEAD(&entry->list);
+	entry->open_record_lsn = open_record_lsn;
+	entry->last_lsn = open_record_lsn;
+	/* Writeback deferral hooks look entries up under append_lock only. */
+	mutex_lock(&log->append_lock);
+	list_add_tail(&entry->list, &log->open_attrs);
+	hash_add(log->open_attr_hash, &entry->hash_node,
+			ntfs_log_open_attr_key(mref, type));
+	log->open_attr_slots[index] = entry;
+	set_bit(index, log->open_attr_slot_map);
+	log->open_attr_count++;
+	if (slot >= log->next_open_attr_slot)
+		log->next_open_attr_slot = slot +
+				sizeof(struct ntfs_open_attr_entry_disk);
+	mutex_unlock(&log->append_lock);
+	*target_attr = slot;
+out_unlock:
+	mutex_unlock(&log->open_attr_lock);
+	return err;
+}
+
+static int ntfs_log_finish_transaction(struct ntfs_log_handle *handle,
+		int result)
+{
+	struct ntfs_log_home_undo *home_entry;
+	struct ntfs_log *log = handle->log;
+	LIST_HEAD(home_undo_entries);
+	LIST_HEAD(undo_entries);
+	bool has_home_undo;
+	u32 remaining;
+
+	mutex_lock(&log->append_lock);
+	ntfs_log_aggregate_release_handle(handle);
+	if (WARN_ON_ONCE(handle->used_credits > handle->reserved_credits))
+		remaining = 0;
+	else
+		remaining = handle->reserved_credits - handle->used_credits;
+	if (handle->parent)
+		handle->parent->reserved_credits += remaining;
+	else if (WARN_ON_ONCE(log->reserved_pages < remaining))
+		log->reserved_pages = 0;
+	else
+		log->reserved_pages -= remaining;
+	if (!WARN_ON_ONCE(!handle->active)) {
+		list_del_init(&handle->active_list);
+		handle->active = false;
+	}
+	if (handle->committed)
+		ntfs_log_publish_mft_commit(handle);
+	while (!list_empty(&handle->revoke_entries)) {
+		home_entry = list_first_entry(&handle->revoke_entries,
+				struct ntfs_log_home_undo, revoke_list);
+		list_del_init(&home_entry->revoke_list);
+	}
+	has_home_undo = !list_empty(&handle->home_undo_entries);
+	list_for_each_entry(home_entry, &handle->home_undo_entries, list)
+		ntfs_log_unreserve_deferred(log, home_entry);
+	/* Release callbacks run after append_lock is dropped. */
+	list_splice_init(&handle->home_undo_entries, &home_undo_entries);
+	list_splice_init(&handle->undo_entries, &undo_entries);
+	mutex_unlock(&log->append_lock);
+	if (handle->prev_lsn || has_home_undo)
+		atomic64_inc(&log->home_generation);
+	if (!handle->independent)
+		up_read(&log->transaction_lock);
+	if (handle->admitted)
+		up_read(&log->admission_lock);
+	ntfs_log_free_handle_entries(&home_undo_entries, &undo_entries);
+	kfree(handle);
+	return result;
+}
+
+static int __ntfs_log_commit(struct ntfs_log_handle *handle)
+{
+	struct ntfs_log_home_undo *entry;
+	bool has_revokes;
+	bool wait_durable;
+	int err;
+	int restore_err;
+
+	if (!handle || !handle->log || current != handle->owner ||
+	    !handle->active)
+		return -EPERM;
+	if (handle->log->aborted) {
+		restore_err = ntfs_log_restore_home_metadata(handle);
+		return ntfs_log_finish_transaction(handle,
+				restore_err ? restore_err : -EROFS);
+	}
+
+	/* Inode writeback often finds that timestamps have not changed. */
+	if (!handle->prev_lsn && list_empty(&handle->home_undo_entries)) {
+		ntfs_log_recording_account(NTFS_LOG_RECORDING_EMPTY_COMMIT, 1);
+		ntfs_log_recording_account(NTFS_LOG_RECORDING_COMMIT, 1);
+		return ntfs_log_finish_transaction(handle, 0);
+	}
+
+	wait_durable = handle->force_durable_commit ||
+		!handle->log->async_commit ||
+		(handle->log->vol->sb->s_flags & (SB_SYNCHRONOUS | SB_DIRSYNC));
+	handle->queue_deferred_free = !wait_durable && handle->has_deferred_free;
+	has_revokes = !list_empty(&handle->revoke_entries);
+	/*
+	 * Forget only retires the transaction-table entry.  Redo of the
+	 * committed pages is still driven by the dirty page table, which keeps
+	 * their oldest LSN until a home checkpoint, so the ID can be reused once
+	 * the Forget record is durable.
+	 */
+	/* A batch cannot expose Commit without its cluster revocations. */
+	if (has_revokes)
+		mutex_lock(&handle->log->flush_lock);
+	err = ntfs_log_write_marker(handle, CommitTransaction, false);
+	if (!err)
+		list_for_each_entry(entry, &handle->revoke_entries, revoke_list) {
+			err = entry->revoke(handle, entry->data);
+			if (err)
+				break;
+		}
+	if (has_revokes) {
+		/* Deferred workers may release these entries after the flush. */
+		while (!list_empty(&handle->revoke_entries)) {
+			entry = list_first_entry(&handle->revoke_entries,
+					struct ntfs_log_home_undo, revoke_list);
+			list_del_init(&entry->revoke_list);
+		}
+		mutex_unlock(&handle->log->flush_lock);
+	}
+	if (!err)
+		err = ntfs_log_write_marker(handle, ForgetTransaction, wait_durable);
+	if (err) {
+		ntfs_error(handle->log->vol->sb,
+			"Journal commit failed (transaction %u, first LSN 0x%llx, last LSN 0x%llx, error %d).",
+			handle->transaction_id,
+			(unsigned long long)handle->first_lsn,
+			(unsigned long long)handle->prev_lsn, err);
+		ntfs_log_abort_writer(handle->log, err);
+		restore_err = ntfs_log_restore_home_metadata(handle);
+		return ntfs_log_finish_transaction(handle,
+				restore_err ? restore_err : err);
+	}
+	handle->committed = true;
+	err = ntfs_log_commit_home_metadata(handle);
+	if (err) {
+		ntfs_error(handle->log->vol->sb,
+			"Committed transaction %u failed to apply home metadata (error %d).",
+			handle->transaction_id, err);
+		ntfs_log_abort_writer(handle->log, err);
+		return ntfs_log_finish_transaction(handle, err);
+	}
+	if (!wait_durable) {
+		mutex_lock(&handle->log->append_lock);
+		if (!handle->log->stopping) {
+			if (handle->queue_deferred_free)
+				queue_delayed_work(system_long_wq,
+					&handle->log->deferred_flush_work,
+					msecs_to_jiffies(NTFS_LOG_DEFERRED_FLUSH_MS));
+			else
+				queue_delayed_work(system_long_wq,
+					&handle->log->flush_work,
+					handle->log->commit_interval);
+		}
+		mutex_unlock(&handle->log->append_lock);
+	}
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_COMMIT, 1);
+	return ntfs_log_finish_transaction(handle, 0);
+}
+
+int ntfs_log_commit(struct ntfs_log_handle *handle)
+{
+	u64 started = ntfs_log_task_cpu_time();
+	int err;
+
+	err = __ntfs_log_commit(handle);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_TRANSACTION_COMMIT_CPU_NS,
+			ntfs_log_task_cpu_time() - started);
+	return err;
+}
+
+static void ntfs_log_init_compensation(
+		struct ntfs_log_operation_desc *clr,
+		const struct ntfs_log_operation_desc *operation)
+{
+	u16 redo_len = operation->redo_len;
+
+	*clr = *operation;
+	clr->redo_op = operation->undo_op;
+	clr->undo_op = CompensationLogRecord;
+	clr->redo_data = operation->undo_data;
+	clr->redo_len = operation->undo_len;
+	clr->undo_data = NULL;
+	clr->undo_len = clr->redo_op == UpdateResidentValue ? redo_len : 0;
+}
+
+int ntfs_log_abort(struct ntfs_log_handle *handle)
+{
+	struct ntfs_log_undo_entry *entry;
+	struct ntfs_log_operation_desc clr;
+	struct ntfs_log_packed_append packed = { };
+	u64 packed_source_page = 0;
+	u32 packed_group = 0;
+	int err = 0;
+
+	if (!handle || !handle->log || current != handle->owner ||
+	    !handle->active)
+		return -EPERM;
+	/* Resident-to-nonresident preflight often abandons an untouched handle. */
+	if (!handle->prev_lsn && list_empty(&handle->home_undo_entries)) {
+		if (handle->log->aborted)
+			return ntfs_log_finish_transaction(handle, -EROFS);
+		ntfs_log_recording_account(NTFS_LOG_RECORDING_ABORT, 1);
+		return ntfs_log_finish_transaction(handle, 0);
+	}
+	if (!handle->log->aborted && handle->prev_lsn) {
+		err = ntfs_log_wait_lsn_pinned(handle->log,
+				handle->prev_lsn);
+		if (err)
+			ntfs_log_abort_writer(handle->log, err);
+	}
+	err = ntfs_log_restore_home_metadata(handle);
+	if (err) {
+		ntfs_log_abort_writer(handle->log, err);
+		return ntfs_log_finish_transaction(handle, err);
+	}
+	if (handle->log->aborted)
+		return ntfs_log_finish_transaction(handle, -EROFS);
+
+	list_for_each_entry_reverse(entry, &handle->undo_entries, list) {
+		if (entry->packed_group != packed_group) {
+			if (packed_group) {
+				handle->packed = NULL;
+				mutex_unlock(&handle->log->append_lock);
+			}
+			packed_group = entry->packed_group;
+			if (packed_group) {
+				packed = (struct ntfs_log_packed_append) {
+					.group = packed_group,
+				};
+				mutex_lock(&handle->log->append_lock);
+				handle->packed = &packed;
+				packed_source_page = entry->packed_page_off;
+			}
+		} else if (packed_group &&
+			   packed_source_page != entry->packed_page_off) {
+			/* Each original page's smaller CLRs fit on a fresh page. */
+			err = ntfs_log_seal_pending_page(handle->log);
+			if (err)
+				break;
+			packed.started = false;
+			packed_source_page = entry->packed_page_off;
+		}
+		ntfs_log_init_compensation(&clr, &entry->operation);
+		err = __ntfs_log_write_operation(handle, &clr,
+				entry->undo_next_lsn, false, false, NULL);
+		if (err)
+			break;
+	}
+	if (packed_group) {
+		handle->packed = NULL;
+		mutex_unlock(&handle->log->append_lock);
+	}
+	if (err) {
+		ntfs_log_abort_writer(handle->log, err);
+		return ntfs_log_finish_transaction(handle, err);
+	}
+
+	err = ntfs_log_write_marker(handle, ForgetTransaction, true);
+	if (err)
+		ntfs_log_abort_writer(handle->log, err);
+	if (!err) {
+		handle->aborted = true;
+		ntfs_log_recording_account(NTFS_LOG_RECORDING_ABORT, 1);
+		err = ntfs_log_abort_home_metadata(handle);
+		if (err) {
+			ntfs_error(handle->log->vol->sb,
+				   "Failed to apply aborted transaction home metadata (transaction %u, error %d).",
+				   handle->transaction_id, err);
+			ntfs_log_abort_writer(handle->log, err);
+		}
+	}
+	return ntfs_log_finish_transaction(handle, err);
+}
+
+/* Quick formats leave old record LSNs behind in unallocated clusters. */
+static u64 ntfs_log_fresh_lsn(const struct ntfs_logfile_layout *layout)
+{
+	/* Match LFS initialization: leave the first two sequence values unused. */
+	u64 seq = 2;
+
+	return ntfs_byte_off_to_lsn(layout,
+			layout->first_page + layout->data_off, seq);
+}
+
+static int ntfs_log_layout_from_restart(struct ntfs_volume *vol,
+		const struct restart_page_header *rp, struct ntfs_log *log)
+{
+	const struct log_client_record *clients;
+	const struct log_client_record *client;
+	const struct restart_area *ra;
+	struct ntfs_logfile_layout *layout = &log->layout;
+	u64 current_lsn;
+	u64 current_off;
+	u64 next_off;
+	u64 seq;
+	u16 client_idx;
+	int err;
+
+	if (!ntfs_is_rstr_record(rp->magic) ||
+	    le16_to_cpu(rp->major_ver) != NTFS_LOG_V1_MAJOR ||
+	    le16_to_cpu(rp->minor_ver) != NTFS_LOG_V1_MINOR)
+		return -EOPNOTSUPP;
+
+	ra = (const struct restart_area *)((const u8 *)rp +
+			le16_to_cpu(rp->restart_area_offset));
+	memset(layout, 0, sizeof(*layout));
+	layout->system_page_size = le32_to_cpu(rp->system_page_size);
+	layout->page_size = le32_to_cpu(rp->log_page_size);
+	layout->page_mask = layout->page_size - 1;
+	layout->log_size = le64_to_cpu(ra->file_size);
+	layout->first_page = (u64)NTFS_LOG_V1_FIRST_PAGE * layout->page_size;
+	layout->seq_num_bits = le32_to_cpu(ra->seq_number_bits);
+	layout->file_data_bits = 64 - layout->seq_num_bits;
+	layout->record_header_len = le16_to_cpu(ra->log_record_header_length);
+	layout->data_off = le16_to_cpu(ra->log_page_data_offset);
+	layout->current_lsn = le64_to_cpu(ra->current_lsn);
+
+	if (!is_power_of_2(layout->system_page_size) ||
+	    layout->system_page_size < NTFS_BLOCK_SIZE ||
+	    layout->system_page_size > U16_MAX ||
+	    !is_power_of_2(layout->page_size) ||
+	    layout->page_size < NTFS_BLOCK_SIZE ||
+	    layout->page_size > U16_MAX ||
+	    layout->log_size > i_size_read(vol->logfile_ino) ||
+	    layout->first_page >= layout->log_size ||
+	    layout->seq_num_bits <= 3 || layout->seq_num_bits >= 64 ||
+	    layout->record_header_len != sizeof(struct ntfs_lfs_record_hdr) ||
+	    layout->data_off >= layout->page_size ||
+	    !IS_ALIGNED(layout->data_off, 8))
+		return -EINVAL;
+
+	clients = (const struct log_client_record *)((const u8 *)ra +
+			le16_to_cpu(ra->client_array_offset));
+	client_idx = le16_to_cpu(ra->client_in_use_list);
+	if (client_idx == LOGFILE_NO_CLIENT_CPU)
+		client_idx = 0;
+	if (client_idx >= le16_to_cpu(ra->log_clients))
+		return -EINVAL;
+	client = clients + client_idx;
+	layout->client_idx = client_idx;
+	layout->client_seq = le16_to_cpu(client->seq_number);
+	log->usa_seq = le16_to_cpu(*(__le16 *)((const u8 *)rp +
+			le16_to_cpu(rp->usa_ofs)));
+	layout->oldest_lsn = le64_to_cpu(client->oldest_lsn);
+	log->oldest_lsn = layout->oldest_lsn;
+	log->checkpoint_lsn = le64_to_cpu(client->client_restart_lsn);
+	if (vol->journal_recovery_lsn) {
+		u64 recovery_off;
+
+		if (vol->journal_recovery_lsn < layout->current_lsn ||
+		    ntfs_lsn_to_byte_off(layout, vol->journal_recovery_lsn,
+			    &recovery_off))
+			return -EUCLEAN;
+		layout->current_lsn = vol->journal_recovery_lsn;
+	}
+	log->last_client_lsn = layout->current_lsn;
+	log->restart_log_open_count =
+		le32_to_cpu(ra->restart_log_open_count) + 1;
+
+	current_lsn = layout->current_lsn;
+	if (!current_lsn) {
+		log->head_lsn = ntfs_log_fresh_lsn(layout);
+		return 0;
+	}
+
+	err = ntfs_lsn_to_byte_off(layout, current_lsn, &current_off);
+	if (err)
+		return err;
+	next_off = ntfs_next_page_off(layout, current_off);
+	seq = current_lsn >> layout->file_data_bits;
+	if (next_off == layout->first_page)
+		seq = (seq + 1) & ((1ULL << layout->seq_num_bits) - 1);
+	if (!seq)
+		seq = 1;
+	log->head_lsn = ntfs_byte_off_to_lsn(layout,
+			next_off + layout->data_off, seq);
+	if (!log->oldest_lsn)
+		log->oldest_lsn = current_lsn;
+	return 0;
+}
+
+static void ntfs_log_destroy_deferred_workqueues(struct ntfs_log *log)
+{
+	unsigned int kind;
+
+	for (kind = 0; kind < NTFS_LOG_DEFERRED_KINDS; kind++) {
+		struct ntfs_log_deferred_queue *queue = &log->deferred[kind];
+
+		if (queue->workqueue) {
+			destroy_workqueue(queue->workqueue);
+			queue->workqueue = NULL;
+		}
+	}
+}
+
+static int ntfs_log_alloc_deferred_workqueues(struct ntfs_log *log)
+{
+	unsigned int kind;
+
+	/*
+	 * Reclaim-capable writeback can drain these queues.  Keep the bitmap
+	 * kinds and ordered I/O separate so unrelated work cannot occupy their
+	 * reclaim rescuers.
+	 */
+	for (kind = 0; kind < NTFS_LOG_DEFERRED_KINDS; kind++) {
+		struct ntfs_log_deferred_queue *queue = &log->deferred[kind];
+
+		queue->workqueue = alloc_workqueue("ntfs-free-%u",
+				WQ_UNBOUND | WQ_MEM_RECLAIM, 0, kind);
+		if (!queue->workqueue) {
+			ntfs_log_destroy_deferred_workqueues(log);
+			return -ENOMEM;
+		}
+	}
+	return 0;
+}
+
+int ntfs_log_start(struct ntfs_volume *vol,
+		const struct restart_page_header *rp)
+{
+	struct ntfs_log *log;
+	u64 log_size;
+	u32 i;
+	int err;
+
+	if (!vol || !vol->logfile_ino)
+		return -EINVAL;
+	down_read(&vol->journal_lock);
+	if (vol->journal)
+		err = -EINVAL;
+	else
+		err = 0;
+	up_read(&vol->journal_lock);
+	if (err)
+		return err;
+
+	log = kvzalloc_obj(*log, GFP_NOFS);
+	if (!log)
+		return -ENOMEM;
+	log->retired_transaction_ids = bitmap_zalloc(
+			NTFS_LOG_TRANSACTION_SLOT_COUNT, GFP_NOFS);
+	if (!log->retired_transaction_ids) {
+		kvfree(log);
+		return -ENOMEM;
+	}
+	log->batch_committed_transaction_ids = bitmap_zalloc(
+			NTFS_LOG_TRANSACTION_SLOT_COUNT, GFP_NOFS);
+	if (!log->batch_committed_transaction_ids) {
+		bitmap_free(log->retired_transaction_ids);
+		kvfree(log);
+		return -ENOMEM;
+	}
+	log->batch_forgotten_transaction_ids = bitmap_zalloc(
+			NTFS_LOG_TRANSACTION_SLOT_COUNT, GFP_NOFS);
+	if (!log->batch_forgotten_transaction_ids) {
+		bitmap_free(log->batch_committed_transaction_ids);
+		bitmap_free(log->retired_transaction_ids);
+		kvfree(log);
+		return -ENOMEM;
+	}
+	log->aggregate_hash = kcalloc(NTFS_LOG_AGGREGATE_HASH_SIZE,
+			sizeof(*log->aggregate_hash), GFP_NOFS);
+	if (!log->aggregate_hash) {
+		bitmap_free(log->batch_forgotten_transaction_ids);
+		bitmap_free(log->batch_committed_transaction_ids);
+		bitmap_free(log->retired_transaction_ids);
+		kvfree(log);
+		return -ENOMEM;
+	}
+	log->vol = vol;
+	init_rwsem(&log->transaction_lock);
+	init_rwsem(&log->admission_lock);
+	mutex_init(&log->append_lock);
+	mutex_init(&log->flush_lock);
+	mutex_init(&log->open_attr_lock);
+	mutex_init(&log->checkpoint_lock);
+	spin_lock_init(&log->mft_commit_lock);
+	INIT_DELAYED_WORK(&log->checkpoint_work, ntfs_log_checkpoint_work);
+	INIT_DELAYED_WORK(&log->reclaim_work, ntfs_log_reclaim_work);
+	INIT_DELAYED_WORK(&log->flush_work, ntfs_log_flush_work);
+	INIT_DELAYED_WORK(&log->deferred_flush_work,
+			ntfs_log_deferred_flush_work);
+	for (i = 0; i < NTFS_LOG_DEFERRED_KINDS; i++) {
+		struct ntfs_log_deferred_queue *queue = &log->deferred[i];
+
+		INIT_LIST_HEAD(&queue->pending);
+		INIT_LIST_HEAD(&queue->ready);
+		INIT_WORK(&queue->work, ntfs_log_deferred_work);
+		mutex_init(&queue->free_count_lock);
+		queue->log = log;
+	}
+	atomic_set(&log->deferred_users, 0);
+	init_waitqueue_head(&log->deferred_wait);
+	log->async_commit = journal_async_commit;
+	log->commit_interval = clamp_t(unsigned int,
+			journal_commit_interval, 1, 3600) * HZ;
+	init_waitqueue_head(&log->durable_wait);
+	atomic64_set(&log->home_generation, 0);
+	atomic64_set(&log->inode_writeback_generation, 0);
+	atomic64_set(&log->home_writeback_generation, 0);
+	INIT_LIST_HEAD(&log->open_attrs);
+	INIT_LIST_HEAD(&log->active_handles);
+	INIT_LIST_HEAD(&log->dirty_pages);
+	hash_init(log->open_attr_hash);
+	hash_init(log->dirty_page_hash);
+	INIT_LIST_HEAD(&log->sealed_pages);
+	INIT_LIST_HEAD(&log->aggregate_records);
+	err = ntfs_log_alloc_deferred_workqueues(log);
+	if (err)
+		goto out_free;
+	INIT_LIST_HEAD(&log->pending_ordered_io);
+	log->ordered_io_wq = alloc_workqueue("ntfs-ordered",
+			WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
+	if (!log->ordered_io_wq) {
+		err = -ENOMEM;
+		goto out_free;
+	}
+	log->ordered_io_pool = mempool_create_kmalloc_pool(
+			NTFS_ORDERED_IO_POOL_SIZE,
+			sizeof(struct ntfs_ordered_ioend));
+	if (!log->ordered_io_pool) {
+		err = -ENOMEM;
+		goto out_free;
+	}
+	for (i = 0; i < NTFS_LOG_AGGREGATE_HASH_SIZE; i++)
+		INIT_HLIST_HEAD(&log->aggregate_hash[i]);
+	log->next_open_attr_slot = sizeof(struct ntfs_log_restart_table);
+	log->next_transaction_id = sizeof(struct ntfs_log_restart_table);
+
+	if (rp) {
+		err = ntfs_log_layout_from_restart(vol, rp, log);
+	} else {
+		log_size = round_down((u64)i_size_read(vol->logfile_ino),
+				(u64)DefaultLogPageSize);
+		err = ntfs_log_init_v1_layout(log_size, DefaultLogPageSize,
+				&log->layout);
+		if (!err) {
+			log->head_lsn = ntfs_log_fresh_lsn(&log->layout);
+			log->restart_log_open_count = get_random_u32() + 1;
+		}
+	}
+	if (err)
+		goto out_free;
+	if (rp) {
+		err = ntfs_log_restore_tail_copies(log);
+		if (err)
+			goto out_free;
+		err = ntfs_log_restore_client_chain(log);
+		if (err)
+			goto out_free;
+	}
+	/*
+	 * The size trigger controls memory/I/O batch size, not durability age.
+	 * queue_delayed_work() below still keeps the first transaction's
+	 * fixed commit deadline.  Large logs can therefore amortize barriers
+	 * without extending the default five-second exposure window.
+	 */
+	log->staging_limit = clamp_t(u64, log->layout.log_size >> 4,
+			SZ_1M, SZ_8M);
+	log->aggregate_limit = clamp_t(u64,
+			ntfs_log_total_avail(&log->layout) >> 3,
+			SZ_1M, SZ_8M);
+
+	log->running = true;
+	down_write(&vol->journal_lock);
+	if (vol->journal) {
+		up_write(&vol->journal_lock);
+		err = -EBUSY;
+		goto out_free;
+	}
+	vol->journal = log;
+	up_write(&vol->journal_lock);
+	vol->journal_recovery_lsn = 0;
+	queue_delayed_work(system_long_wq, &log->checkpoint_work,
+			NTFS_LOG_BACKGROUND_CHECKPOINT_DELAY);
+	return 0;
+
+out_free:
+	if (log->ordered_io_wq)
+		destroy_workqueue(log->ordered_io_wq);
+	if (log->ordered_io_pool)
+		mempool_destroy(log->ordered_io_pool);
+	ntfs_log_destroy_deferred_workqueues(log);
+	ntfs_log_aggregate_reset(log);
+	ntfs_log_free_sealed_pages(&log->sealed_pages);
+	kvfree(log->pending_page);
+	kfree(log->aggregate_hash);
+	bitmap_free(log->batch_forgotten_transaction_ids);
+	bitmap_free(log->batch_committed_transaction_ids);
+	bitmap_free(log->retired_transaction_ids);
+	kvfree(log);
+	return err;
+}
+
+static int ntfs_log_finish_clean_checkpoint(struct ntfs_log *log,
+		bool *checkpointed)
+{
+	unsigned int attempts;
+
+	for (attempts = 0; attempts < 3; attempts++) {
+		u64 oldest_lsn = READ_ONCE(log->oldest_lsn);
+		bool clean_published;
+		unsigned int kind;
+		int err;
+
+		for (kind = 0; kind < NTFS_LOG_DEFERRED_KINDS; kind++) {
+			err = ntfs_log_drain_deferred_queue(log, kind);
+			if (err)
+				return err;
+		}
+		err = __ntfs_log_checkpoint(log, true, true, &clean_published);
+		if (err)
+			return err;
+		*checkpointed = true;
+		if (clean_published)
+			return 0;
+		if (oldest_lsn == READ_ONCE(log->oldest_lsn))
+			break;
+	}
+	return -EAGAIN;
+}
+
+static int __ntfs_log_stop(struct ntfs_volume *vol, bool clean, bool clear_dirty)
+{
+	const enum ntfs_log_recording_stat clean_flush_stat =
+		NTFS_LOG_RECORDING_UNMOUNT_CLEAN_COMBINED_FLUSH;
+	struct ntfs_log *log;
+	unsigned int kind;
+	bool checkpointed = false;
+	int checkpoint_err = 0;
+	int drain_err = 0;
+	int err = 0;
+
+	if (!vol)
+		return 0;
+	down_write(&vol->journal_lock);
+	log = vol->journal;
+	if (!log) {
+		up_write(&vol->journal_lock);
+		return 0;
+	}
+	mutex_lock(&log->append_lock);
+	log->stopping = true;
+	mutex_unlock(&log->append_lock);
+	up_write(&vol->journal_lock);
+
+	/* No new external drainer can pin the writer after stopping is set. */
+	wait_event(log->deferred_wait, !atomic_read(&log->deferred_users));
+	/* Pair with the final drainer's wakeup before freeing the writer. */
+	mutex_lock(&log->append_lock);
+	mutex_unlock(&log->append_lock);
+	cancel_delayed_work_sync(&log->checkpoint_work);
+	cancel_delayed_work_sync(&log->reclaim_work);
+	cancel_delayed_work_sync(&log->flush_work);
+	cancel_delayed_work_sync(&log->deferred_flush_work);
+	/* Transactions admitted before stopping can still enqueue their frees. */
+	down_write(&log->transaction_lock);
+	up_write(&log->transaction_lock);
+	mutex_lock(&log->checkpoint_lock);
+	if (log->running && !log->aborted && !NVolShutdown(vol)) {
+		for (kind = 0; kind < NTFS_LOG_DEFERRED_KINDS; kind++) {
+			drain_err = ntfs_log_drain_deferred_queue(log, kind);
+			if (drain_err)
+				break;
+		}
+		/*
+		 * Clear the volume dirty bit before collecting the clean
+		 * generation.  Its MFT home write is submitted by the checkpoint
+		 * passes and the restart PREFLUSH makes it durable before the clean
+		 * restart page.  A failed clean publication restores the dirty bit.
+		 */
+		if (!drain_err && clear_dirty)
+			err = ntfs_sync_volume_dirty_state(vol);
+		if (drain_err) {
+			err = drain_err;
+		} else if (!err && clean) {
+			checkpoint_err = ntfs_log_finish_clean_checkpoint(log,
+					&checkpointed);
+		} else {
+			checkpoint_err = __ntfs_log_checkpoint(log, false, true,
+					NULL);
+			checkpointed = !checkpoint_err;
+		}
+		if (!err)
+			err = checkpoint_err;
+	} else if (log->aborted || NVolShutdown(vol)) {
+		err = -EROFS;
+	}
+	if (checkpointed) {
+		ntfs_log_recording_account(NTFS_LOG_RECORDING_UNMOUNT_CHECKPOINT,
+					   1);
+		if (clear_dirty && !err)
+			ntfs_log_recording_account(clean_flush_stat, 1);
+	}
+	if (clear_dirty && err) {
+		int dirty_err = ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
+
+		if (dirty_err)
+			err = dirty_err;
+	}
+
+	/* The detached log can now be drained even when the writer aborted. */
+	down_write(&log->transaction_lock);
+	mutex_lock(&log->flush_lock);
+	mutex_lock(&log->append_lock);
+	log->running = false;
+	ntfs_log_aggregate_reset(log);
+	mutex_unlock(&log->append_lock);
+	mutex_unlock(&log->flush_lock);
+	wake_up_all(&log->durable_wait);
+	up_write(&log->transaction_lock);
+
+	/*
+	 * Checkpoint entry takes journal_lock before checkpoint_lock.  Drop the
+	 * latter before detaching the drained writer to keep that order.
+	 */
+	mutex_unlock(&log->checkpoint_lock);
+	/* No handle or LSN waiter can need this writer after the drain. */
+	down_write(&vol->journal_lock);
+	if (vol->journal == log)
+		vol->journal = NULL;
+	up_write(&vol->journal_lock);
+	for (kind = 0; kind < NTFS_LOG_DEFERRED_KINDS; kind++) {
+		struct ntfs_log_deferred_queue *queue = &log->deferred[kind];
+		struct ntfs_log_home_undo *entry, *next;
+
+		cancel_work_sync(&queue->work);
+		list_for_each_entry_safe(entry, next, &queue->pending, list)
+			ntfs_log_free_home_undo_entry(entry);
+		list_for_each_entry_safe(entry, next, &queue->ready, list)
+			ntfs_log_free_home_undo_entry(entry);
+	}
+	ntfs_log_destroy_deferred_workqueues(log);
+	ntfs_log_clear_open_attrs(log);
+	ntfs_log_clear_dirty_pages(log);
+	{
+		int ordered_err = ntfs_log_wait_ordered_io(
+				&log->pending_ordered_io);
+
+		if (!err)
+			err = ordered_err;
+		destroy_workqueue(log->ordered_io_wq);
+		mempool_destroy(log->ordered_io_pool);
+	}
+	ntfs_log_free_sealed_pages(&log->sealed_pages);
+	kvfree(log->pending_page);
+	kfree(log->aggregate_hash);
+	bitmap_free(log->batch_forgotten_transaction_ids);
+	bitmap_free(log->batch_committed_transaction_ids);
+	bitmap_free(log->retired_transaction_ids);
+	kvfree(log);
+	return err;
+}
+
+int ntfs_log_stop(struct ntfs_volume *vol, bool clean)
+{
+	return __ntfs_log_stop(vol, clean, clean);
+}
+
+/* Close the recovered log client while preserving the on-disk format. */
+static int ntfs_log_close_replayed_client(struct ntfs_volume *vol,
+		struct restart_page_header *rp, u64 restart_pos)
+{
+	struct restart_area *ra;
+	struct log_client_record *clients, *client;
+	u32 page_size = le32_to_cpu(rp->system_page_size);
+	u16 client_idx, free_idx;
+	u64 log_size;
+	int err;
+
+	ra = (void *)((u8 *)rp + le16_to_cpu(rp->restart_area_offset));
+	log_size = le64_to_cpu(ra->file_size);
+	clients = (void *)((u8 *)ra + le16_to_cpu(ra->client_array_offset));
+	client_idx = le16_to_cpu(ra->client_in_use_list);
+	if (client_idx >= le16_to_cpu(ra->log_clients))
+		return -EINVAL;
+	client = &clients[client_idx];
+	if (client->next_client != LOGFILE_NO_CLIENT)
+		return -EOPNOTSUPP;
+	free_idx = le16_to_cpu(ra->client_free_list);
+	if (free_idx != LOGFILE_NO_CLIENT_CPU)
+		clients[free_idx].prev_client = ra->client_in_use_list;
+	client->next_client = ra->client_free_list;
+	client->client_restart_lsn = 0;
+	client->oldest_lsn = 0;
+	ra->client_free_list = ra->client_in_use_list;
+	ra->client_in_use_list = LOGFILE_NO_CLIENT;
+	ra->flags |= RESTART_VOLUME_IS_CLEAN;
+	ra->current_lsn = cpu_to_le64(max(le64_to_cpu(ra->current_lsn),
+					 vol->journal_recovery_lsn));
+	ra->last_lsn_data_length = 0;
+	err = pre_write_mst_fixup((struct ntfs_record *)rp, page_size);
+	if (err)
+		return err;
+
+	/* Keep the selected restart page until the other copy is durable. */
+	err = ntfs_log_raw_write_fua(vol, log_size, page_size - restart_pos,
+				     rp, page_size, true);
+	if (err)
+		return err;
+	return ntfs_log_raw_write_fua(vol, log_size, restart_pos, rp, page_size,
+				     false);
+}
+
+int ntfs_log_finish_replay(struct ntfs_volume *vol,
+			   struct restart_page_header *rp, u64 restart_pos)
+{
+	int err;
+
+	/* The caller persisted the dirty flag. Orphan cleanup has not run. */
+	if (le16_to_cpu(rp->major_ver) != NTFS_LOG_V1_MAJOR ||
+	    le16_to_cpu(rp->minor_ver) != NTFS_LOG_V1_MINOR)
+		return ntfs_log_close_replayed_client(vol, rp, restart_pos);
+
+	err = ntfs_log_start(vol, rp);
+	if (err)
+		return err;
+	return __ntfs_log_stop(vol, true, false);
 }
