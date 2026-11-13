@@ -36,8 +36,11 @@ ssize_t ntfs_listxattr(struct dentry *dentry, char *buffer, size_t size);
 struct posix_acl *ntfs_get_acl(struct inode *inode, int type, bool rcu);
 int ntfs_set_acl(const struct mnt_idmap *idmap, struct dentry *dentry,
 		 struct posix_acl *acl, int type);
-int ntfs_init_acl(const struct mnt_idmap *idmap, struct inode *inode,
-		  struct inode *dir);
+int ntfs_acl_create_log_credits(struct ntfs_volume *vol,
+		const struct posix_acl *default_acl, const struct posix_acl *acl);
+int ntfs_init_acl(struct ntfs_log_handle *handle, struct inode *inode,
+		struct posix_acl *default_acl, struct posix_acl *acl,
+		__le16 *ea_size);
 #else
 #define ntfs_get_acl NULL
 #define ntfs_set_acl NULL
