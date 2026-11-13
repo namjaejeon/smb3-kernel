@@ -418,6 +418,23 @@ struct inode *ntfs_alloc_big_inode(struct super_block *sb)
 	return NULL;
 }
 
+void ntfs_destroy_big_inode(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_inode *base_ni;
+
+	if (!NInoAttr(ni) || ni->nr_extents != -1)
+		return;
+	/*
+	 * Final base iput can write back DATA and look up this attribute.
+	 * VFS has already unhashed it and woken freeing-inode waiters here.
+	 */
+	base_ni = ni->ext.base_ntfs_ino;
+	ni->nr_extents = 0;
+	ni->ext.base_ntfs_ino = NULL;
+	iput(VFS_I(base_ni));
+}
+
 void ntfs_free_big_inode(struct inode *inode)
 {
 	kmem_cache_free(ntfs_big_inode_cache, NTFS_I(inode));
@@ -433,6 +450,291 @@ struct ntfs_deleted_runlist {
 	bool cached;
 };
 
+static void ntfs_deleted_runlists_free(struct list_head *runlists)
+{
+	struct ntfs_deleted_runlist *entry;
+	struct ntfs_deleted_runlist *next;
+
+	list_for_each_entry_safe(entry, next, runlists, link) {
+		list_del(&entry->link);
+		kvfree(entry->rl);
+		kfree(entry);
+	}
+}
+
+static int ntfs_deleted_runlist_add(struct ntfs_inode *ni,
+		struct list_head *runlists, struct runlist_element *rl,
+		size_t rl_count, bool allow_delalloc, bool allow_unmapped,
+		bool cached, u64 source_mft_no, u32 source_type,
+		u8 source_name_len, u64 source_lowest_vcn)
+{
+	struct ntfs_deleted_runlist *entry;
+	s64 clusters = 0;
+	size_t dst;
+	size_t src;
+	int err = 0;
+
+	for (src = dst = 0; src < rl_count && rl[src].length; src++) {
+		s64 length = rl[src].length;
+		s64 lcn = rl[src].lcn;
+
+		if (length < 0 ||
+		    (lcn == LCN_DELALLOC && !allow_delalloc) ||
+		    (lcn == LCN_RL_NOT_MAPPED && !allow_unmapped) ||
+		    (lcn < 0 && lcn != LCN_HOLE &&
+		     lcn != LCN_DELALLOC && lcn != LCN_RL_NOT_MAPPED)) {
+			err = -EIO;
+			break;
+		}
+		if (lcn == LCN_HOLE || lcn == LCN_DELALLOC ||
+		    lcn == LCN_RL_NOT_MAPPED)
+			continue;
+		if (lcn >= ni->vol->nr_clusters ||
+		    length > ni->vol->nr_clusters - lcn ||
+		    check_add_overflow(clusters, length, &clusters)) {
+			err = -EIO;
+			break;
+		}
+		rl[dst] = rl[src];
+		rl[dst++].vcn = clusters - length;
+	}
+	if (src == rl_count)
+		err = -EIO;
+	else if (!allow_unmapped && rl[src].lcn != LCN_ENOENT)
+		err = -EIO;
+	if (dst >= INT_MAX)
+		err = -E2BIG;
+	if (err)
+		goto out_free;
+	if (!dst) {
+		kvfree(rl);
+		return 0;
+	}
+	rl[dst].vcn = clusters;
+	rl[dst].lcn = LCN_ENOENT;
+	rl[dst].length = 0;
+	entry = kmalloc(sizeof(*entry), GFP_NOFS);
+	if (!entry) {
+		err = -ENOMEM;
+		goto out_free;
+	}
+	entry->rl = rl;
+	entry->source_mft_no = source_mft_no;
+	entry->source_lowest_vcn = source_lowest_vcn;
+	entry->source_type = source_type;
+	entry->source_name_len = source_name_len;
+	entry->cached = cached;
+	list_add_tail(&entry->link, runlists);
+	return 0;
+out_free:
+	kvfree(rl);
+	return err;
+}
+
+static int ntfs_deleted_cached_runlist_collect(struct ntfs_inode *ni,
+		struct list_head *runlists)
+{
+	struct runlist_element *rl;
+	size_t bytes;
+	size_t count;
+
+	down_read(&ni->runlist.lock);
+	count = ni->runlist.count;
+	if (!ni->runlist.rl || !count ||
+	    check_mul_overflow(count, sizeof(*rl), &bytes)) {
+		up_read(&ni->runlist.lock);
+		return -EIO;
+	}
+	rl = kvmalloc(bytes, GFP_NOFS);
+	if (rl)
+		memcpy(rl, ni->runlist.rl, bytes);
+	up_read(&ni->runlist.lock);
+	if (!rl)
+		return -ENOMEM;
+	return ntfs_deleted_runlist_add(ni, runlists, rl, count, true, false,
+			true, ni->mft_no, ni->type, ni->name_len, 0);
+}
+
+static int ntfs_deleted_runlists_collect(struct ntfs_inode *ni,
+		struct list_head *runlists, bool skip_unnamed_data)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct runlist_element *rl;
+	size_t new_rl_count;
+	int err;
+
+	if (!runlists)
+		return -EINVAL;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return -ENOMEM;
+	while (!(err = ntfs_attrs_walk(ctx))) {
+		if (!ctx->attr->non_resident ||
+		    (skip_unnamed_data && ctx->attr->type == AT_DATA &&
+		     !ctx->attr->name_length))
+			continue;
+		rl = ntfs_mapping_pairs_decompress(ni->vol, ctx->attr, NULL,
+				&new_rl_count);
+		if (IS_ERR(rl)) {
+			err = PTR_ERR(rl);
+			break;
+		}
+		err = ntfs_deleted_runlist_add(ni, runlists, rl,
+				new_rl_count, false, true, false,
+				ctx->ntfs_ino->mft_no,
+				le32_to_cpu(ctx->attr->type),
+				ctx->attr->name_length,
+				le64_to_cpu(
+					ctx->attr->data.non_resident.lowest_vcn));
+		if (err)
+			break;
+	}
+	ntfs_attr_put_search_ctx(ctx);
+	if (err == -ENOENT)
+		return 0;
+	ntfs_deleted_runlists_free(runlists);
+	return err;
+}
+
+static int ntfs_deleted_run_compare(const void *left, const void *right)
+{
+	const struct runlist_element *a = left;
+	const struct runlist_element *b = right;
+
+	if (a->lcn < b->lcn)
+		return -1;
+	if (a->lcn > b->lcn)
+		return 1;
+	if (a->length < b->length)
+		return -1;
+	return a->length > b->length;
+}
+
+static int ntfs_deleted_mft_compare(const void *left, const void *right)
+{
+	const struct ntfs_mft_retire_record *a = left;
+	const struct ntfs_mft_retire_record *b = right;
+
+	if (a->mft_no < b->mft_no)
+		return -1;
+	return a->mft_no > b->mft_no;
+}
+
+static int ntfs_deleted_mft_records_collect(struct ntfs_inode *ni,
+		struct ntfs_mft_retire_record **mft_records_out,
+		u64 *records_out)
+{
+	struct ntfs_mft_retire_record *mft_records;
+	u64 records;
+	u64 index;
+	int i;
+
+	if (!ni || !mft_records_out || !records_out || ni->nr_extents < 0)
+		return -EINVAL;
+	records = (u64)ni->nr_extents + 1;
+	if (records > SIZE_MAX / sizeof(*mft_records))
+		return -E2BIG;
+	mft_records = kvmalloc_array(records, sizeof(*mft_records), GFP_NOFS);
+	if (!mft_records)
+		return -ENOMEM;
+	for (i = 0; i < ni->nr_extents; i++) {
+		if (!ni->ext.extent_ntfs_inos[i]) {
+			kvfree(mft_records);
+			return -EIO;
+		}
+		mft_records[i].ni = ni->ext.extent_ntfs_inos[i];
+		mft_records[i].mft_no = mft_records[i].ni->mft_no;
+		if (mft_records[i].mft_no >= S64_MAX) {
+			kvfree(mft_records);
+			return -EIO;
+		}
+	}
+	mft_records[ni->nr_extents].ni = ni;
+	mft_records[ni->nr_extents].mft_no = ni->mft_no;
+	if (mft_records[ni->nr_extents].mft_no >= S64_MAX) {
+		kvfree(mft_records);
+		return -EIO;
+	}
+	sort(mft_records, records, sizeof(*mft_records), ntfs_deleted_mft_compare,
+			NULL);
+	for (index = 1; index < records; index++) {
+		if (mft_records[index].mft_no ==
+		    mft_records[index - 1].mft_no) {
+			kvfree(mft_records);
+			return -EIO;
+		}
+	}
+	*mft_records_out = mft_records;
+	*records_out = records;
+	return 0;
+}
+
+static int ntfs_deleted_runlists_normalize(struct list_head *runlists,
+		struct runlist_element **normalized_out)
+{
+	struct ntfs_deleted_runlist *entry;
+	struct runlist_element *rl;
+	s64 clusters = 0;
+	s64 previous_end = 0;
+	size_t nr_runs = 0;
+	size_t dst = 0;
+	size_t src;
+
+	if (!runlists || !normalized_out)
+		return -EINVAL;
+	*normalized_out = NULL;
+	list_for_each_entry(entry, runlists, link) {
+		for (src = 0; entry->rl[src].length; src++) {
+			if (nr_runs == SIZE_MAX)
+				return -E2BIG;
+			nr_runs++;
+		}
+	}
+	if (!nr_runs)
+		return 0;
+	if (nr_runs == SIZE_MAX)
+		return -E2BIG;
+	rl = kvmalloc_array(nr_runs + 1, sizeof(*rl), GFP_NOFS);
+	if (!rl)
+		return -ENOMEM;
+	list_for_each_entry(entry, runlists, link) {
+		for (src = 0; entry->rl[src].length; src++)
+			rl[dst++] = entry->rl[src];
+	}
+	sort(rl, nr_runs, sizeof(*rl), ntfs_deleted_run_compare, NULL);
+	dst = 0;
+	for (src = 0; src < nr_runs; src++) {
+		s64 end;
+
+		if (check_add_overflow(rl[src].lcn, rl[src].length, &end) ||
+		    (dst && rl[src].lcn < previous_end) ||
+		    check_add_overflow(clusters, rl[src].length, &clusters)) {
+			kvfree(rl);
+			return -EIO;
+		}
+		if (dst && rl[src].lcn == previous_end) {
+			if (check_add_overflow(rl[dst - 1].length,
+					rl[src].length, &rl[dst - 1].length)) {
+				kvfree(rl);
+				return -EIO;
+			}
+		} else {
+			rl[dst] = rl[src];
+			rl[dst++].vcn = clusters - rl[src].length;
+		}
+		previous_end = end;
+	}
+	if (dst >= INT_MAX) {
+		kvfree(rl);
+		return -E2BIG;
+	}
+	rl[dst].vcn = clusters;
+	rl[dst].lcn = LCN_ENOENT;
+	rl[dst].length = 0;
+	*normalized_out = rl;
+	return 0;
+}
+
 struct ntfs_inode_retirement {
 	struct list_head runlists;
 	struct runlist_element *normalized_rl;
@@ -440,55 +742,151 @@ struct ntfs_inode_retirement {
 	u64 nr_records;
 };
 
+static void ntfs_free_inode_retirement(struct ntfs_inode_retirement *retire)
+{
+	ntfs_deleted_runlists_free(&retire->runlists);
+	kvfree(retire->normalized_rl);
+	kvfree(retire->mft_records);
+}
+
+static int ntfs_deleted_inode_retire_credits(struct ntfs_inode *ni,
+					     struct ntfs_inode_retirement *retire)
+{
+	bool runlist_dirty = NInoRunlistDirty(ni);
+	struct runlist_element *rl;
+	int bitmap_credits = 0;
+	int credits;
+	int err;
+
+	INIT_LIST_HEAD(&retire->runlists);
+	if (runlist_dirty) {
+		down_write(&ni->runlist.lock);
+		err = ntfs_attr_map_whole_runlist(ni);
+		up_write(&ni->runlist.lock);
+		if (err)
+			return err;
+		err = ntfs_deleted_cached_runlist_collect(ni, &retire->runlists);
+		if (err)
+			return err;
+	}
+	err = ntfs_deleted_runlists_collect(ni, &retire->runlists,
+					    runlist_dirty);
+	if (err)
+		return err;
+	err = ntfs_deleted_runlists_normalize(&retire->runlists,
+					      &retire->normalized_rl);
+	if (err)
+		return err;
+	if (retire->normalized_rl) {
+		rl = retire->normalized_rl;
+		bitmap_credits = ntfs_cluster_free_from_rl_packed_log_credits(
+				ni->vol, rl);
+		if (bitmap_credits < 0)
+			return bitmap_credits;
+	}
+	err = ntfs_deleted_mft_records_collect(ni, &retire->mft_records,
+					       &retire->nr_records);
+	if (err)
+		return err;
+	credits = ntfs_mft_records_retire_credits(ni->vol, retire->mft_records,
+						  retire->nr_records);
+	if (credits < 0)
+		return credits;
+	if (check_add_overflow(credits, bitmap_credits, &credits))
+		return -E2BIG;
+	return credits;
+}
+
 static int ntfs_non_resident_dealloc_clusters(struct ntfs_inode *ni)
 {
 	struct super_block *sb = ni->vol->sb;
 	struct ntfs_attr_search_ctx *actx;
-	int err = 0;
+	struct runlist_element *rl;
+	struct runlist_element *normalized_rl = NULL;
+	LIST_HEAD(runlists);
+	size_t new_rl_count;
+	int walk_err;
+	int first_err = 0;
+	int err;
 
-	actx = ntfs_attr_get_search_ctx(ni, NULL);
-	if (!actx)
-		return -ENOMEM;
-	WARN_ON(actx->mrec->link_count != 0);
-
-	/**
-	 * ntfs_truncate_vfs cannot be called in evict() context due
-	 * to some limitations, which are the @ni vfs inode is marked
-	 * with I_FREEING, and etc.
+	/*
+	 * Truncation cannot run during eviction because the inode is I_FREEING.
+	 * Collect every run first because journal reservation may checkpoint.
+	 * Do not hold an MFT search context across the free.
 	 */
 	if (NInoRunlistDirty(ni)) {
-		err = ntfs_cluster_free_from_rl(ni->vol, ni->runlist.rl);
-		if (err)
+		err = ntfs_attr_map_whole_runlist(ni);
+		if (!err)
+			err = ntfs_deleted_cached_runlist_collect(ni, &runlists);
+		if (err) {
 			ntfs_error(sb,
-					"Failed to free clusters. Leaving inconsistent metadata.\n");
-	}
-
-	while ((err = ntfs_attrs_walk(actx)) == 0) {
-		if (actx->attr->non_resident &&
-				(!NInoRunlistDirty(ni) || actx->attr->type != AT_DATA)) {
-			struct runlist_element *rl;
-			size_t new_rl_count;
-
-			rl = ntfs_mapping_pairs_decompress(ni->vol, actx->attr, NULL,
-					&new_rl_count);
-			if (IS_ERR(rl)) {
-				err = PTR_ERR(rl);
-				ntfs_error(sb,
-					   "Failed to decompress runlist. Leaving inconsistent metadata.\n");
-				continue;
-			}
-
-			err = ntfs_cluster_free_from_rl(ni->vol, rl);
-			if (err)
-				ntfs_error(sb,
-					   "Failed to free attribute clusters. Leaving inconsistent metadata.\n");
-			kvfree(rl);
+				   "Failed to collect cached runlist. Leaving inconsistent metadata.\n");
+			first_err = err;
 		}
 	}
 
-	ntfs_release_dirty_clusters(ni->vol, ni->i_dealloc_clusters);
+	actx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!actx) {
+		if (!first_err)
+			first_err = -ENOMEM;
+		goto normalize_runlists;
+	}
+	WARN_ON(actx->mrec->link_count != 0);
+
+	while (!(walk_err = ntfs_attrs_walk(actx))) {
+		if (!actx->attr->non_resident ||
+		    (NInoRunlistDirty(ni) && actx->attr->type == AT_DATA))
+			continue;
+
+		rl = ntfs_mapping_pairs_decompress(ni->vol, actx->attr, NULL,
+				&new_rl_count);
+		if (IS_ERR(rl)) {
+			err = PTR_ERR(rl);
+			ntfs_error(sb,
+				   "Failed to decompress runlist. Leaving inconsistent metadata.\n");
+			if (!first_err)
+				first_err = err;
+			continue;
+		}
+		err = ntfs_deleted_runlist_add(ni, &runlists, rl,
+				new_rl_count, false, true, false,
+				actx->ntfs_ino->mft_no,
+				le32_to_cpu(actx->attr->type),
+				actx->attr->name_length,
+				le64_to_cpu(
+					actx->attr->data.non_resident.lowest_vcn));
+		if (err) {
+			ntfs_error(sb,
+				   "Failed to validate attribute runlist. Leaving inconsistent metadata.\n");
+			if (!first_err)
+				first_err = err;
+		}
+	}
 	ntfs_attr_put_search_ctx(actx);
-	return err;
+	if (walk_err != -ENOENT && !first_err)
+		first_err = walk_err;
+
+normalize_runlists:
+	err = ntfs_deleted_runlists_normalize(&runlists, &normalized_rl);
+	if (err) {
+		ntfs_error(sb,
+			   "Failed to normalize deleted runlists. Leaving inconsistent metadata.\n");
+		if (!first_err)
+			first_err = err;
+	} else if (normalized_rl) {
+		err = ntfs_cluster_free_from_rl(ni->vol, normalized_rl);
+		if (err) {
+			ntfs_error(sb,
+				   "Failed to free attribute clusters. Leaving inconsistent metadata.\n");
+			if (!first_err)
+				first_err = err;
+		}
+	}
+
+	kvfree(normalized_rl);
+	ntfs_deleted_runlists_free(&runlists);
+	ntfs_release_dirty_clusters(ni->vol, ni->i_dealloc_clusters);
+	return first_err;
 }
 
 bool ntfs_deleted_attribute_reclaimable(__le32 type, u8 name_len, bool recovery)
@@ -521,9 +919,94 @@ static bool ntfs_deleted_reclaim_inode(struct ntfs_inode *ni)
 			!ni->vol->sb->s_root);
 }
 
+static int ntfs_retire_deleted_attribute(struct ntfs_inode *ni)
+{
+	struct ntfs_log_handle *handle;
+	struct ntfs_inode *base_ni;
+	int abort_err;
+	int credits;
+	int err;
+
+	/* Mount recovery retires the entire inode after reclaiming its runs. */
+	if (!ni->vol->sb->s_root)
+		return 0;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return 0;
+	credits = ntfs_attr_rm_empty_log_credits(ni->vol,
+			NInoAttrList(base_ni),
+			NInoAttrListNonResident(base_ni));
+	if (credits < 0)
+		return credits;
+	handle = ntfs_log_begin(ni->vol, credits);
+	if (IS_ERR(handle))
+		return PTR_ERR(handle);
+	mutex_lock(&base_ni->mrec_lock);
+	err = ntfs_attr_rm_empty_transacted(handle, ni);
+	mutex_unlock(&base_ni->mrec_lock);
+	if (err) {
+		abort_err = ntfs_log_abort(handle);
+		if (abort_err)
+			return abort_err;
+		if (err == -ENOENT || err == -EOPNOTSUPP)
+			return 0;
+		return err;
+	}
+	return ntfs_log_commit(handle);
+}
+
 static int __ntfs_truncate_vfs(struct inode *vi, loff_t new_size,
 		loff_t i_size, bool holes, bool initialize_delalloc,
 		bool update_timestamps);
+static int ntfs_preserve_deleted_inode(struct ntfs_inode *ni, bool sync);
+
+int ntfs_reclaim_deleted_attribute(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	s64 allocated_before;
+	int err;
+
+	if (!ni->vol->journal || !ntfs_deleted_reclaim_inode(ni) ||
+	    !NInoNonResident(ni))
+		return -EOPNOTSUPP;
+	if (!ni->data_size && ni->allocated_size <= 0)
+		return ntfs_retire_deleted_attribute(ni);
+	truncate_setsize(vi, 0);
+	for (;;) {
+		allocated_before = ni->allocated_size;
+		err = __ntfs_truncate_vfs(vi, 0, 1, true, false, false);
+		if (err)
+			return err;
+		if (ni->allocated_size <= 0)
+			return ntfs_retire_deleted_attribute(ni);
+		if (ni->allocated_size >= allocated_before)
+			return 0;
+		cond_resched();
+	}
+}
+
+static void ntfs_reclaim_oversized_deleted_inode(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_inode_retirement retire = { };
+	int limit;
+	int credits;
+
+	/* Shrink multi-extent data before eviction makes the base inode ungrabbable. */
+	if (!S_ISREG(vi->i_mode) || !NInoNonResident(ni) ||
+	    !NInoAttrList(ni) || !ni->allocated_size || current_work() ||
+	    !(vi->i_sb->s_flags & SB_ACTIVE))
+		return;
+	limit = ntfs_log_transaction_credits_limit(ni->vol);
+	if (limit < 0)
+		return;
+	mutex_lock(&ni->mrec_lock);
+	credits = ntfs_deleted_inode_retire_credits(ni, &retire);
+	mutex_unlock(&ni->mrec_lock);
+	ntfs_free_inode_retirement(&retire);
+	if (credits == -E2BIG || credits > limit)
+		ntfs_reclaim_deleted_attribute(vi);
+}
 
 /**
  * ntfs_drain_deferred_evictions - evict inodes a checkpoint kept cached
@@ -551,20 +1034,97 @@ int ntfs_drop_big_inode(struct inode *inode)
 {
 	struct ntfs_inode *ni = NTFS_I(inode);
 
+	if (ni->vol->journal && !inode->i_nlink && NInoAttr(ni) &&
+	    ni->type == AT_ATTRIBUTE_LIST && NInoNonResident(ni) &&
+	    (mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+	     mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK))) {
+		int err;
+
+		atomic_inc(&inode->i_count);
+		spin_unlock(&inode->i_lock);
+		err = ntfs_log_wait_inode(inode);
+		if (!err)
+			err = ntfs_write_and_wait_range(inode, 0, LLONG_MAX);
+		if (err) {
+			NVolSetRecoveryNeeded(ni->vol);
+			NVolSetErrors(ni->vol);
+			NVolSetShutdown(ni->vol);
+			inode->i_sb->s_flags |= SB_RDONLY;
+			ntfs_error(inode->i_sb,
+				   "Cannot preserve deleted attribute list (error %d).",
+				   err);
+		}
+		spin_lock(&inode->i_lock);
+		if (!atomic_dec_and_test(&inode->i_count))
+			return 0;
+	}
+
+	/*
+	 * Deleting an unlinked inode begins a transaction, which may need a
+	 * checkpoint to reclaim log space.  If the checkpoint's own writeback
+	 * dropped the last reference, that nested checkpoint would wait for
+	 * itself.  Keep the inode cached and let the checkpoint evict it after
+	 * releasing its lock.
+	 */
+	if (ni->vol->journal && !inode->i_nlink && !NInoAttr(ni) &&
+	    !NInoRetired(ni) && !NVolShutdown(ni->vol) &&
+	    READ_ONCE(ni->vol->checkpoint_owner) == current &&
+	    (inode->i_sb->s_flags & SB_ACTIVE)) {
+		int err = xa_insert(&ni->vol->deferred_evictions, ni->mft_no,
+				    xa_mk_value(1), GFP_ATOMIC);
+
+		if (!err || err == -EBUSY)
+			return 0;
+	}
+
+	if (ni->vol->journal && !inode->i_nlink && !NInoAttr(ni) &&
+	    NInoBeingDeleted(ni) && !NVolShutdown(ni->vol)) {
+		int err;
+
+		atomic_inc(&inode->i_count);
+		spin_unlock(&inode->i_lock);
+		ntfs_reclaim_oversized_deleted_inode(inode);
+		/* Keep the MFT image available to writeback through eviction. */
+		err = ntfs_preserve_deleted_inode(ni, false);
+		if (err) {
+			NVolSetRecoveryNeeded(ni->vol);
+			NVolSetErrors(ni->vol);
+			NVolSetShutdown(ni->vol);
+			inode->i_sb->s_flags |= SB_RDONLY;
+			ntfs_error(inode->i_sb,
+				   "Cannot preserve deleting inode 0x%llx (error %d).",
+				   (unsigned long long)ni->mft_no, err);
+		}
+		spin_lock(&inode->i_lock);
+		if (!atomic_dec_and_test(&inode->i_count))
+			return 0;
+	}
+
 	if (!inode_unhashed(inode) && inode_state_read_once(inode) & I_SYNC) {
-		if (ni->type == AT_DATA || ni->type == AT_INDEX_ALLOCATION) {
+		if (ni->type == AT_DATA || ni->type == AT_INDEX_ALLOCATION ||
+		    ni->type == AT_EA) {
 			if (!inode->i_nlink) {
 				struct ntfs_inode *ni = NTFS_I(inode);
+				bool reclaim_deleted_attr;
 
-				if (ni->data_size == 0)
+				reclaim_deleted_attr = ni->vol->journal &&
+					ntfs_deleted_reclaim_inode(ni) &&
+					NInoNonResident(ni) &&
+					(ni->data_size || ni->allocated_size > 0);
+				if (ni->data_size == 0 && !reclaim_deleted_attr)
 					return 0;
 
 				/* To avoid evict_inode call simultaneously */
 				atomic_inc(&inode->i_count);
 				spin_unlock(&inode->i_lock);
 
-				truncate_setsize(VFS_I(ni), 0);
-				ntfs_truncate_vfs(VFS_I(ni), 0, 1);
+				if (reclaim_deleted_attr)
+					ntfs_reclaim_deleted_attribute(VFS_I(ni));
+				else {
+					truncate_setsize(VFS_I(ni), 0);
+					__ntfs_truncate_vfs(VFS_I(ni), 0, 1,
+							true, false, false);
+				}
 
 				sb_start_intwrite(inode->i_sb);
 				i_size_write(inode, 0);
@@ -2644,14 +3204,203 @@ void ntfs_clear_extent_inode(struct ntfs_inode *ni)
 	ntfs_destroy_extent_inode(ni);
 }
 
-static int ntfs_delete_base_inode(struct ntfs_inode *ni)
+static int ntfs_preserve_deleted_record(struct ntfs_inode *ni, bool sync)
 {
-	struct super_block *sb = ni->vol->sb;
+	struct mft_record *m;
 	int err;
+
+	if (!NInoDirty(ni))
+		return 0;
+	if (sync) {
+		err = ntfs_prepare_mft_record_write(ni);
+		if (err)
+			return err;
+	}
+	m = map_mft_record(ni);
+	if (IS_ERR(m))
+		return PTR_ERR(m);
+	err = sync ? write_mft_record(ni, m, 1) : ntfs_stage_mft_record(ni, m);
+	unmap_mft_record(ni);
+	return err;
+}
+
+/*
+ * Stage the dirty MFT images before eviction can hide the private copies
+ * from checkpoint writeback. A retained orphan requests synchronous I/O.
+ */
+static int ntfs_preserve_deleted_inode(struct ntfs_inode *ni, bool sync)
+{
+	int err, ret, i;
+
+	mutex_lock(&ni->mrec_lock);
+	err = ntfs_preserve_deleted_record(ni, sync);
+	mutex_lock(&ni->extent_lock);
+	for (i = 0; i < ni->nr_extents; i++) {
+		struct ntfs_inode *ext_ni = ni->ext.extent_ntfs_inos[i];
+
+		mutex_lock(&ext_ni->mrec_lock);
+		ret = ntfs_preserve_deleted_record(ext_ni, sync);
+		mutex_unlock(&ext_ni->mrec_lock);
+		if (!err)
+			err = ret;
+	}
+	mutex_unlock(&ni->extent_lock);
+	mutex_unlock(&ni->mrec_lock);
+	return err;
+}
+
+static void ntfs_preserve_failed_retirement(struct ntfs_inode *ni)
+{
+	int err;
+
+	NVolSetRecoveryNeeded(ni->vol);
+	NVolSetErrors(ni->vol);
+	if (NVolShutdown(ni->vol))
+		return;
+	err = ntfs_preserve_deleted_inode(ni, true);
+	if (err) {
+		NVolSetShutdown(ni->vol);
+		ni->vol->sb->s_flags |= SB_RDONLY;
+		ntfs_error(ni->vol->sb,
+			   "Cannot preserve deleted inode 0x%llx (error %d); stopping writes.",
+			   (unsigned long long)ni->mft_no, err);
+	}
+}
+
+static int __ntfs_delete_base_inode(struct ntfs_inode *ni, bool recovery)
+{
+	struct ntfs_inode_retirement retire = { };
+	struct ntfs_deleted_runlist *runlist;
+	struct super_block *sb = ni->vol->sb;
+	struct ntfs_log_handle *handle;
+	struct ntfs_inode *ext_ni;
+	s64 first_mismatch = -1;
+	int abort_err;
+	int credits;
+	unsigned int delayed_clusters;
+	int credit_limit;
+	int err = -EOPNOTSUPP;
+	const char *retire_stage = "journal reservation";
 
 	if (NInoAttr(ni) || ni->nr_extents == -1)
 		return 0;
+	if (ni->vol->journal) {
+		if (!NInoBeingDeleted(ni))
+			return 0;
+		delayed_clusters = ni->i_dealloc_clusters;
+		credits = ntfs_deleted_inode_retire_credits(ni, &retire);
+		if (credits < 0) {
+			err = credits;
+			goto retire_close;
+		}
+		{
+			credit_limit = ntfs_log_transaction_credits_limit(ni->vol);
+			if (credit_limit < 0) {
+				err = credit_limit;
+				goto retire_close;
+			}
+			if (credits > credit_limit) {
+				err = -E2BIG;
+				goto retire_close;
+			}
+			/*
+			 * Retirement is one indivisible transaction. Reserve its full
+			 * credit bound before the first bitmap or MFT record mutation.
+			 */
+			if (recovery)
+				handle = ntfs_log_begin_mount_full(ni->vol, credits);
+			else
+				handle = ntfs_log_begin_full_reservation(ni->vol, credits);
+			if (IS_ERR(handle)) {
+				err = PTR_ERR(handle);
+				goto retire_close;
+			}
+			mutex_lock(&ni->mrec_lock);
+			retire_stage = "MFT preflight";
+			err = ntfs_mft_records_retire_preflight(ni, retire.mft_records,
+								retire.nr_records);
+			list_for_each_entry(runlist, &retire.runlists, link) {
+				if (err)
+					break;
+				retire_stage = "cluster preflight";
+				err = ntfs_cluster_free_from_rl_preflight_with_mismatch(ni->vol,
+											runlist->rl,
+						&first_mismatch);
+				if (err && first_mismatch >= 0)
+					ntfs_error(sb,
+						"Deleted inode 0x%llx cluster mismatch in %s runlist (source MFT 0x%llx, attribute type 0x%x, name length %u, lowest VCN 0x%llx).",
+						(unsigned long long)ni->mft_no,
+						runlist->cached ? "cached" :
+							"on-disk",
+						(unsigned long long)
+							runlist->source_mft_no,
+						(unsigned int)
+							runlist->source_type,
+						(unsigned int)
+							runlist->source_name_len,
+						(unsigned long long)
+							runlist->source_lowest_vcn);
+			}
+			if (!err && retire.normalized_rl) {
+				retire_stage = "cluster deallocation";
+				err = ntfs_cluster_free_from_rl_packed(handle,
+						ni->vol, retire.normalized_rl);
+			}
+			if (!err) {
+				retire_stage = "MFT retirement";
+				err = ntfs_mft_records_retire_transacted(handle,
+								    ni, retire.mft_records,
+							    retire.nr_records);
+			}
+			mutex_unlock(&ni->mrec_lock);
+			if (err) {
+				abort_err = ntfs_log_abort(handle);
+				if (abort_err) {
+					retire_stage = "journal abort";
+					err = abort_err;
+				}
+			} else {
+				retire_stage = "journal commit";
+				err = ntfs_log_commit(handle);
+			}
+		}
 
+retire_close:
+		ntfs_free_inode_retirement(&retire);
+		if (err == -E2BIG) {
+			if (recovery)
+				return err;
+			/* Mount recovery can shrink the attributes in bounded steps. */
+			NVolSetRecoveryNeeded(ni->vol);
+			retire_stage = "orphan preservation";
+			err = ntfs_preserve_deleted_inode(ni, true);
+		}
+		if (first_mismatch >= 0) {
+			NVolSetErrors(ni->vol);
+			NVolSetShutdown(ni->vol);
+			sb->s_flags |= SB_RDONLY;
+			ntfs_error(sb,
+				"Stopping writes: deleted inode 0x%llx references free cluster LCN %lld.",
+				(unsigned long long)ni->mft_no,
+				(long long)first_mismatch);
+		}
+		if (err)
+			ntfs_preserve_failed_retirement(ni);
+		ntfs_release_dirty_clusters(ni->vol, delayed_clusters);
+		ni->i_dealloc_clusters = 0;
+		while (ni->nr_extents) {
+			ext_ni = ni->ext.extent_ntfs_inos[0];
+			ntfs_inode_close(ext_ni);
+		}
+		if (err)
+			ntfs_error(sb,
+				"Failed to retire deleted inode 0x%llx (%llu MFT records, stage %s, error %d).",
+				(unsigned long long)ni->mft_no,
+				(unsigned long long)retire.nr_records, retire_stage, err);
+		return err;
+	}
+	if (recovery || sb_rdonly(sb))
+		return -EROFS;
 	err = ntfs_non_resident_dealloc_clusters(ni);
 
 	/*
@@ -2673,6 +3422,11 @@ static int ntfs_delete_base_inode(struct ntfs_inode *ni)
 	return err;
 }
 
+static int ntfs_delete_base_inode(struct ntfs_inode *ni)
+{
+	return __ntfs_delete_base_inode(ni, false);
+}
+
 struct ntfs_recovery_attr_ref {
 	u64 mft_no;
 	u16 instance;
@@ -2692,31 +3446,75 @@ struct ntfs_recovery_attr_ref {
 void ntfs_evict_big_inode(struct inode *vi)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_inode *base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	int err;
+
+	/*
+	 * Umount's sync may give up while checkpoint writeback is still
+	 * journaling metadata, e.g. a FILE_NAME update dirtying the parent's
+	 * INDX block.  Write such pages back here instead of dropping them,
+	 * or the journal is later stopped clean without them.
+	 */
+	if (ni->vol->journal && !NVolShutdown(ni->vol) && vi->i_nlink &&
+	    mapping_tagged(&vi->i_data, PAGECACHE_TAG_DIRTY) &&
+	    base_ni && VFS_I(base_ni)->i_nlink) {
+		if (READ_ONCE(ni->vol->checkpoint_owner) == current)
+			err = -EDEADLK;
+		else
+			err = ntfs_log_wait_inode(vi);
+		if (!err)
+			err = ntfs_write_and_wait_range(vi, 0, LLONG_MAX);
+		if (err) {
+			NVolSetErrors(ni->vol);
+			ntfs_error(vi->i_sb,
+				   "Failed to write back dirty pages of inode 0x%llx (type 0x%x, error %d).",
+				   (unsigned long long)ni->mft_no,
+				   le32_to_cpu(ni->type), err);
+		}
+	}
 
 	truncate_inode_pages_final(&vi->i_data);
 
 	if (!vi->i_nlink) {
-		if (!NInoAttr(ni)) {
+		if (NInoRetired(ni)) {
+			xa_erase(&ni->vol->retired_mft_records, ni->mft_no);
+		} else if (!NInoAttr(ni)) {
 			/* Never called with extent inodes */
 			WARN_ON(ni->nr_extents == -1);
 			ntfs_delete_base_inode(ni);
 		}
-		goto release;
+		goto clear_extents;
 	}
 
 	if (NInoDirty(ni)) {
+		/* Forced shutdown leaves durable metadata to journal recovery. */
+		if (NVolShutdown(ni->vol)) {
+			NInoClearAttrListDirty(ni);
+			NInoClearDirty(ni);
+			goto clear_extents;
+		}
 		/* Committing the inode also commits all extent inodes. */
-		ntfs_commit_inode(vi);
+		err = ntfs_commit_inode(vi);
 
-		if (NInoDirty(ni)) {
-			ntfs_debug("Failed to commit dirty inode 0x%llx.  Losing data!",
-				   ni->mft_no);
+		if (err || NInoDirty(ni)) {
+			NVolSetErrors(ni->vol);
+			if (err)
+				ntfs_error(vi->i_sb,
+					   "Failed to commit dirty inode 0x%llx (error %d). Losing data.",
+					   (unsigned long long)ni->mft_no, err);
+			else
+				ntfs_error(vi->i_sb,
+					   "Inode 0x%llx remains dirty after commit. Losing data.",
+					   (unsigned long long)ni->mft_no);
 			NInoClearAttrListDirty(ni);
 			NInoClearDirty(ni);
 		}
 	}
 
+clear_extents:
 	/* No need to lock at this stage as no one else has a reference. */
+	if (ni->delalloc_metadata)
+		atomic64_sub(ni->delalloc_metadata, &ni->vol->delalloc_metadata);
 	if (ni->nr_extents > 0) {
 		int i;
 
@@ -2728,18 +3526,8 @@ void ntfs_evict_big_inode(struct inode *vi)
 		kvfree(ni->ext.extent_ntfs_inos);
 	}
 
-release:
 	clear_inode(vi);
 	__ntfs_clear_inode(ni);
-
-	if (NInoAttr(ni)) {
-		/* Release the base inode if we are holding it. */
-		if (ni->nr_extents == -1) {
-			iput(VFS_I(ni->ext.base_ntfs_ino));
-			ni->nr_extents = 0;
-			ni->ext.base_ntfs_ino = NULL;
-		}
-	}
 
 	if (!atomic_dec_and_test(&ni->count))
 		WARN_ON(1);
