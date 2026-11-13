@@ -1595,7 +1595,7 @@ static bool ntfs_log_in_workqueue(void)
 	return current_work();
 }
 
-static __maybe_unused struct ntfs_log *ntfs_log_try_pin_size_update(struct ntfs_volume *vol)
+struct ntfs_log *ntfs_log_try_pin_size_update(struct ntfs_volume *vol)
 {
 	struct ntfs_log *log;
 
@@ -1620,7 +1620,7 @@ out_journal:
 	return NULL;
 }
 
-static __maybe_unused void ntfs_log_unpin_size_update(struct ntfs_log *log)
+void ntfs_log_unpin_size_update(struct ntfs_log *log)
 {
 	up_read(&log->transaction_lock);
 	up_read(&log->admission_lock);

@@ -185,6 +185,10 @@ int ntfs_log_bitmap_update(struct ntfs_log_handle *handle, struct inode *vi,
 int ntfs_log_bitmap_clear_runs(struct ntfs_log_handle *handle,
 		struct inode *vi, const struct runlist_element *runs,
 		unsigned int nr_runs);
+int ntfs_log_nonresident_value_update_credits(struct ntfs_volume *vol,
+		u32 bytes, bool has_undo);
+int ntfs_log_nonresident_value_prefix_credits(struct ntfs_volume *vol,
+		u32 max_bytes);
 int ntfs_log_nonresident_value_update(struct ntfs_log_handle *handle,
 		struct inode *vi, u64 byte_pos, const u8 *old_data,
 		const u8 *new_data, u32 bytes, u64 *lsn_out);
@@ -199,5 +203,60 @@ struct ntfs_new_attribute_sizes {
 	__le64 data_size;
 	__le64 total_size;
 } __packed;
+
+int ntfs_log_mft_record_credits(struct ntfs_volume *vol);
+int ntfs_log_mft_attribute_credits(struct ntfs_volume *vol, u16 undo_len,
+		u16 redo_len);
+int ntfs_log_mft_record_initialize(struct ntfs_log_handle *handle, u64 mft_no,
+		const struct mft_record *record, u64 *lsn_out);
+int ntfs_log_mft_record_update(struct ntfs_log_handle *handle, u64 mft_no,
+		const struct mft_record *before, const struct mft_record *after,
+		u64 *lsn_out);
+int ntfs_log_mft_record_deallocate(struct ntfs_log_handle *handle, u64 mft_no,
+		const struct mft_record *record, u64 *lsn_out);
+int ntfs_log_mft_attribute_create(struct ntfs_log_handle *handle, u64 mft_no,
+		u16 record_off, const struct attr_record *attr, u16 attr_len,
+		u64 *lsn_out);
+int ntfs_log_mft_attribute_delete(struct ntfs_log_handle *handle, u64 mft_no,
+		u16 record_off, const struct attr_record *attr, u16 attr_len,
+		u64 *lsn_out);
+int ntfs_log_mft_resident_update(struct ntfs_log_handle *handle, u64 mft_no,
+		u16 record_off, u16 attr_off, const void *old_data, u16 old_len,
+		const void *new_data, u16 new_len, u64 *lsn_out);
+int ntfs_log_mft_mapping_pairs_credits(struct ntfs_volume *vol,
+		u16 old_len, u16 new_len);
+int ntfs_log_mft_mapping_pairs_update(struct ntfs_log_handle *handle,
+		u64 mft_no, u16 record_off, u16 attr_off,
+		const void *old_pairs, u16 old_len,
+		const void *new_pairs, u16 new_len, u64 *lsn_out);
+/* The locked variants require the $MFT runlist write lock. */
+int ntfs_log_mft_mapping_pairs_locked(struct ntfs_log_handle *handle,
+				      u64 mft_no, u16 record_off, u16 attr_off,
+				      const void *old_pairs, u16 old_len,
+				      const void *new_pairs, u16 new_len, u64 *lsn_out);
+int ntfs_log_mft_attribute_sizes_credits(struct ntfs_volume *vol,
+		bool has_compressed_size);
+int ntfs_log_mft_attribute_sizes_update(struct ntfs_log_handle *handle,
+		u64 mft_no, u16 record_off,
+		const struct ntfs_new_attribute_sizes *old_sizes,
+		const struct ntfs_new_attribute_sizes *new_sizes,
+		bool has_compressed_size, u64 *lsn_out);
+struct ntfs_log *ntfs_log_try_pin_size_update(struct ntfs_volume *vol);
+void ntfs_log_unpin_size_update(struct ntfs_log *log);
+int ntfs_log_mft_attribute_sizes_coalesce(struct ntfs_log *log, u64 mft_no,
+		u16 record_off, const struct ntfs_new_attribute_sizes *old_sizes,
+		const struct ntfs_new_attribute_sizes *new_sizes,
+		bool has_compressed_size, u64 current_lsn, u64 *lsn_out);
+int ntfs_log_mft_mapping_sizes_coalesce(struct ntfs_log *log, u64 mft_no,
+		u16 record_off, u16 mapping_off, const void *old_pairs,
+		const void *new_pairs, u16 pairs_len,
+		const struct ntfs_new_attribute_sizes *old_sizes,
+		const struct ntfs_new_attribute_sizes *new_sizes,
+		u64 current_lsn, u64 *lsn_out);
+int ntfs_log_mft_attribute_sizes_locked(struct ntfs_log_handle *handle,
+					u64 mft_no, u16 record_off,
+					const struct ntfs_new_attribute_sizes *old_sizes,
+					const struct ntfs_new_attribute_sizes *new_sizes,
+					bool has_compressed_size, u64 *lsn_out);
 
 #endif /* _LINUX_NTFS_JOURNAL_H */
