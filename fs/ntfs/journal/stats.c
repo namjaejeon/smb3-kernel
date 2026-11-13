@@ -448,3 +448,20 @@ void ntfs_log_replay_stats_exit(void)
 	debugfs_remove_recursive(ntfs_log_replay_debugfs_dir);
 	ntfs_log_replay_debugfs_dir = NULL;
 }
+
+void ntfs_log_replay_account(const struct ntfs_volume *vol,
+		const struct ntfs_lfs_record_hdr *hdr, u8 phase, u16 op,
+		u8 outcome, int error)
+{
+	const char *device = vol && vol->sb ? vol->sb->s_id : "unknown";
+	u64 lsn = hdr ? le64_to_cpu(hdr->this_lsn) : 0;
+	u32 transaction_id = hdr ? le32_to_cpu(hdr->transact_id) : 0;
+
+	if (phase < NTFS_LOG_REPLAY_PHASE_COUNT &&
+	    op < NTFS_LOG_REPLAY_OPCODE_COUNT &&
+	    outcome < NTFS_LOG_REPLAY_OUTCOME_COUNT)
+		atomic64_inc(&ntfs_log_replay_stats[phase][op][outcome]);
+
+	trace_ntfs_log_replay_record(device, phase, op, lsn, transaction_id,
+			outcome, error);
+}

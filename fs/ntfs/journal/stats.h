@@ -168,4 +168,8 @@ static inline u64 ntfs_log_task_cpu_time(void)
 	return user + system;
 }
 
+void ntfs_log_replay_account(const struct ntfs_volume *vol,
+		const struct ntfs_lfs_record_hdr *hdr, u8 phase, u16 op,
+		u8 outcome, int error);
+
 #endif /* _LINUX_NTFS_JOURNAL_STATS_H */
