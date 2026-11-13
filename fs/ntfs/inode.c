@@ -423,6 +423,23 @@ void ntfs_free_big_inode(struct inode *inode)
 	kmem_cache_free(ntfs_big_inode_cache, NTFS_I(inode));
 }
 
+struct ntfs_deleted_runlist {
+	struct list_head link;
+	struct runlist_element *rl;
+	u64 source_mft_no;
+	u64 source_lowest_vcn;
+	u32 source_type;
+	u8 source_name_len;
+	bool cached;
+};
+
+struct ntfs_inode_retirement {
+	struct list_head runlists;
+	struct runlist_element *normalized_rl;
+	struct ntfs_mft_retire_record *mft_records;
+	u64 nr_records;
+};
+
 static int ntfs_non_resident_dealloc_clusters(struct ntfs_inode *ni)
 {
 	struct super_block *sb = ni->vol->sb;
@@ -1371,7 +1388,6 @@ view_index_meta:
 					goto unm_err_out;
 				}
 
-
 				if (a->data.non_resident.compression_unit) {
 					ni->itype.compressed.block_size = 1U <<
 							(a->data.non_resident.compression_unit +
@@ -2129,7 +2145,6 @@ int ntfs_read_inode_mount(struct inode *vi)
 	/* Initialize the ntfs specific part of @vi. */
 	ntfs_init_big_inode(vi);
 
-
 	/* Setup the data attribute. It is special as it is mst protected. */
 	NInoSetNonResident(ni);
 	NInoSetMstProtected(ni);
@@ -2569,6 +2584,12 @@ static int ntfs_delete_base_inode(struct ntfs_inode *ni)
 	return err;
 }
 
+struct ntfs_recovery_attr_ref {
+	u64 mft_no;
+	u16 instance;
+	bool seen;
+};
+
 /*
  * ntfs_evict_big_inode - clean up the ntfs specific part of an inode
  * @vi:		vfs inode pending annihilation
@@ -2705,67 +2726,142 @@ int ntfs_show_options(struct seq_file *sf, struct dentry *root)
 	return 0;
 }
 
-/*
- * The caller must hold @vi's mapping invalidate lock.
- */
-static int __ntfs_extend_initialized_size(struct inode *vi,
-					  const loff_t offset,
-					  const loff_t new_size)
+static int __ntfs_set_initialized_size_journaled(struct ntfs_inode *ni,
+		loff_t new_size, bool ordered_data, bool pagefault)
+{
+	struct ntfs_inode *mrec_ni;
+	struct ntfs_log_handle *handle;
+	int abort_err;
+	int credits;
+	int err;
+
+	if (!ni)
+		return -EINVAL;
+	mrec_ni = ntfs_base_inode(ni);
+	if (!mrec_ni)
+		return -EINVAL;
+	if (!ni->vol->journal) {
+		mutex_lock(&mrec_ni->mrec_lock);
+		err = ntfs_attr_set_initialized_size(ni, new_size);
+		mutex_unlock(&mrec_ni->mrec_lock);
+		return err;
+	}
+	credits = ntfs_attr_initialized_grow_log_credits(ni->vol,
+			NInoSparse(ni) || NInoCompressed(ni));
+	if (credits < 0)
+		return credits;
+	handle = pagefault ? ntfs_log_begin_locked(ni->vol, credits) :
+		ntfs_log_begin_bounded(ni->vol, credits);
+	if (IS_ERR(handle))
+		return PTR_ERR(handle);
+	if (ordered_data) {
+		err = ntfs_log_ordered_data(handle);
+		if (err) {
+			abort_err = ntfs_log_abort(handle);
+			return abort_err ? abort_err : err;
+		}
+	}
+	mutex_lock(&mrec_ni->mrec_lock);
+	err = ntfs_attr_initialized_grow_transacted(handle, ni, new_size);
+	if (err) {
+		abort_err = ntfs_log_abort(handle);
+		if (abort_err)
+			err = abort_err;
+	} else {
+		err = ntfs_log_commit(handle);
+	}
+	mutex_unlock(&mrec_ni->mrec_lock);
+	return err;
+}
+
+int ntfs_set_initialized_size_journaled(struct ntfs_inode *ni,
+		loff_t new_size)
+{
+	return __ntfs_set_initialized_size_journaled(ni, new_size, false, false);
+}
+
+int ntfs_set_initialized_size_fault(struct ntfs_inode *ni,
+		loff_t new_size, bool ordered_data)
+{
+	return __ntfs_set_initialized_size_journaled(ni, new_size, ordered_data, true);
+}
+
+int ntfs_write_and_wait_range(struct inode *vi, loff_t start, loff_t end)
+{
+	int err, wait_err;
+
+	/* A retryable submission error must not hide a completion error. */
+	err = filemap_fdatawrite_range(vi->i_mapping, start, end);
+	if (err == -EIO) {
+		filemap_check_errors(vi->i_mapping);
+		return err;
+	}
+	wait_err = filemap_fdatawait_range(vi->i_mapping, start, end);
+	if (wait_err && (!err || err == -EAGAIN))
+		err = wait_err;
+	return err;
+}
+
+int ntfs_extend_initialized_size_locked(struct inode *vi, const loff_t offset,
+		const loff_t new_size, bool sync_before_write)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
-	struct ntfs_inode *mrec_ni = ntfs_base_inode(ni);
-	loff_t old_init_size, clear_size;
+	loff_t old_init_size, zero_end, clear_size;
+	bool ordered_data = false;
 	unsigned long flags;
-	int err = 0;
+	int err;
 
 	lockdep_assert_held_write(&vi->i_mapping->invalidate_lock);
-
-	if (!NInoNonResident(ni))
-		return -EINVAL;
 
 	read_lock_irqsave(&ni->size_lock, flags);
 	old_init_size = ni->initialized_size;
 	read_unlock_irqrestore(&ni->size_lock, flags);
 
+	if (!NInoNonResident(ni))
+		return -EINVAL;
 	if (old_init_size >= new_size)
-		goto out;
+		return 0;
 
 	err = ntfs_attr_map_whole_runlist(ni);
 	if (err)
-		goto out;
+		return err;
 
+	/*
+	 * Async or short writes can leave part of their target unwritten, so
+	 * initialize that tail as well as the gap before publishing its size.
+	 */
+	zero_end = (sync_before_write || !ni->vol->journal) ? new_size : offset;
 	if (!NInoCompressed(ni)) {
-		/*
-		 * Zeroing skips holes, so discard cached uninitialized bytes
-		 * before making them visible to writes or shared mappings.
-		 */
 		clear_size = max_t(loff_t, i_size_read(vi), new_size);
 		truncate_pagecache_range(vi, old_init_size, clear_size - 1);
-
-		if (old_init_size < offset) {
+		if (old_init_size < zero_end) {
 			err = iomap_zero_range(vi, old_init_size,
-					       offset - old_init_size,
+					       zero_end - old_init_size,
 					       NULL, ntfs_seek_iomap_next,
 					       &ntfs_iomap_folio_ops, NULL);
 			if (err)
-				goto out;
+				return err;
+			if (sync_before_write) {
+				err = ntfs_write_and_wait_range(vi,
+						old_init_size, zero_end - 1);
+				if (err)
+					return err;
+				ordered_data = true;
+			}
 		}
 	}
 
-	mutex_lock(&mrec_ni->mrec_lock);
-	err = ntfs_attr_set_initialized_size(ni, new_size);
-	mutex_unlock(&mrec_ni->mrec_lock);
-out:
-	return err;
+	return __ntfs_set_initialized_size_journaled(ni, new_size, ordered_data, false);
 }
 
 int ntfs_extend_initialized_size(struct inode *vi, const loff_t offset,
-				 const loff_t new_size)
+		const loff_t new_size, bool sync_before_write)
 {
 	int err;
 
 	filemap_invalidate_lock(vi->i_mapping);
-	err = __ntfs_extend_initialized_size(vi, offset, new_size);
+	err = ntfs_extend_initialized_size_locked(vi, offset, new_size,
+			sync_before_write);
 	filemap_invalidate_unlock(vi->i_mapping);
 	return err;
 }
@@ -2791,8 +2887,10 @@ int ntfs_truncate_vfs(struct inode *vi, loff_t new_size, loff_t i_size)
 
 /*
  * ntfs_inode_sync_standard_information - update standard information attribute
+ * @handle:	journal transaction for an update
  * @vi:	inode to update standard information
  * @m:	mft record
+ * @changed:	if set, report whether an update is needed
  *
  * Return 0 on success or -errno on error.
  */
@@ -2883,14 +2981,6 @@ static int ntfs_inode_sync_standard_information(struct inode *vi, struct mft_rec
 	return err;
 }
 
-/*
- * ntfs_inode_sync_filename - update FILE_NAME attributes
- * @ni:	ntfs inode to update FILE_NAME attributes
- *
- * Update all FILE_NAME attributes for inode @ni in the index.
- *
- * Return 0 on success or error.
- */
 int ntfs_inode_sync_filename(struct ntfs_inode *ni)
 {
 	struct inode *index_vi;
@@ -4257,7 +4347,8 @@ err_unlock_folio:
 	return ret ? ret : written;
 }
 
-s64 ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count, u8 *buf, bool sync)
+static s64 __ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count,
+		u8 *buf, bool sync, bool grow)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
 	struct ntfs_inode *base_ni = ni->ext.base_ntfs_ino;
@@ -4269,6 +4360,15 @@ s64 ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count, u8 *buf, bool s
 	bool modified = false;
 
 	WARN_ON(!NInoAttr(ni));
+	/* The journal already recorded the allocation and size change. */
+	if (!grow && (pos < 0 || count < 0 || pos > ni->data_size ||
+	    count > ni->data_size - pos || !NInoNonResident(ni)))
+		return -EINVAL;
+	if (sync && NInoNonResident(ni)) {
+		ret = ntfs_log_wait_inode(vi);
+		if (ret)
+			return ret;
+	}
 
 	if (ntfs_inode_is_named_stream(ni)) {
 		if (NInoEncrypted(ni))
@@ -4302,11 +4402,13 @@ s64 ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count, u8 *buf, bool s
 
 	old_data_size = ni->data_size;
 	old_init_size = ni->initialized_size;
-	ret = ntfs_enlarge_attribute(vi, pos, count, ctx);
-	modified = ni->data_size != old_data_size ||
-		   ni->initialized_size != old_init_size;
-	if (ret)
-		goto out_ctx;
+	if (grow) {
+		ret = ntfs_enlarge_attribute(vi, pos, count, ctx);
+		modified = ni->data_size != old_data_size ||
+			   ni->initialized_size != old_init_size;
+		if (ret)
+			goto out_ctx;
+	}
 
 	if (!NInoNonResident(ni)) {
 		ret = __ntfs_inode_resident_attr_pwrite(vi, pos, count, buf, ctx,
@@ -4319,14 +4421,14 @@ s64 ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count, u8 *buf, bool s
 	ntfs_attr_put_search_ctx(ctx);
 	mutex_unlock(&mrec_ni->mrec_lock);
 	/* Attribute writes bypass iomap's delayed-allocation preparation. */
-	if (ntfs_inode_is_named_stream(ni)) {
+	if (grow && ntfs_inode_is_named_stream(ni)) {
 		/*
 		 * A failed write must not expose any newly initialized
 		 * data.  The stream ioctl caller holds the mapping
 		 * invalidate lock.
 		 */
-		ret = __ntfs_extend_initialized_size(vi, pos + count,
-				pos + count);
+		ret = ntfs_extend_initialized_size_locked(vi, pos + count,
+				pos + count, !!ni->vol->journal);
 		modified |= ni->initialized_size != old_init_size;
 		if (!ret)
 			ret = ntfs_attr_fallocate(ni, pos, count, true);
@@ -4348,6 +4450,18 @@ out_unlock:
 	if (modified && ntfs_inode_is_named_stream(ni))
 		ntfs_stream_update_base_time(base_ni);
 	return ret;
+}
+
+s64 ntfs_inode_attr_pwrite(struct inode *vi, s64 pos, s64 count, u8 *buf,
+		bool sync)
+{
+	return __ntfs_inode_attr_pwrite(vi, pos, count, buf, sync, true);
+}
+
+s64 ntfs_inode_attr_pwrite_existing(struct inode *vi, s64 pos, s64 count,
+		u8 *buf, bool sync)
+{
+	return __ntfs_inode_attr_pwrite(vi, pos, count, buf, sync, false);
 }
 
 struct folio *ntfs_get_locked_folio(struct address_space *mapping,
