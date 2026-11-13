@@ -1759,6 +1759,7 @@ out:
 	return err;
 }
 
+
 ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct file *file = iocb->ki_filp;
@@ -2227,6 +2228,7 @@ int ntfs_file_mmap_prepare(struct vm_area_desc *desc)
 			return err;
 	}
 
+
 	file_accessed(file);
 	desc->vm_ops = &ntfs_file_vm_ops;
 	return 0;
@@ -2434,9 +2436,7 @@ static int ntfs_allocate_range(struct ntfs_inode *ni, int mode, loff_t offset,
 		need_space = end_vcn - need_space;
 	else
 		need_space = end_vcn - start_vcn;
-	if (need_space > 0 &&
-	    need_space > (atomic64_read(&vol->free_clusters) -
-			  atomic64_read(&vol->dirty_clusters))) {
+	if (need_space > 0 && need_space > ntfs_available_data_clusters(vol)) {
 		err = -ENOSPC;
 		goto out;
 	}
@@ -2446,8 +2446,22 @@ static int ntfs_allocate_range(struct ntfs_inode *ni, int mode, loff_t offset,
 	err = ntfs_attr_fallocate(ni, offset, len,
 			mode & FALLOC_FL_KEEP_SIZE ? true : false);
 
-	if (!(mode & FALLOC_FL_KEEP_SIZE) && new_size != old_size)
+	if (!(mode & FALLOC_FL_KEEP_SIZE) && new_size != old_size) {
+		if (!err && NInoNonResident(ni) && offset > old_size)
+			truncate_pagecache(vi, old_size);
 		i_size_write(vi, ni->data_size);
+		pagecache_isize_extended(vi, old_size, ni->data_size);
+		if (!err && NInoNonResident(ni) &&
+		    ni->initialized_size == old_size &&
+		    ni->data_size > old_size &&
+		    ni->data_size <= ni->zeroed_size) {
+			err = ntfs_extend_initialized_size_locked(vi, ni->data_size,
+					ni->data_size, false);
+			/* Initialization failure must not undo the committed EOF. */
+			if (err)
+				i_size_write(vi, ni->data_size);
+		}
+	}
 out:
 	return err;
 }
@@ -2459,7 +2473,11 @@ static int ntfs_punch_hole(struct ntfs_inode *ni, int mode, loff_t offset,
 	struct ntfs_volume *vol = ni->vol;
 	struct inode *vi = VFS_I(ni);
 	loff_t end_offset;
+	loff_t range_end;
 	s64 start_vcn, end_vcn;
+	struct ntfs_log_handle *handle = NULL;
+	int abort_err;
+	int credits;
 	int err = 0;
 
 	loff_t offset_down = round_down(offset, max_t(unsigned int,
@@ -2469,14 +2487,19 @@ static int ntfs_punch_hole(struct ntfs_inode *ni, int mode, loff_t offset,
 		err = -EOPNOTSUPP;
 		goto out;
 	}
+	if (offset < 0 || len <= 0 ||
+	    check_add_overflow(offset, len, &range_end)) {
+		err = -EINVAL;
+		goto out;
+	}
 
 	if (offset >= ni->data_size)
 		goto out;
 
-	if (offset + len > ni->data_size)
+	if (range_end > ni->data_size)
 		end_offset = ni->data_size;
 	else
-		end_offset = offset + len;
+		end_offset = range_end;
 
 	err = filemap_write_and_wait_range(vi->i_mapping, offset_down, LLONG_MAX);
 	if (err)
@@ -2520,9 +2543,36 @@ static int ntfs_punch_hole(struct ntfs_inode *ni, int mode, loff_t offset,
 		end_vcn--;
 	}
 
+	if (vol->journal) {
+		credits = ntfs_attr_range_update_log_credits_for_inode(ni,
+				end_vcn - start_vcn, false, true);
+		if (credits < 0) {
+			err = credits;
+			goto out;
+		}
+		handle = ntfs_log_begin(vol, credits);
+		if (IS_ERR(handle)) {
+			err = PTR_ERR(handle);
+			handle = NULL;
+			goto out;
+		}
+	}
 	mutex_lock_nested(&mrec_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-	err = ntfs_non_resident_attr_punch_hole(ni, start_vcn,
-			end_vcn - start_vcn);
+	if (handle)
+		err = ntfs_non_resident_attr_punch_hole_transacted(handle, ni,
+				start_vcn, end_vcn - start_vcn);
+	else
+		err = ntfs_non_resident_attr_punch_hole(ni, start_vcn,
+				end_vcn - start_vcn);
+	if (handle) {
+		if (err) {
+			abort_err = ntfs_log_abort(handle);
+			if (abort_err)
+				err = abort_err;
+		} else {
+			err = ntfs_log_commit(handle);
+		}
+	}
 	mutex_unlock(&mrec_ni->mrec_lock);
 out:
 	return err;
@@ -2534,13 +2584,19 @@ static int ntfs_collapse_range(struct ntfs_inode *ni, loff_t offset, loff_t len)
 	struct ntfs_volume *vol = ni->vol;
 	struct inode *vi = VFS_I(ni);
 	loff_t old_size, new_size;
+	loff_t range_end;
 	s64 start_vcn, end_vcn;
+	struct ntfs_log_handle *handle = NULL;
+	int abort_err;
+	int credits;
 	int err;
 
 	loff_t offset_down = round_down(offset,
 			max_t(unsigned long, vol->cluster_size, PAGE_SIZE));
 
-	if ((offset & vol->cluster_size_mask) ||
+	if (offset < 0 || len <= 0 ||
+	    check_add_overflow(offset, len, &range_end) ||
+	    (offset & vol->cluster_size_mask) ||
 	    (len & vol->cluster_size_mask) ||
 	    offset >= ni->allocated_size) {
 		err = -EINVAL;
@@ -2549,7 +2605,7 @@ static int ntfs_collapse_range(struct ntfs_inode *ni, loff_t offset, loff_t len)
 
 	old_size = i_size_read(vi);
 	start_vcn = ntfs_bytes_to_cluster(vol, offset);
-	end_vcn = ntfs_bytes_to_cluster(vol, offset + len - 1) + 1;
+	end_vcn = ntfs_bytes_to_cluster(vol, range_end - 1) + 1;
 
 	if (ntfs_cluster_to_bytes(vol, end_vcn) > ni->allocated_size)
 		end_vcn = (round_up(ni->allocated_size - 1,
@@ -2564,9 +2620,36 @@ static int ntfs_collapse_range(struct ntfs_inode *ni, loff_t offset, loff_t len)
 
 	truncate_pagecache(vi, offset_down);
 
+	if (vol->journal) {
+		credits = ntfs_attr_range_update_log_credits_for_inode(ni,
+				end_vcn - start_vcn, false, true);
+		if (credits < 0) {
+			err = credits;
+			goto out;
+		}
+		handle = ntfs_log_begin(vol, credits);
+		if (IS_ERR(handle)) {
+			err = PTR_ERR(handle);
+			handle = NULL;
+			goto out;
+		}
+	}
 	mutex_lock_nested(&mrec_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-	err = ntfs_non_resident_attr_collapse_range(ni, start_vcn,
-			end_vcn - start_vcn);
+	if (handle)
+		err = ntfs_non_resident_attr_collapse_range_transacted(handle,
+				ni, start_vcn, end_vcn - start_vcn);
+	else
+		err = ntfs_non_resident_attr_collapse_range(ni, start_vcn,
+				end_vcn - start_vcn);
+	if (handle) {
+		if (err) {
+			abort_err = ntfs_log_abort(handle);
+			if (abort_err)
+				err = abort_err;
+		} else {
+			err = ntfs_log_commit(handle);
+		}
+	}
 	mutex_unlock(&mrec_ni->mrec_lock);
 
 	if (new_size != old_size)
@@ -2582,9 +2665,13 @@ static int ntfs_insert_range(struct ntfs_inode *ni, loff_t offset, loff_t len)
 	struct inode *vi = VFS_I(ni);
 	loff_t offset_down = round_down(offset,
 			max_t(unsigned long, vol->cluster_size, PAGE_SIZE));
-	loff_t alloc_size, end_offset = offset + len;
+	loff_t alloc_size, end_offset;
 	loff_t old_size, new_size;
+	loff_t range_bytes;
 	s64 start_vcn, end_vcn;
+	struct ntfs_log_handle *handle = NULL;
+	int abort_err;
+	int credits;
 	int err;
 
 	if (NVolDisableSparse(vol)) {
@@ -2592,7 +2679,9 @@ static int ntfs_insert_range(struct ntfs_inode *ni, loff_t offset, loff_t len)
 		goto out;
 	}
 
-	if ((offset & vol->cluster_size_mask) ||
+	if (offset < 0 || len <= 0 ||
+	    check_add_overflow(offset, len, &end_offset) ||
+	    (offset & vol->cluster_size_mask) ||
 	    (len & vol->cluster_size_mask) ||
 	     offset >= ni->allocated_size) {
 		err = -EINVAL;
@@ -2603,10 +2692,10 @@ static int ntfs_insert_range(struct ntfs_inode *ni, loff_t offset, loff_t len)
 	start_vcn = ntfs_bytes_to_cluster(vol, offset);
 	end_vcn = ntfs_bytes_to_cluster(vol, end_offset - 1) + 1;
 
-	new_size = old_size + ntfs_cluster_to_bytes(vol, end_vcn - start_vcn);
-	alloc_size = ni->allocated_size +
-		ntfs_cluster_to_bytes(vol, end_vcn - start_vcn);
-	if (alloc_size < 0) {
+	range_bytes = ntfs_cluster_to_bytes(vol, end_vcn - start_vcn);
+	if (range_bytes < 0 || check_add_overflow(old_size, range_bytes,
+			&new_size) || check_add_overflow(ni->allocated_size,
+			range_bytes, &alloc_size)) {
 		err = -EFBIG;
 		goto out;
 	}
@@ -2621,9 +2710,36 @@ static int ntfs_insert_range(struct ntfs_inode *ni, loff_t offset, loff_t len)
 
 	truncate_pagecache(vi, offset_down);
 
+	if (vol->journal) {
+		credits = ntfs_attr_range_update_log_credits_for_inode(ni,
+				end_vcn - start_vcn, false, false);
+		if (credits < 0) {
+			err = credits;
+			goto out;
+		}
+		handle = ntfs_log_begin(vol, credits);
+		if (IS_ERR(handle)) {
+			err = PTR_ERR(handle);
+			handle = NULL;
+			goto out;
+		}
+	}
 	mutex_lock_nested(&mrec_ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-	err = ntfs_non_resident_attr_insert_range(ni, start_vcn,
-			end_vcn - start_vcn);
+	if (handle)
+		err = ntfs_non_resident_attr_insert_range_transacted(handle, ni,
+				start_vcn, end_vcn - start_vcn);
+	else
+		err = ntfs_non_resident_attr_insert_range(ni, start_vcn,
+				end_vcn - start_vcn);
+	if (handle) {
+		if (err) {
+			abort_err = ntfs_log_abort(handle);
+			if (abort_err)
+				err = abort_err;
+		} else {
+			err = ntfs_log_commit(handle);
+		}
+	}
 	mutex_unlock(&mrec_ni->mrec_lock);
 
 	if (new_size != old_size)
@@ -2636,6 +2752,14 @@ out:
 		(FALLOC_FL_ALLOCATE_RANGE | FALLOC_FL_KEEP_SIZE |	\
 		 FALLOC_FL_INSERT_RANGE | FALLOC_FL_PUNCH_HOLE |	\
 		 FALLOC_FL_COLLAPSE_RANGE)
+
+static bool ntfs_fallocate_needs_writeback(struct ntfs_volume *vol, s64 needed)
+{
+	s64 available = ntfs_available_clusters(vol);
+
+	return atomic64_read(&vol->dirty_clusters) && needed <= available &&
+	       needed > available - ntfs_delalloc_headroom(vol);
+}
 
 long ntfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 {
@@ -2655,6 +2779,26 @@ long ntfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 
 	if (!NVolFreeClusterKnown(vol))
 		wait_event(vol->free_waitq, NVolFreeClusterKnown(vol));
+
+	/*
+	 * A preallocation can cross the limit in a single request. Give
+	 * outstanding writes a chance to publish their mappings before
+	 * taking inode locks. The range is an upper bound on demand.
+	 */
+	if (!(mode & FALLOC_FL_MODE_MASK) && READ_ONCE(vol->journal)) {
+		u64 bytes = (u64)len + ntfs_bytes_to_cluster_off(vol, offset);
+		s64 needed = DIV_ROUND_UP_ULL(bytes, vol->cluster_size);
+
+		if (ntfs_fallocate_needs_writeback(vol, needed)) {
+			try_to_writeback_inodes_sb(vol->sb, WB_REASON_FS_FREE_SPACE);
+			/* Writeback can defer mappings for lack of log credits. */
+			if (ntfs_fallocate_needs_writeback(vol, needed)) {
+				err = ntfs_log_reclaim(vol);
+				if (err)
+					return err;
+			}
+		}
+	}
 
 	if (NInoNonResident(ni) && !NInoFullyMapped(ni)) {
 		down_write(&ni->runlist.lock);
