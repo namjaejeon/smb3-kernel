@@ -15,7 +15,7 @@
 #include "replay.h"
 #include "stats.h"
 
-static __maybe_unused int ntfs_log_replay_dispatch_result(const struct ntfs_volume *vol,
+static int ntfs_log_replay_dispatch_result(const struct ntfs_volume *vol,
 		const struct ntfs_lfs_record_hdr *hdr, u8 phase, u16 op, int error)
 {
 	ntfs_log_replay_account(vol, hdr, phase, op,
@@ -52,7 +52,7 @@ static int ntfs_redo_locate_attr(struct mft_record *mrec,
  * be redone as well.  Use the oldest LSN of every live entry that overlaps
  * the record on a live cluster.
  */
-static __maybe_unused u64 ntfs_redo_dirty_range_oldest_lsn(const struct ntfs_redo_env *env,
+static u64 ntfs_redo_dirty_range_oldest_lsn(const struct ntfs_redo_env *env,
 		const struct ntfs_redo_dirty_page *dirty_page, u32 target_attr,
 		u64 target_vcn, u32 lcns_follow)
 {
@@ -683,7 +683,7 @@ static int ntfs_redo_write_index_root(struct ntfs_inode *ni,
 }
 
 /* Insert a resident index entry into INDEX_ROOT at the offset named by attr_off. */
-static __maybe_unused int ntfs_redo_apply_add_index_entry_root(struct ntfs_volume *vol,
+static int ntfs_redo_apply_add_index_entry_root(struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len, bool undo)
 {
@@ -774,7 +774,7 @@ out:
 }
 
 /* Remove one resident INDEX_ROOT entry and shrink the containing attribute. */
-static __maybe_unused int ntfs_redo_apply_delete_index_entry_root(struct ntfs_volume *vol,
+static int ntfs_redo_apply_delete_index_entry_root(struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		bool undo)
 {
@@ -879,7 +879,7 @@ out:
 }
 
 /* Update the child VCN stored in a resident internal index entry. */
-static __maybe_unused int ntfs_redo_apply_set_index_entry_vcn_root(struct ntfs_volume *vol,
+static int ntfs_redo_apply_set_index_entry_vcn_root(struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
 {
@@ -923,7 +923,7 @@ out:
 }
 
 /* Overwrite the duplicated FILE_NAME metadata carried inside a root index entry. */
-static __maybe_unused int ntfs_redo_apply_update_file_name_root(struct ntfs_volume *vol,
+static int ntfs_redo_apply_update_file_name_root(struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
 {
@@ -971,7 +971,7 @@ out:
 }
 
 /* Overwrite the variable data payload referenced by a resident index entry. */
-static __maybe_unused int ntfs_redo_apply_update_record_data_root(struct ntfs_volume *vol,
+static int ntfs_redo_apply_update_record_data_root(struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
 {
@@ -1033,7 +1033,7 @@ static void ntfs_redo_set_bits_le(u8 *bitmap, u32 start_bit, u32 count, bool set
 }
 
 /* Insert one entry into an INDEX_ALLOCATION buffer. */
-static __maybe_unused int ntfs_redo_apply_add_index_entry_allocation(struct ntfs_volume *vol,
+static int ntfs_redo_apply_add_index_entry_allocation(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len, bool undo)
@@ -1103,7 +1103,7 @@ out:
 }
 
 /* Delete one entry from an INDEX_ALLOCATION buffer. */
-static __maybe_unused int ntfs_redo_apply_delete_index_entry_allocation(struct ntfs_volume *vol,
+static int ntfs_redo_apply_delete_index_entry_allocation(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len, bool undo)
@@ -1191,7 +1191,7 @@ out:
 }
 
 /* Replace the tail marker entry that terminates an INDEX_ALLOCATION buffer. */
-static __maybe_unused int ntfs_redo_apply_write_end_of_index_buffer(struct ntfs_volume *vol,
+static int ntfs_redo_apply_write_end_of_index_buffer(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
@@ -1238,7 +1238,7 @@ out:
 }
 
 /* Apply SetBits/ClearBits log actions to the referenced nonresident stream. */
-static __maybe_unused int ntfs_redo_apply_bitmap_range(struct ntfs_volume *vol,
+static int ntfs_redo_apply_bitmap_range(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u32 rec_len,
 		u16 data_off, u16 data_len, bool set_bits)
@@ -1309,7 +1309,7 @@ out_free:
 }
 
 /* Update FILE_NAME duplicate-info inside an INDEX_ALLOCATION entry. */
-static __maybe_unused int ntfs_redo_apply_update_file_name_allocation(struct ntfs_volume *vol,
+static int ntfs_redo_apply_update_file_name_allocation(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
@@ -1356,7 +1356,7 @@ out:
 }
 
 /* Update the child VCN stored in an INDEX_ALLOCATION internal entry. */
-static __maybe_unused int ntfs_redo_apply_set_index_entry_vcn_allocation(struct ntfs_volume *vol,
+static int ntfs_redo_apply_set_index_entry_vcn_allocation(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
@@ -1398,7 +1398,7 @@ out:
 }
 
 /* Update the variable payload referenced by an INDEX_ALLOCATION entry. */
-static __maybe_unused int ntfs_redo_apply_update_record_data_allocation(struct ntfs_volume *vol,
+static int ntfs_redo_apply_update_record_data_allocation(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
@@ -1637,7 +1637,7 @@ static struct ntfs_inode *ntfs_redo_get_mft_record_inode(struct ntfs_volume *vol
 
 
 /* Replay SetNewAttributeSizes onto a nonresident attribute header in the MFT. */
-static __maybe_unused int ntfs_redo_apply_set_new_sizes(struct ntfs_volume *vol,
+static int ntfs_redo_apply_set_new_sizes(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
@@ -1817,7 +1817,7 @@ out_source:
 }
 
 /* Replay UpdateMappingPairs by replacing the mapping-pairs array inside the MFT. */
-static __maybe_unused int ntfs_redo_apply_mapping_pairs(struct ntfs_volume *vol,
+static int ntfs_redo_apply_mapping_pairs(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
@@ -1991,7 +1991,7 @@ static bool ntfs_redo_index_partial_image(const struct index_block *ib,
  * Replay UpdateNonresidentValue either into a generic stream byte range or,
  * for INDX buffers, through an MST-fixed temporary buffer.
  */
-static __maybe_unused int ntfs_redo_apply_nonresident_value(struct ntfs_volume *vol,
+static int ntfs_redo_apply_nonresident_value(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
@@ -2105,7 +2105,7 @@ out_close:
 }
 
 /* Zero the exact tail range at the end of an MFT record, matching Win10Action37. */
-static __maybe_unused int ntfs_redo_apply_zero_end_of_file_record(struct ntfs_volume *vol,
+static int ntfs_redo_apply_zero_end_of_file_record(struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u16 data_len)
 {
 	struct ntfs_inode *ni;
@@ -2158,7 +2158,7 @@ out_put:
 }
 
 
-static __maybe_unused int ntfs_redo_apply_mft_record(struct ntfs_volume *vol,
+static int ntfs_redo_apply_mft_record(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u16 op, u64 replay_lsn,
 		u64 current_lsn, u32 rec_len, u16 data_off, u16 data_len)
@@ -2642,4 +2642,423 @@ void ntfs_redo_free_fn_sync(struct rb_root *fn_sync)
 		rb_erase(rb, fn_sync);
 		kfree(node);
 	}
+}
+
+/* Dispatch one redo opcode to the helper that mutates the referenced metadata. */
+int ntfs_redo_apply_record(struct ntfs_volume *vol,
+		struct ntfs_redo_env *env,
+		const struct ntfs_lfs_record_hdr *hdr,
+		const struct ntfs_log_rec_hdr *lrh,
+		u32 rec_len)
+{
+	const struct ntfs_redo_dirty_page *dirty_page;
+	const struct ntfs_redo_open_attr *entry;
+	u32 data_len;
+	u32 original_len;
+	u32 value_off;
+	u32 i;
+	u64 lsn;
+	u16 op;
+	int err;
+
+	if (hdr->record_type != LFS_CLIENT_RECORD)
+		return 0;
+
+	op = le16_to_cpu(lrh->redo_op);
+	lsn = le64_to_cpu(hdr->this_lsn);
+	entry = ntfs_redo_find_open_attr(env, le16_to_cpu(lrh->target_attr));
+	ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
+			NTFS_LOG_REPLAY_SEEN, 0);
+
+	/* Marker and dump records have already been handled during analysis/prepass. */
+	if (ntfs_redo_skip_action(op)) {
+		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
+				NTFS_LOG_REPLAY_SKIP_ACTION, 0);
+		return 0;
+	}
+
+	/*
+	 * Redo only pages that were dirty at the checkpoint.  Reapplying records
+	 * for pages absent from the dirty-page table can overwrite newer metadata
+	 * that reached disk before the crash.
+	 */
+	if (!le16_to_cpu(lrh->lcns_follow)) {
+		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
+				NTFS_LOG_REPLAY_SKIP_NO_LCNS, 0);
+		return 0;
+	}
+	if (ntfs_redo_needs_fn_sync(op, lrh)) {
+		err = ntfs_redo_note_fn_sync(vol, env, lrh);
+		if (err)
+			return ntfs_log_replay_dispatch_result(vol, hdr,
+					NTFS_LOG_REPLAY_REDO, op, err);
+	}
+	dirty_page = ntfs_redo_find_dirty_page(env,
+			le16_to_cpu(lrh->target_attr),
+			le64_to_cpu(lrh->target_vcn),
+			le16_to_cpu(lrh->lcns_follow));
+	if (!dirty_page) {
+		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
+				NTFS_LOG_REPLAY_SKIP_DIRTY_PAGE, 0);
+		return 0;
+	}
+	if (!ntfs_redo_dirty_page_is_live(dirty_page)) {
+		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
+				NTFS_LOG_REPLAY_SKIP_DIRTY_PAGE, 0);
+		return 0;
+	}
+	/*
+	 * The dirty-page table's oldest LSN normally lets us skip records whose
+	 * effect already reached disk.  InitializeFileRecordSegment is special:
+	 * it (re)establishes the whole baseline of an MFT record, so a later
+	 * incremental update to the same record cannot be applied unless the
+	 * initializing record was replayed first.  When a page was newly
+	 * allocated mid-transaction its on-disk image can still be zero even
+	 * though the dirty-page entry advanced past the initialize, so always
+	 * replay the initialize and rely on the per-record on-disk LSN check in
+	 * ntfs_redo_apply_mft_record() to avoid clobbering newer data.
+	 */
+	if (op != InitializeFileRecordSegment &&
+	    lsn < ntfs_redo_dirty_range_oldest_lsn(env, dirty_page,
+			le16_to_cpu(lrh->target_attr),
+			le64_to_cpu(lrh->target_vcn),
+			le16_to_cpu(lrh->lcns_follow))) {
+		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
+				NTFS_LOG_REPLAY_SKIP_OLD_LSN, 0);
+		return 0;
+	}
+
+	data_len = original_len = le16_to_cpu(lrh->redo_len);
+	value_off = le16_to_cpu(lrh->record_off) +
+		le16_to_cpu(lrh->attr_off) +
+		((u32)le16_to_cpu(lrh->cluster_off) << NTFS_BLOCK_SIZE_BITS);
+	for (i = le16_to_cpu(lrh->lcns_follow); i; i--) {
+		u64 index = le64_to_cpu(lrh->target_vcn) - dirty_page->vcn;
+		u32 allocated;
+
+		if (dirty_page->page_lcns[index + i - 1])
+			break;
+		allocated = (i - 1) << vol->cluster_size_bits;
+		if (value_off >= allocated)
+			data_len = 0;
+		else if (value_off + data_len > allocated)
+			data_len = allocated - value_off;
+	}
+	if (!data_len && original_len) {
+		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
+				NTFS_LOG_REPLAY_SKIP_DIRTY_PAGE, 0);
+		return 0;
+	}
+
+	/*
+	 * A not-inline redo payload carries no data bytes in the log: when
+	 * redo_off + redo_len overruns the client data length, redo_len is only
+	 * the nominal size of the affected region and the bytes are absent
+	 * because the operation defines them implicitly.  Two ops must still run
+	 * in that case because their effect is defined without logged data:
+	 *
+	 *  - UpdateResidentValue grows a resident attribute to redo_len whose
+	 *    contents had not been written when the volume crashed, so the helper
+	 *    zero-fills the region to reach the recorded length.
+	 *  - ZeroEndOfFileRecord clears [record_off .. end of MFT record] to zero.
+	 *    Its handler memsets the region and needs no logged bytes.  Windows
+	 *    (and ntfs3) apply it. Dropping it here left stale bytes in the MFT
+	 *    record slack, diverging from the reference implementations.
+	 *
+	 * All other not-inline ops have nothing to apply and are no-ops here.
+	 * Records with redo_len == 0 (e.g. DeleteAttribute) never reach this test.
+	 */
+	if ((u32)le16_to_cpu(lrh->redo_off) + original_len > rec_len &&
+	    op != UpdateResidentValue && op != ZeroEndOfFileRecord) {
+		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
+				NTFS_LOG_REPLAY_SKIP_ACTION, 0);
+		return 0;
+	}
+
+	switch (op) {
+	case InitializeFileRecordSegment:
+	case DeallocateFileRecordSegment:
+	case WriteEndOfFileRecordSegment:
+	case CreateAttribute:
+	case DeleteAttribute:
+	case UpdateResidentValue:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_mft_record(vol, entry, lrh, op, lsn,
+				env->layout.current_lsn, rec_len, le16_to_cpu(lrh->redo_off),
+				data_len));
+	case AddIndexEntryRoot:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_add_index_entry_root(vol, lrh, lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len, false));
+	case DeleteIndexEntryRoot:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_delete_index_entry_root(vol, lrh, lsn,
+				rec_len, false));
+	case SetIndexEntryVcnRoot:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_set_index_entry_vcn_root(vol, lrh, lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len));
+	case UpdateFileNameRoot:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_update_file_name_root(vol, lrh, lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len));
+	case UpdateRecordDataRoot:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_update_record_data_root(vol, lrh, lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len));
+	case UpdateNonresidentValue:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_nonresident_value(vol, entry, lrh, lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len));
+	case AddIndexEntryAllocation:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_add_index_entry_allocation(vol, entry, lrh,
+				lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len, false));
+	case DeleteIndexEntryAllocation:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_delete_index_entry_allocation(vol, entry,
+				lrh, lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len, false));
+	case WriteEndOfIndexBuffer:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_write_end_of_index_buffer(vol, entry, lrh,
+				lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len));
+	case UpdateMappingPairs:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_mapping_pairs(vol, entry, lrh, lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len));
+	case SetNewAttributeSizes:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_set_new_sizes(vol, entry, lrh, lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len));
+	case SetIndexEntryVcnAllocation:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_set_index_entry_vcn_allocation(vol, entry,
+				lrh, lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len));
+	case UpdateFileNameAllocation:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_update_file_name_allocation(vol, entry, lrh,
+				lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len));
+	case SetBitsInNonresidentBitMap:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_bitmap_range(vol, entry, lrh, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len, true));
+	case ClearBitsInNonresidentBitMap:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_bitmap_range(vol, entry, lrh, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len, false));
+	case UpdateRecordDataAllocation:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_update_record_data_allocation(vol, entry, lrh,
+				lsn, rec_len,
+				le16_to_cpu(lrh->redo_off),
+				data_len));
+	case ZeroEndOfFileRecord:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_REDO, op,
+				ntfs_redo_apply_zero_end_of_file_record(vol, lrh, lsn,
+				data_len));
+	}
+
+	ntfs_error(vol->sb,
+		"LogFile redo opcode 0x%x is not supported by fs/ntfs replay path.",
+		op);
+	ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
+			NTFS_LOG_REPLAY_FAILED, -EOPNOTSUPP);
+	return -EOPNOTSUPP;
+}
+
+/* Dispatch one undo opcode to the helper that rolls an active transaction back. */
+int ntfs_undo_apply_record(struct ntfs_volume *vol,
+		struct ntfs_redo_env *env,
+		const struct ntfs_lfs_record_hdr *hdr,
+		const struct ntfs_log_rec_hdr *lrh,
+		u32 rec_len)
+{
+	const struct ntfs_redo_open_attr *entry;
+	u16 op;
+	int err;
+
+	if (hdr->record_type != LFS_CLIENT_RECORD)
+		return 0;
+
+	op = le16_to_cpu(lrh->undo_op);
+	entry = ntfs_redo_find_open_attr(env, le16_to_cpu(lrh->target_attr));
+	ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_UNDO, op,
+			NTFS_LOG_REPLAY_SEEN, 0);
+
+	if (ntfs_redo_skip_action(op)) {
+		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_UNDO, op,
+				NTFS_LOG_REPLAY_SKIP_ACTION, 0);
+		return 0;
+	}
+
+	if (ntfs_redo_needs_fn_sync(op, lrh)) {
+		err = ntfs_redo_note_fn_sync(vol, env, lrh);
+		if (err)
+			return ntfs_log_replay_dispatch_result(vol, hdr,
+					NTFS_LOG_REPLAY_UNDO, op, err);
+	}
+
+	switch (op) {
+	case InitializeFileRecordSegment:
+	case DeallocateFileRecordSegment:
+	case WriteEndOfFileRecordSegment:
+	case CreateAttribute:
+	case DeleteAttribute:
+	case UpdateResidentValue:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_mft_record(vol, entry, lrh, op, 0,
+				env->layout.current_lsn, rec_len, le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case AddIndexEntryRoot:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_add_index_entry_root(vol, lrh, 0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len), true));
+	case DeleteIndexEntryRoot:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_delete_index_entry_root(vol, lrh, 0,
+				rec_len, true));
+	case SetIndexEntryVcnRoot:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_set_index_entry_vcn_root(vol, lrh, 0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case UpdateFileNameRoot:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_update_file_name_root(vol, lrh, 0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case UpdateRecordDataRoot:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_update_record_data_root(vol, lrh, 0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case UpdateNonresidentValue:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_nonresident_value(vol, entry, lrh, 0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case AddIndexEntryAllocation:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_add_index_entry_allocation(vol, entry, lrh,
+				0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len), true));
+	case DeleteIndexEntryAllocation:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_delete_index_entry_allocation(vol, entry,
+				lrh, 0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len), true));
+	case WriteEndOfIndexBuffer:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_write_end_of_index_buffer(vol, entry, lrh,
+				0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case UpdateMappingPairs:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_mapping_pairs(vol, entry, lrh, 0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case SetNewAttributeSizes:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_set_new_sizes(vol, entry, lrh, 0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case SetIndexEntryVcnAllocation:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_set_index_entry_vcn_allocation(vol, entry,
+				lrh, 0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case UpdateFileNameAllocation:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_update_file_name_allocation(vol, entry, lrh,
+				0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case SetBitsInNonresidentBitMap:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_bitmap_range(vol, entry, lrh, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len), true));
+	case ClearBitsInNonresidentBitMap:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_bitmap_range(vol, entry, lrh, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len), false));
+	case UpdateRecordDataAllocation:
+		return ntfs_log_replay_dispatch_result(vol, hdr,
+				NTFS_LOG_REPLAY_UNDO, op,
+				ntfs_redo_apply_update_record_data_allocation(vol, entry, lrh,
+				0, rec_len,
+				le16_to_cpu(lrh->undo_off),
+				le16_to_cpu(lrh->undo_len)));
+	case ZeroEndOfFileRecord:
+		/* ntfs-3g treats the undo variant as a no-op, and we mirror that here. */
+		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_UNDO, op,
+				NTFS_LOG_REPLAY_SKIP_ACTION, 0);
+		return 0;
+	}
+
+	ntfs_error(vol->sb,
+		"LogFile undo opcode 0x%x is not supported by fs/ntfs replay path.",
+		op);
+	ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_UNDO, op,
+			NTFS_LOG_REPLAY_FAILED, -EOPNOTSUPP);
+	return -EOPNOTSUPP;
 }
