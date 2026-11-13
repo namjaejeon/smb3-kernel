@@ -4680,6 +4680,410 @@ int ntfs_attr_allocation_register_home_undo(
 	return ntfs_attr_allocation_register_undo(handle, ni, -1, NULL);
 }
 
+int ntfs_attr_record_move_to_new_extent_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_attr_search_ctx *ctx,
+		struct ntfs_inode *target_ni, struct mft_record *target_mrec,
+		u8 *pending_list, u32 pending_size)
+{
+	struct ntfs_attr_search_ctx *target_ctx = NULL;
+	struct attr_record *new_attr = NULL;
+	struct attr_record *source_attr;
+	struct mft_record *source_mrec;
+	struct mft_record *after = NULL;
+	__le64 target_mref;
+	__le16 target_instance;
+	u64 operation_lsn;
+	u32 attr_len;
+	u32 used;
+	u16 source_off;
+	u16 target_off;
+	ptrdiff_t record_pos;
+	int err;
+
+	if (!handle || !ctx || !ctx->ntfs_ino || !ctx->mrec || !ctx->attr ||
+	    (!ctx->al_entry && (!pending_list || !pending_size)) ||
+	    (pending_list && !pending_size) || !target_ni || !target_mrec)
+		return -EINVAL;
+	source_attr = ctx->attr;
+	source_mrec = ctx->mrec;
+	attr_len = le32_to_cpu(source_attr->length);
+	used = le32_to_cpu(source_mrec->bytes_in_use);
+	record_pos = (u8 *)source_attr - (u8 *)source_mrec;
+	if (!attr_len || attr_len > U16_MAX || !IS_ALIGNED(attr_len, 8) ||
+	    record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || record_pos > used ||
+	    attr_len > used - record_pos)
+		return -EIO;
+	source_off = record_pos;
+	target_ctx = ntfs_attr_get_search_ctx(target_ni, target_mrec);
+	if (!target_ctx)
+		return -ENOMEM;
+	err = ntfs_attr_find(source_attr->type,
+			source_attr->name_length ?
+			(__le16 *)((u8 *)source_attr +
+				le16_to_cpu(source_attr->name_offset)) : AT_UNNAMED,
+			source_attr->name_length, CASE_SENSITIVE,
+			source_attr->non_resident ? NULL :
+			(u8 *)source_attr + le16_to_cpu(
+				source_attr->data.resident.value_offset),
+			source_attr->non_resident ? 0 : le32_to_cpu(
+				source_attr->data.resident.value_length), target_ctx);
+	if (!err) {
+		err = -EEXIST;
+		goto out;
+	}
+	if (err != -ENOENT)
+		goto out;
+	record_pos = (u8 *)target_ctx->attr - (u8 *)target_mrec;
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8)) {
+		err = -EIO;
+		goto out;
+	}
+	target_off = record_pos;
+	err = ntfs_check_room_for_attr(target_mrec,
+			(u8 *)target_ctx->attr, attr_len);
+	if (err)
+		goto out;
+	new_attr = kmemdup(source_attr, attr_len, GFP_NOFS);
+	if (!new_attr) {
+		err = -ENOMEM;
+		goto out;
+	}
+	target_instance = target_mrec->next_attr_instance;
+	new_attr->instance = target_instance;
+	target_mref = MK_LE_MREF(target_ni->mft_no,
+			le16_to_cpu(target_mrec->sequence_number));
+	after = kmemdup(target_mrec, target_ni->vol->mft_record_size, GFP_NOFS);
+	if (!after) {
+		err = -ENOMEM;
+		goto out;
+	}
+	err = ntfs_make_room_for_attr(after, (u8 *)after + target_off, attr_len);
+	if (err)
+		goto out;
+	memcpy((u8 *)after + target_off, new_attr, attr_len);
+	after->next_attr_instance = cpu_to_le16(
+			(le16_to_cpu(target_instance) + 1) & 0xffff);
+	err = ntfs_log_mft_record_update(handle, target_ni->mft_no,
+			target_mrec, after, &operation_lsn);
+	if (err)
+		goto out;
+	err = ntfs_make_room_for_attr(target_mrec,
+			(u8 *)target_ctx->attr, attr_len);
+	if (err)
+		goto out;
+	memcpy(target_ctx->attr, new_attr, attr_len);
+	target_mrec->next_attr_instance = cpu_to_le16(
+			(le16_to_cpu(target_instance) + 1) & 0xffff);
+	target_mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(target_ni);
+	if (ctx->al_entry)
+		err = ntfs_attrlist_entry_move_transacted(handle, ctx, target_mref,
+				target_instance, pending_list, pending_size);
+	else
+		err = ntfs_attrlist_pending_entry_move(source_attr,
+			pending_list, pending_size,
+			MK_LE_MREF(ctx->ntfs_ino->mft_no,
+				le16_to_cpu(source_mrec->sequence_number)),
+			source_attr->instance, target_mref, target_instance);
+	if (err)
+		goto out;
+	err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino,
+			source_mrec);
+	if (err)
+		goto out;
+	memcpy(after, source_mrec, target_ni->vol->mft_record_size);
+	err = ntfs_attr_record_resize(after,
+			(struct attr_record *)((u8 *)after + source_off), 0);
+	if (err)
+		goto out;
+	err = ntfs_log_mft_record_update(handle, ctx->ntfs_ino->mft_no,
+			source_mrec, after, &operation_lsn);
+	if (err)
+		goto out;
+	err = ntfs_attr_record_resize(source_mrec, source_attr, 0);
+	if (err)
+		goto out;
+	source_mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ctx->ntfs_ino);
+out:
+	kfree(after);
+	kfree(new_attr);
+	ntfs_attr_put_search_ctx(target_ctx);
+	return err;
+}
+
+int ntfs_attr_relocate_resident_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, u32 required_len)
+{
+	struct ntfs_inode *base_ni, *target_ni = NULL;
+	struct ntfs_attr_search_ctx *ctx;
+	struct mft_record *target_mrec = NULL;
+	u32 allocated, attr_len, used;
+	int err;
+
+	if (!handle || !ni || NInoNonResident(ni) || required_len > U16_MAX)
+		return -EINVAL;
+	base_ni = ntfs_base_inode(ni);
+retry:
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (!ctx)
+		return -ENOMEM;
+	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, ctx);
+	if (err)
+		goto out;
+	if (ctx->attr->non_resident) {
+		err = -EIO;
+		goto out;
+	}
+	attr_len = le32_to_cpu(ctx->attr->length);
+	used = le32_to_cpu(ctx->mrec->bytes_in_use);
+	allocated = le32_to_cpu(ctx->mrec->bytes_allocated);
+	if (used > allocated || attr_len > used) {
+		err = -EIO;
+		goto out;
+	}
+	required_len = max(required_len, attr_len);
+	if (required_len <= attr_len + allocated - used) {
+		err = 0;
+		goto out;
+	}
+	if (!NInoAttrList(base_ni)) {
+		ntfs_attr_put_search_ctx(ctx);
+		err = ntfs_inode_add_attrlist_transacted(handle, base_ni);
+		if (!err)
+			goto retry;
+		return err;
+	}
+	err = ntfs_mft_record_alloc_transacted(handle, ni->vol, &target_ni,
+			base_ni, &target_mrec);
+	if (err)
+		goto out;
+	used = le32_to_cpu(target_mrec->bytes_in_use);
+	allocated = le32_to_cpu(target_mrec->bytes_allocated);
+	if (used > allocated || required_len > allocated - used)
+		err = -ENOSPC;
+	else
+		err = ntfs_attr_record_move_to_new_extent_transacted(handle, ctx,
+				target_ni, target_mrec, NULL, 0);
+	unmap_mft_record(target_ni);
+out:
+	ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+int ntfs_attr_make_base_record_space_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *base_ni,
+		u32 required_free, u32 max_moves, u8 *pending_list,
+		u32 pending_size)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_inode *target_ni;
+	struct mft_record *target_mrec;
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	u32 allocated;
+	u32 attr_len;
+	u32 free_bytes;
+	u32 moves;
+	u32 used;
+	int err;
+
+	if (!handle || !base_ni || !required_free || !max_moves ||
+	    !NInoAttrList(base_ni) || !base_ni->attr_list ||
+	    (!!pending_list != !!pending_size))
+		return -EINVAL;
+	for (moves = 0; ; moves++) {
+		mrec = map_mft_record(base_ni);
+		if (IS_ERR(mrec))
+			return PTR_ERR(mrec);
+		used = le32_to_cpu(mrec->bytes_in_use);
+		allocated = le32_to_cpu(mrec->bytes_allocated);
+		unmap_mft_record(base_ni);
+		if (used > allocated)
+			return -EIO;
+		free_bytes = allocated - used;
+		if (free_bytes >= required_free)
+			return 0;
+		if (moves == max_moves) {
+			ntfs_error(base_ni->vol->sb,
+				   "Attribute-list space exhausted on inode %llu (free %u, need %u, moves %u/%u).",
+				   (unsigned long long)base_ni->mft_no, free_bytes,
+				   required_free, moves, max_moves);
+			return -EOPNOTSUPP;
+		}
+
+		target_ni = NULL;
+		target_mrec = NULL;
+		ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+		if (!ctx)
+			return -ENOMEM;
+		for (;;) {
+			err = ntfs_attr_lookup(AT_UNUSED, NULL, 0, CASE_SENSITIVE,
+					0, NULL, 0, ctx);
+			if (err)
+				break;
+			attr = ctx->attr;
+			if (!attr || ctx->ntfs_ino != base_ni || !ctx->al_entry)
+				continue;
+			if (le32_to_cpu(attr->type) < le32_to_cpu(AT_FILE_NAME) ||
+			    attr->type == AT_INDEX_ROOT ||
+			    (base_ni->mft_no == FILE_MFT &&
+			     attr->type == AT_DATA))
+				continue;
+			attr_len = le32_to_cpu(attr->length);
+			if (!attr_len || !IS_ALIGNED(attr_len, 8)) {
+				err = -EIO;
+				break;
+			}
+			err = ntfs_mft_record_alloc_transacted(handle,
+					base_ni->vol, &target_ni, base_ni,
+					&target_mrec);
+			if (err) {
+				if (err != -ENOSPC)
+					ntfs_error(base_ni->vol->sb,
+						   "Attribute-list extent allocation failed on inode %llu (attribute 0x%x, length %u, error %d).",
+						   (unsigned long long)base_ni->mft_no,
+						   le32_to_cpu(attr->type), attr_len, err);
+				break;
+			}
+			err = ntfs_attr_record_move_to_new_extent_transacted(handle,
+					ctx, target_ni, target_mrec, pending_list,
+					pending_size);
+			if (err)
+				ntfs_error(base_ni->vol->sb,
+					   "Attribute move failed on inode %llu (attribute 0x%x, length %u, error %d).",
+					   (unsigned long long)base_ni->mft_no,
+					   le32_to_cpu(attr->type), attr_len, err);
+			unmap_mft_record(target_ni);
+			target_ni = NULL;
+			target_mrec = NULL;
+			break;
+		}
+		if (target_ni)
+			unmap_mft_record(target_ni);
+		if (err == -ENOENT) {
+			ntfs_error(base_ni->vol->sb,
+				   "No movable attribute found for attribute list on inode %llu.",
+				   (unsigned long long)base_ni->mft_no);
+			err = -EOPNOTSUPP;
+		}
+		ntfs_attr_put_search_ctx(ctx);
+		if (err)
+			return err;
+	}
+}
+
+/*
+ * Make room for the first resident $ATTRIBUTE_LIST.  At this point there is
+ * no published list and therefore no list entry that can be updated by the
+ * normal extent-move path. The caller supplies the list image that will be
+ * published after the moves complete.
+ */
+int ntfs_attr_make_base_record_space_initial_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *base_ni,
+		u32 required_free, u32 max_moves, u8 *pending_list,
+		u32 pending_size)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_inode *target_ni;
+	struct mft_record *target_mrec;
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	u32 allocated;
+	u32 attr_len;
+	u32 free_bytes;
+	u32 moves;
+	u32 used;
+	int err;
+
+	if (!handle || !base_ni || !required_free || !max_moves ||
+		NInoAttrList(base_ni) || base_ni->nr_extents ||
+		!pending_list || !pending_size)
+		return -EINVAL;
+	for (moves = 0; ; moves++) {
+		mrec = map_mft_record(base_ni);
+		if (IS_ERR(mrec))
+			return PTR_ERR(mrec);
+		used = le32_to_cpu(mrec->bytes_in_use);
+		allocated = le32_to_cpu(mrec->bytes_allocated);
+		unmap_mft_record(base_ni);
+		if (used > allocated)
+			return -EIO;
+		free_bytes = allocated - used;
+		if (free_bytes >= required_free)
+			return 0;
+		if (moves == max_moves) {
+			ntfs_error(base_ni->vol->sb,
+				   "Initial attribute-list space exhausted on inode %llu (free %u, need %u, moves %u/%u).",
+				   (unsigned long long)base_ni->mft_no, free_bytes,
+				   required_free, moves, max_moves);
+			return -EOPNOTSUPP;
+		}
+
+		target_ni = NULL;
+		target_mrec = NULL;
+		ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+		if (!ctx)
+			return -ENOMEM;
+		for (;;) {
+			err = ntfs_attr_lookup(AT_UNUSED, NULL, 0, CASE_SENSITIVE,
+					0, NULL, 0, ctx);
+			if (err)
+				break;
+			attr = ctx->attr;
+			if (!attr || ctx->ntfs_ino != base_ni)
+				continue;
+			if (le32_to_cpu(attr->type) < le32_to_cpu(AT_FILE_NAME) ||
+				attr->type == AT_INDEX_ROOT ||
+				(base_ni->mft_no == FILE_MFT &&
+				 attr->type == AT_DATA))
+				continue;
+			attr_len = le32_to_cpu(attr->length);
+			if (!attr_len || !IS_ALIGNED(attr_len, 8)) {
+				err = -EIO;
+				break;
+			}
+			err = ntfs_mft_record_alloc_transacted(handle,
+					base_ni->vol, &target_ni, base_ni,
+					&target_mrec);
+			if (err) {
+				if (err != -ENOSPC)
+					ntfs_error(base_ni->vol->sb,
+						   "Initial attribute-list extent allocation failed on inode %llu (attribute 0x%x, length %u, error %d).",
+						   (unsigned long long)base_ni->mft_no,
+						   le32_to_cpu(attr->type), attr_len, err);
+				break;
+			}
+			err = ntfs_attr_record_move_to_new_extent_transacted(handle,
+					ctx, target_ni, target_mrec, pending_list,
+					pending_size);
+			if (err)
+				ntfs_error(base_ni->vol->sb,
+					   "Initial attribute move failed on inode %llu (attribute 0x%x, length %u, error %d).",
+					   (unsigned long long)base_ni->mft_no,
+					   le32_to_cpu(attr->type), attr_len, err);
+			unmap_mft_record(target_ni);
+			target_ni = NULL;
+			target_mrec = NULL;
+			break;
+		}
+		if (target_ni)
+			unmap_mft_record(target_ni);
+		if (err == -ENOENT) {
+			ntfs_error(base_ni->vol->sb,
+				   "No movable attribute found for initial attribute list on inode %llu.",
+				   (unsigned long long)base_ni->mft_no);
+			err = -EOPNOTSUPP;
+		}
+		ntfs_attr_put_search_ctx(ctx);
+		if (err)
+			return err;
+	}
+}
+
 static bool ntfs_attr_has_compressed_size(struct ntfs_inode *ni)
 {
 	return NInoCompressed(ni) || NInoSparse(ni);
