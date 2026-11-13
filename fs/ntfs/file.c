@@ -608,6 +608,42 @@ static void ntfs_pagecache_extend(struct inode *vi, loff_t from, loff_t to)
 				    PAGE_SIZE, 0);
 }
 
+static void ntfs_protect_mmap_eof(struct inode *vi, loff_t old_size)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct folio *folio;
+
+	if (!NInoEverMapped(ni) || IS_ALIGNED(old_size, PAGE_SIZE))
+		return;
+	folio = filemap_lock_folio(vi->i_mapping, old_size >> PAGE_SHIFT);
+	if (IS_ERR_OR_NULL(folio))
+		return;
+	if (folio_mkclean(folio))
+		folio_mark_dirty(folio);
+	folio_unlock(folio);
+	folio_put(folio);
+}
+
+static bool ntfs_truncate_has_delalloc(struct ntfs_inode *ni, loff_t size)
+{
+	const struct runlist_element *rl;
+	s64 last_vcn = ntfs_bytes_to_cluster(ni->vol, size - 1);
+	bool found = false;
+
+	down_read(&ni->runlist.lock);
+	if (ni->i_dealloc_clusters) {
+		for (rl = ni->runlist.rl; rl && rl->length && rl->vcn <= last_vcn;
+		     rl++) {
+			if (rl->lcn == LCN_DELALLOC) {
+				found = true;
+				break;
+			}
+		}
+	}
+	up_read(&ni->runlist.lock);
+	return found;
+}
+
 int ntfs_setattr_size(struct inode *vi, struct iattr *attr)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
@@ -615,6 +651,7 @@ int ntfs_setattr_size(struct inode *vi, struct iattr *attr)
 	bool stream = ntfs_inode_is_named_stream(ni);
 	int err;
 	loff_t old_size = vi->i_size;
+	loff_t kept_size = min(old_size, attr->ia_size);
 
 	if (stream && NVolShutdown(ni->vol))
 		return -EIO;
@@ -640,7 +677,8 @@ int ntfs_setattr_size(struct inode *vi, struct iattr *attr)
 	 */
 	if (stream) {
 		filemap_invalidate_lock(vi->i_mapping);
-		err = filemap_write_and_wait(vi->i_mapping);
+		err = ntfs_write_and_wait_reclaim(NULL, vi->i_mapping, 0,
+				LLONG_MAX);
 		if (err)
 			goto out_unlock_mapping;
 
@@ -652,30 +690,41 @@ int ntfs_setattr_size(struct inode *vi, struct iattr *attr)
 	} else {
 		filemap_invalidate_lock(vi->i_mapping);
 	}
+	/*
+	 * Materialize delayed allocations retained by the new EOF. Ordinary
+	 * overwrites of initialized clusters can follow normal writeback.
+	 */
+	if (!stream && ni->vol->journal && S_ISREG(vi->i_mode) &&
+	    NInoNonResident(ni) && kept_size &&
+	    (NInoPendingEmptyEof(ni) ||
+	     ntfs_truncate_has_delalloc(ni, kept_size))) {
+		err = ntfs_write_and_wait_reclaim(NULL, vi->i_mapping, 0,
+				kept_size - 1);
+		if (err)
+			goto out_unlock_mapping;
+	}
+	if (attr->ia_size > old_size)
+		ntfs_protect_mmap_eof(vi, old_size);
 
 	if (attr->ia_size > old_size) {
 		truncate_pagecache(vi, old_size);
-		i_size_write(vi, attr->ia_size);
-		ntfs_pagecache_extend(vi, old_size, attr->ia_size);
+		if (!ni->vol->journal) {
+			i_size_write(vi, attr->ia_size);
+			ntfs_pagecache_extend(vi, old_size, attr->ia_size);
+		}
 	} else {
 		truncate_setsize(vi, attr->ia_size);
 	}
 
-	if (stream) {
-		mutex_lock(&base_ni->mrec_lock);
-		err = ntfs_stream_inode_validate(vi);
-		if (!err)
-			err = __ntfs_attr_truncate_vfs(ni, attr->ia_size,
-					old_size);
-		mutex_unlock(&base_ni->mrec_lock);
-	} else {
-		err = ntfs_truncate_vfs(vi, attr->ia_size, old_size);
-	}
-	if (err) {
-		i_size_write(vi, old_size);
-		goto out_unlock_mapping;
-	}
-
+	err = ntfs_truncate_vfs(vi, attr->ia_size, old_size);
+	/* Truncate may discard the only delayed data, leaving a stable hole EOF. */
+	if (!err && NInoPendingEmptyEof(ni))
+		err = ntfs_sync_pending_empty_eof(ni);
+	/* Earlier truncate chunks may have committed before a later failure. */
+	if (err)
+		i_size_write(vi, ni->vol->journal ? ni->data_size : old_size);
+	else if (ni->vol->journal && attr->ia_size > old_size)
+		ntfs_pagecache_extend(vi, old_size, attr->ia_size);
 out_unlock_mapping:
 	filemap_invalidate_unlock(vi->i_mapping);
 	if (!err && stream)
@@ -1167,39 +1216,125 @@ out_lock:
 static vm_fault_t ntfs_filemap_page_mkwrite(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
+	struct ntfs_inode *ni = NTFS_I(inode);
 	struct address_space *mapping = inode->i_mapping;
-	bool stream = ntfs_inode_is_named_stream(NTFS_I(inode));
+	bool stream = ntfs_inode_is_named_stream(ni);
 	int err;
 	vm_fault_t ret;
+	loff_t new_init_size, mmap_init_size;
+	bool retried = false;
+	bool reclaimed = false;
 
-	if (NInoWofCompressed(NTFS_I(inode)))
+	if (NInoWofCompressed(ni))
 		return VM_FAULT_SIGBUS;
+	mmap_init_size = ((loff_t)vmf->pgoff + 1) << PAGE_SHIFT;
 
-	sb_start_pagefault(inode->i_sb);
-	if (stream) {
-		err = ntfs_stream_validate_for_mutation(inode, false);
-		if (err)
-			goto out_error;
-		err = file_update_time(vmf->vma->vm_file);
-		if (err)
-			goto out_error;
-	} else {
-		file_update_time(vmf->vma->vm_file);
+	if (NInoGapAppend(ni)) {
+		cond_resched();
+		return VM_FAULT_NOPAGE;
 	}
+	ntfs_maybe_writeback_delalloc(ni->vol);
+	/* Observe the size after a completed or aborted gap append. */
+	smp_rmb();
 
 	/*
 	 * Serialize against truncate/fallocate which hold the lock
 	 * exclusively while invalidating pagecache and changing extents.
 	 */
-	filemap_invalidate_lock_shared(mapping);
-	ret = iomap_page_mkwrite(vmf, ntfs_page_mkwrite_iomap_next, NULL);
-	filemap_invalidate_unlock_shared(mapping);
-	sb_end_pagefault(inode->i_sb);
-	return ret;
+	for (;;) {
+		bool exclusive = false;
 
-out_error:
-	sb_end_pagefault(inode->i_sb);
-	return vmf_error(err);
+		sb_start_pagefault(inode->i_sb);
+		if (stream) {
+			err = ntfs_stream_validate_for_mutation(inode, false);
+			if (err) {
+				sb_end_pagefault(inode->i_sb);
+				break;
+			}
+		}
+		if (!retried) {
+			err = file_update_time(vmf->vma->vm_file);
+			if (err && stream) {
+				sb_end_pagefault(inode->i_sb);
+				break;
+			}
+		}
+		filemap_invalidate_lock_shared(mapping);
+		new_init_size = min(mmap_init_size, i_size_read(inode));
+		if (ni->initialized_size < new_init_size) {
+			/* Serialize initialized-size changes by concurrent faults. */
+			filemap_invalidate_unlock_shared(mapping);
+			filemap_invalidate_lock(mapping);
+			exclusive = true;
+			new_init_size = min(mmap_init_size, i_size_read(inode));
+		}
+		if (exclusive && ni->initialized_size < new_init_size) {
+			loff_t zeroed_end = new_init_size;
+			bool ordered_data = false;
+
+			/* Zeroing beyond EOF can extend i_size on older kernels. */
+			if (ni->zeroed_size < new_init_size) {
+				loff_t zero_start = ni->zeroed_size;
+
+				err = iomap_zero_range(inode, zero_start,
+						new_init_size - zero_start, NULL,
+						ntfs_seek_iomap_next,
+						&ntfs_iomap_folio_ops, NULL);
+				if (err < 0)
+					goto out_fault;
+				if (ni->vol->journal) {
+					err = ntfs_write_and_wait_range(inode,
+							zero_start, new_init_size - 1);
+					if (err)
+						goto out_fault;
+					ordered_data = true;
+					/*
+					 * Writeback zeroes the rest of the EOF
+					 * block before submitting it.
+					 */
+					zeroed_end = round_up(new_init_size,
+							1UL << inode->i_blkbits);
+				}
+			}
+
+			err = ntfs_set_initialized_size_fault(ni, new_init_size,
+					ordered_data);
+			if (err)
+				goto out_fault;
+			if (ordered_data && ni->zeroed_size < zeroed_end)
+				ni->zeroed_size = zeroed_end;
+		}
+
+		err = ntfs_iomap_page_mkwrite(vmf);
+out_fault:
+		if (exclusive)
+			filemap_invalidate_unlock(mapping);
+		else
+			filemap_invalidate_unlock_shared(mapping);
+		sb_end_pagefault(inode->i_sb);
+		if ((err != -EAGAIN && err != -EBUSY) || !ni->vol->journal ||
+		    (err == -EAGAIN && reclaimed))
+			break;
+
+		/* Freeze holds s_umount while draining pagefault writers. */
+		retried = true;
+		if (err == -EBUSY) {
+			err = ntfs_log_wait_ready(ni->vol);
+		} else {
+			reclaimed = true;
+			err = ntfs_log_reclaim(ni->vol);
+		}
+		if (err) {
+			ntfs_error(inode->i_sb,
+				"Journal retry for mmap fault failed (error %d).",
+				err);
+			break;
+		}
+		cond_resched();
+	}
+	ret = err ? vmf_fs_error(err) : VM_FAULT_LOCKED;
+
+	return ret;
 }
 
 static const struct vm_operations_struct ntfs_file_vm_ops = {
@@ -1219,20 +1354,31 @@ int ntfs_file_mmap_prepare(struct vm_area_desc *desc)
 	if (NInoCompressed(NTFS_I(inode)) || NInoWofCompressed(NTFS_I(inode)))
 		return -EOPNOTSUPP;
 
+	NInoSetEverMapped(NTFS_I(inode));
+	/* Pair with the append path's i_size publication and flag check. */
+	smp_mb__after_atomic();
+
 	if (vma_desc_test_all(desc, VMA_SHARED_BIT, VMA_MAYWRITE_BIT)) {
 		struct inode *inode = file_inode(file);
 		loff_t from, to;
-		int err;
+		bool gap_append;
+		int err = 0;
 
+		filemap_invalidate_lock(inode->i_mapping);
+		gap_append = NInoGapAppend(NTFS_I(inode));
+		/* Observe the size after a completed or aborted gap append. */
+		smp_rmb();
 		from = ((loff_t)desc->pgoff << PAGE_SHIFT);
 		to = min_t(loff_t, i_size_read(inode),
 			   from + desc->end - desc->start);
 
-		if (NTFS_I(inode)->initialized_size < to) {
-			err = ntfs_extend_initialized_size(inode, to, to, false);
-			if (err)
-				return err;
-		}
+		/* The append owns initialization until it drops the gate. */
+		if (!gap_append && NTFS_I(inode)->initialized_size < to)
+			err = ntfs_extend_initialized_size_locked(inode, to, to,
+					!!NTFS_I(inode)->vol->journal);
+		filemap_invalidate_unlock(inode->i_mapping);
+		if (err)
+			return err;
 	}
 
 	file_accessed(file);
