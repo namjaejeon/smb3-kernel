@@ -3064,10 +3064,25 @@ int ntfs_non_resident_attr_record_add_transacted(
 			name_len, lowest_vcn, dataruns_size, flags);
 }
 
-int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
+/*
+ * ntfs_attr_record_rm - remove attribute extent
+ * @ctx:	search context describing the attribute which should be removed
+ *
+ * If this function succeed, user should reinit search context if he/she wants
+ * use it anymore.
+ */
+static int __ntfs_attr_record_rm(struct ntfs_log_handle *log_handle,
+		struct ntfs_attr_search_ctx *ctx)
 {
 	struct ntfs_inode *base_ni, *ni;
+	u32 attr_len;
+	u32 attrs_off;
+	u32 used;
 	__le32 type;
+	u64 operation_lsn = 0;
+	u16 record_off;
+	ptrdiff_t offset;
+	bool update_link_count = false;
 	int err;
 
 	if (!ctx || !ctx->ntfs_ino || !ctx->mrec || !ctx->attr)
@@ -3082,12 +3097,51 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 		base_ni = ctx->base_ntfs_ino;
 	else
 		base_ni = ctx->ntfs_ino;
+	attr_len = le32_to_cpu(ctx->attr->length);
+	if (log_handle) {
+		if (type == AT_ATTRIBUTE_LIST)
+			return -EOPNOTSUPP;
+		if ((u8 *)ctx->attr < (u8 *)ctx->mrec)
+			return -EIO;
+		offset = (u8 *)ctx->attr - (u8 *)ctx->mrec;
+		used = le32_to_cpu(ctx->mrec->bytes_in_use);
+		attrs_off = le16_to_cpu(ctx->mrec->attrs_offset);
+		if (attr_len > U16_MAX || offset > U16_MAX || offset > used ||
+		    attr_len > used - offset || attrs_off > used - attr_len)
+			return -EIO;
+		if (used - attr_len - attrs_off == 8 && ni == base_ni)
+			return -EOPNOTSUPP;
+		record_off = offset;
+		if (type == AT_FILE_NAME) {
+			update_link_count =
+				ntfs_filename_link_count_in_record(ni, ctx->attr);
+			err = ntfs_log_filename_attr_update(log_handle, ni,
+					ctx->mrec, record_off, NULL, 0,
+					&operation_lsn);
+		} else {
+			err = ntfs_attr_mft_register_home_undo(log_handle, ni,
+					ctx->mrec);
+			if (err)
+				return err;
+			err = ntfs_log_mft_attribute_delete(log_handle, ni->mft_no,
+					record_off, ctx->attr, attr_len,
+					&operation_lsn);
+		}
+		if (err)
+			return err;
+	}
 
 	/* Remove attribute itself. */
 	if (ntfs_attr_record_resize(ctx->mrec, ctx->attr, 0)) {
-		ntfs_debug("Couldn't remove attribute record. Bug or damaged MFT record.\n");
+		ntfs_error(ni->vol->sb,
+			   "Could not resize attribute record for removal from MFT record 0x%llx (attr 0x%x).",
+			   (unsigned long long)ni->mft_no, le32_to_cpu(type));
 		return -EIO;
 	}
+	if (update_link_count)
+		le16_add_cpu(&ctx->mrec->link_count, -1);
+	if (operation_lsn)
+		ctx->mrec->lsn = cpu_to_le64(operation_lsn);
 	mark_mft_record_dirty(ni);
 
 	/*
@@ -3095,11 +3149,26 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 	 * delete $ATTRIBUTE_LIST itself.
 	 */
 	if (NInoAttrList(base_ni) && type != AT_ATTRIBUTE_LIST) {
-		err = ntfs_attrlist_entry_rm(ctx);
+		if (log_handle)
+			err = ntfs_attrlist_entry_rm_transacted(log_handle, ctx);
+		else
+			err = ntfs_attrlist_entry_rm(ctx);
 		if (err) {
-			ntfs_debug("Couldn't delete record from $ATTRIBUTE_LIST.\n");
+			ntfs_error(ni->vol->sb,
+				   "Could not remove attribute list entry for MFT record 0x%llx (error %d).",
+				   (unsigned long long)ni->mft_no, err);
 			return err;
 		}
+	}
+	if (log_handle) {
+		used = le32_to_cpu(ctx->mrec->bytes_in_use);
+		attrs_off = le16_to_cpu(ctx->mrec->attrs_offset);
+		if (ni->nr_extents == -1 && attrs_off <= used &&
+		    used - attrs_off == 8) {
+			ntfs_attr_reinit_search_ctx(ctx);
+			return ntfs_mft_record_free_transacted(log_handle, ni);
+		}
+		return 0;
 	}
 
 	/* Post $ATTRIBUTE_LIST delete setup. */
@@ -3113,9 +3182,12 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 	/* Free MFT record, if it doesn't contain attributes. */
 	if (le32_to_cpu(ctx->mrec->bytes_in_use) -
 			le16_to_cpu(ctx->mrec->attrs_offset) == 8) {
-		if (ntfs_mft_record_free(ni->vol, ni)) {
-			ntfs_debug("Couldn't free MFT record.\n");
-			return -EIO;
+		err = ntfs_mft_record_free(ni->vol, ni);
+		if (err) {
+			ntfs_error(base_ni->vol->sb,
+				   "Could not free empty MFT record 0x%llx (error %d).",
+				   (unsigned long long)ni->mft_no, err);
+			return err;
 		}
 		/* Remove done if we freed base inode. */
 		if (ni == base_ni)
@@ -3175,8 +3247,266 @@ int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
 	return 0;
 }
 
-int ntfs_attr_add(struct ntfs_inode *ni, __le32 type,
-		__le16 *name, u8 name_len, u8 *val, s64 size)
+int ntfs_attr_record_rm(struct ntfs_attr_search_ctx *ctx)
+{
+	return __ntfs_attr_record_rm(NULL, ctx);
+}
+
+int ntfs_attr_record_rm_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_attr_search_ctx *ctx)
+{
+	if (!handle)
+		return -EINVAL;
+	return __ntfs_attr_record_rm(handle, ctx);
+}
+
+static int ntfs_resident_attr_add_listed_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *base_ni,
+		__le32 type, __le16 *name, u8 name_len, u8 *val, u32 size,
+		u32 attr_rec_size)
+{
+	struct ntfs_inode *target_ni = NULL;
+	struct mft_record *mrec = NULL;
+	struct attr_record *attr_copy = NULL;
+	int offset;
+	int err;
+	int i;
+
+	if (!handle || !base_ni || !NInoAttrList(base_ni) ||
+	    !base_ni->attr_list || !attr_rec_size)
+		return -EINVAL;
+	err = ntfs_inode_attach_all_extents(base_ni);
+	if (err) {
+		ntfs_error(base_ni->vol->sb,
+			   "Failed to attach extents while adding attribute 0x%x to inode %llu (error %d).",
+			   le32_to_cpu(type),
+			   (unsigned long long)base_ni->mft_no, err);
+		return err;
+	}
+	for (i = -1; i < base_ni->nr_extents; i++) {
+		target_ni = i < 0 ? base_ni : base_ni->ext.extent_ntfs_inos[i];
+		if (!target_ni)
+			return -EIO;
+		mrec = map_mft_record(target_ni);
+		if (IS_ERR(mrec)) {
+			err = PTR_ERR(mrec);
+			mrec = NULL;
+			ntfs_error(base_ni->vol->sb,
+				   "Failed to map extent while adding attribute 0x%x to inode %llu (error %d).",
+				   le32_to_cpu(type),
+				   (unsigned long long)base_ni->mft_no, err);
+			return err;
+		}
+		if (le32_to_cpu(mrec->bytes_in_use) <=
+		    le32_to_cpu(mrec->bytes_allocated) &&
+		    attr_rec_size <= le32_to_cpu(mrec->bytes_allocated) -
+			    le32_to_cpu(mrec->bytes_in_use))
+			break;
+		unmap_mft_record(target_ni);
+		mrec = NULL;
+	}
+	if (!mrec) {
+		target_ni = NULL;
+		err = ntfs_mft_record_alloc_transacted(handle, base_ni->vol,
+				&target_ni, base_ni, &mrec);
+		if (err) {
+			if (err != -ENOSPC)
+				ntfs_error(base_ni->vol->sb,
+					   "Failed to allocate extent while adding attribute 0x%x to inode %llu (error %d).",
+					   le32_to_cpu(type),
+					   (unsigned long long)base_ni->mft_no, err);
+			return err;
+		}
+	}
+	/* Filename record logging registers its own home undo. */
+	err = type == AT_FILE_NAME ? 0 :
+		ntfs_attr_mft_register_home_undo(handle, target_ni, mrec);
+	unmap_mft_record(target_ni);
+	mrec = NULL;
+	if (err) {
+		ntfs_error(base_ni->vol->sb,
+			   "Failed to register extent undo while adding attribute 0x%x to inode %llu (error %d).",
+			   le32_to_cpu(type),
+			   (unsigned long long)base_ni->mft_no, err);
+		return err;
+	}
+	offset = __ntfs_resident_attr_record_add(handle, target_ni, type,
+			name, name_len, val, size, 0);
+	if (offset < 0) {
+		ntfs_error(base_ni->vol->sb,
+			   "Failed to add resident attribute 0x%x to extent of inode %llu (error %d).",
+			   le32_to_cpu(type),
+			   (unsigned long long)base_ni->mft_no, offset);
+		return offset;
+	}
+	mrec = map_mft_record(target_ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	if (offset > le32_to_cpu(mrec->bytes_in_use) ||
+	    attr_rec_size > le32_to_cpu(mrec->bytes_in_use) - offset) {
+		err = -EIO;
+		goto out_unmap;
+	}
+	if (le32_to_cpu(((struct attr_record *)((u8 *)mrec + offset))->length) !=
+	    attr_rec_size) {
+		err = -EIO;
+		goto out_unmap;
+	}
+	attr_copy = kmemdup((u8 *)mrec + offset, attr_rec_size, GFP_NOFS);
+	if (!attr_copy) {
+		err = -ENOMEM;
+		goto out_unmap;
+	}
+	unmap_mft_record(target_ni);
+	mrec = NULL;
+	err = ntfs_attrlist_entry_add_transacted(handle, target_ni,
+			attr_copy);
+	kfree(attr_copy);
+	if (err && err != -ENOSPC)
+		ntfs_error(base_ni->vol->sb,
+			   "Failed to add attribute-list entry for attribute 0x%x on inode %llu (error %d).",
+			   le32_to_cpu(type),
+			   (unsigned long long)base_ni->mft_no, err);
+	return err;
+
+out_unmap:
+	unmap_mft_record(target_ni);
+	kfree(attr_copy);
+	return err;
+}
+
+static int ntfs_non_resident_attr_add_listed_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *base_ni,
+		__le32 type, __le16 *name, u8 name_len, __le16 flags,
+		u32 attr_rec_size)
+{
+	struct ntfs_inode *target_ni = NULL;
+	struct mft_record *mrec = NULL;
+	struct attr_record *attr_copy = NULL;
+	u32 attr_len;
+	int offset;
+	int err;
+	int i;
+
+	if (!handle || !base_ni || !NInoAttrList(base_ni) ||
+		!base_ni->attr_list || !attr_rec_size)
+		return -EINVAL;
+	err = ntfs_inode_attach_all_extents(base_ni);
+	if (err) {
+		ntfs_error(base_ni->vol->sb,
+			   "Failed to attach extents while adding non-resident attribute 0x%x to inode %llu (error %d).",
+			   le32_to_cpu(type),
+			   (unsigned long long)base_ni->mft_no, err);
+		return err;
+	}
+	for (i = -1; i < base_ni->nr_extents; i++) {
+		target_ni = i < 0 ? base_ni : base_ni->ext.extent_ntfs_inos[i];
+		if (!target_ni)
+			return -EIO;
+		mrec = map_mft_record(target_ni);
+		if (IS_ERR(mrec)) {
+			err = PTR_ERR(mrec);
+			mrec = NULL;
+			return err;
+		}
+		if (le32_to_cpu(mrec->bytes_in_use) <=
+				le32_to_cpu(mrec->bytes_allocated) &&
+			attr_rec_size <= le32_to_cpu(mrec->bytes_allocated) -
+					le32_to_cpu(mrec->bytes_in_use))
+			break;
+		unmap_mft_record(target_ni);
+		mrec = NULL;
+	}
+	if (!mrec) {
+		target_ni = NULL;
+		err = ntfs_mft_record_alloc_transacted(handle, base_ni->vol,
+				&target_ni, base_ni, &mrec);
+		if (err) {
+			if (err != -ENOSPC)
+				ntfs_error(base_ni->vol->sb,
+					   "Failed to allocate extent while adding non-resident attribute 0x%x to inode %llu (error %d).",
+					   le32_to_cpu(type),
+					   (unsigned long long)base_ni->mft_no, err);
+			return err;
+		}
+	}
+	err = ntfs_attr_mft_register_home_undo(handle, target_ni, mrec);
+	unmap_mft_record(target_ni);
+	mrec = NULL;
+	if (err)
+		return err;
+	offset = ntfs_non_resident_attr_record_add_transacted(handle,
+			target_ni, type, name, name_len, 0, 8, flags);
+	if (offset < 0) {
+		ntfs_error(base_ni->vol->sb,
+			   "Failed to add non-resident attribute 0x%x to inode %llu (error %d).",
+			   le32_to_cpu(type),
+			   (unsigned long long)base_ni->mft_no, offset);
+		return offset;
+	}
+	mrec = map_mft_record(target_ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	if (offset > le32_to_cpu(mrec->bytes_in_use) ||
+		le32_to_cpu(mrec->bytes_in_use) - offset <
+				(u32)offsetof(struct attr_record,
+					data.non_resident.compressed_size)) {
+		err = -EIO;
+		goto out_unmap;
+	}
+	attr_len = le32_to_cpu(((struct attr_record *)((u8 *)mrec + offset))->length);
+	if (!attr_len || attr_len > le32_to_cpu(mrec->bytes_in_use) - offset ||
+		attr_len != attr_rec_size) {
+		err = -EIO;
+		goto out_unmap;
+	}
+	attr_copy = kmemdup((u8 *)mrec + offset, attr_len, GFP_NOFS);
+	if (!attr_copy) {
+		err = -ENOMEM;
+		goto out_unmap;
+	}
+	unmap_mft_record(target_ni);
+	mrec = NULL;
+	err = ntfs_attrlist_entry_add_transacted(handle, target_ni,
+			attr_copy);
+	kfree(attr_copy);
+	return err;
+
+out_unmap:
+	unmap_mft_record(target_ni);
+	kfree(attr_copy);
+	return err;
+}
+
+/*
+ * ntfs_attr_add - add attribute to inode
+ * @ni:		opened ntfs inode to which add attribute
+ * @type:	type of the new attribute
+ * @name:	name in unicode of the new attribute
+ * @name_len:	name length in unicode characters of the new attribute
+ * @val:	value of new attribute
+ * @size:	size of the new attribute / length of @val (if specified)
+ *
+ * @val should always be specified for always resident attributes (eg. FILE_NAME
+ * attribute), for attributes that can become non-resident @val can be NULL
+ * (eg. DATA attribute). @size can be specified even if @val is NULL, in this
+ * case data size will be equal to @size and initialized size will be equal
+ * to 0.
+ *
+ * If inode haven't got enough space to add attribute, add attribute to one of
+ * it extents, if no extents present or no one of them have enough space, than
+ * allocate new extent and add attribute to it.
+ *
+ * If on one of this steps attribute list is needed but not present, than it is
+ * added transparently to caller. So, this function should not be called with
+ * @type == AT_ATTRIBUTE_LIST, if you really need to add attribute list call
+ * ntfs_inode_add_attrlist instead.
+ *
+ * On success return 0. On error return -1 with errno set to the error code.
+ */
+static int __ntfs_attr_add(struct ntfs_log_handle *log_handle,
+		struct ntfs_inode *ni, __le32 type, __le16 *name, u8 name_len,
+		u8 *val, s64 size)
 {
 	struct super_block *sb;
 	u32 attr_rec_size;
@@ -3239,6 +3569,8 @@ int ntfs_attr_add(struct ntfs_inode *ni, __le32 type,
 		}
 		is_resident = false;
 	}
+	if (log_handle && !is_resident && size)
+		return -EOPNOTSUPP;
 
 	/* Calculate attribute record size. */
 	if (is_resident)
@@ -3249,6 +3581,16 @@ int ntfs_attr_add(struct ntfs_inode *ni, __le32 type,
 	else
 		attr_rec_size = offsetof(struct attr_record, data.non_resident.compressed_size) +
 			((name_len * sizeof(__le16) + 7) & ~7) + 8;
+	if (log_handle && NInoAttrList(ni)) {
+		if (!is_resident) {
+			if (size)
+				return -EOPNOTSUPP;
+			return ntfs_non_resident_attr_add_listed_transacted(log_handle,
+					ni, type, name, name_len, 0, attr_rec_size);
+		}
+		return ntfs_resident_attr_add_listed_transacted(log_handle, ni,
+				type, name, name_len, val, size, attr_rec_size);
+	}
 
 	/*
 	 * If we have enough free space for the new attribute in the base MFT
@@ -3263,11 +3605,66 @@ retry:
 
 	if (le32_to_cpu(ni_mrec->bytes_allocated) -
 			le32_to_cpu(ni_mrec->bytes_in_use) >= attr_rec_size) {
+		/* An EA update can fail after creating its first attribute. */
+		if (log_handle &&
+		    (type == AT_EA || type == AT_EA_INFORMATION)) {
+			err = ntfs_attr_mft_register_home_undo(log_handle, ni,
+					ni_mrec);
+			if (err) {
+				unmap_mft_record(ni);
+				goto err_out;
+			}
+		}
 		attr_ni = ni;
 		unmap_mft_record(ni);
 		goto add_attr_record;
 	}
 	unmap_mft_record(ni);
+	if (log_handle) {
+		/*
+		 * A transaction may need to add a resident attribute after the
+		 * base record has run out of room.  The non-transactional path
+		 * creates an attribute list and places the new record in an extent.
+		 * Keep the same on-disk layout for the WAL path instead of failing
+		 * merely because the base record is full.
+		 */
+		if (!is_resident) {
+			if (size)
+				return -EOPNOTSUPP;
+			if (!NInoAttrList(ni)) {
+				err = ntfs_inode_add_attrlist_transacted(log_handle, ni);
+				if (err) {
+					if (err != -ENOSPC)
+						ntfs_error(sb,
+							   "Failed to create attribute list while adding non-resident attribute 0x%x to inode %llu (error %d).",
+							   le32_to_cpu(type),
+							   (unsigned long long)ni->mft_no, err);
+					goto err_out;
+				}
+			}
+			return ntfs_non_resident_attr_add_listed_transacted(log_handle,
+					ni, type, name, name_len, 0, attr_rec_size);
+		}
+		if (!NInoAttrList(ni)) {
+			err = ntfs_inode_add_attrlist_transacted(log_handle, ni);
+			if (err) {
+				if (err != -ENOSPC)
+					ntfs_error(sb,
+						   "Failed to create attribute list while adding attribute 0x%x to inode %llu (error %d).",
+						   le32_to_cpu(type),
+						   (unsigned long long)ni->mft_no, err);
+				goto err_out;
+			}
+		}
+		err = ntfs_resident_attr_add_listed_transacted(log_handle, ni,
+				type, name, name_len, val, size, attr_rec_size);
+		if (err && err != -ENOSPC)
+			ntfs_error(sb,
+				   "Failed to add listed resident attribute 0x%x to inode %llu (error %d).",
+				   le32_to_cpu(type),
+				   (unsigned long long)ni->mft_no, err);
+		return err;
+	}
 
 	/* Try to add to extent inodes. */
 	err = ntfs_inode_attach_all_extents(ni);
@@ -3316,8 +3713,8 @@ retry:
 add_attr_record:
 	if (is_resident) {
 		/* Add resident attribute. */
-		offset = ntfs_resident_attr_record_add(attr_ni, type, name,
-				name_len, val, size, 0);
+		offset = __ntfs_resident_attr_record_add(log_handle, attr_ni,
+				type, name, name_len, val, size, 0);
 		if (offset < 0) {
 			if (offset == -ENOSPC && can_be_non_resident)
 				goto add_non_resident;
@@ -3329,9 +3726,13 @@ add_attr_record:
 	}
 
 add_non_resident:
+	if (log_handle && size) {
+		err = -EOPNOTSUPP;
+		goto err_out;
+	}
 	/* Add non resident attribute. */
-	offset = ntfs_non_resident_attr_record_add(NULL, attr_ni, type, name,
-			name_len, 0, 8, 0);
+	offset = ntfs_non_resident_attr_record_add(log_handle, attr_ni, type,
+			name, name_len, 0, 8, 0);
 	if (offset < 0) {
 		err = offset;
 		ntfs_error(sb, "Failed to add non resident attribute");
@@ -3400,6 +3801,21 @@ free_err_out:
 
 err_out:
 	return err;
+}
+
+int ntfs_attr_add(struct ntfs_inode *ni, __le32 type,
+		__le16 *name, u8 name_len, u8 *val, s64 size)
+{
+	return __ntfs_attr_add(NULL, ni, type, name, name_len, val, size);
+}
+
+int ntfs_attr_add_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, __le32 type, __le16 *name, u8 name_len,
+		u8 *val, s64 size)
+{
+	if (!handle)
+		return -EINVAL;
+	return __ntfs_attr_add(handle, ni, type, name, name_len, val, size);
 }
 
 /*
@@ -5231,7 +5647,7 @@ static bool ntfs_attr_has_compressed_size(struct ntfs_inode *ni)
 	return NInoCompressed(ni) || NInoSparse(ni);
 }
 
-static __maybe_unused bool ntfs_attr_deleted_encrypted(struct ntfs_inode *ni)
+static bool ntfs_attr_deleted_encrypted(struct ntfs_inode *ni)
 {
 	struct ntfs_inode *base_ni;
 
@@ -7722,20 +8138,52 @@ out:
 	return err;
 }
 
-int ntfs_attr_rm(struct ntfs_inode *ni)
+/*
+ * ntfs_attr_rm - remove attribute from ntfs inode
+ * @ni:		opened ntfs attribute to delete
+ *
+ * Remove attribute and all it's extents from ntfs inode. If attribute was non
+ * resident also free all clusters allocated by attribute.
+ */
+static int __ntfs_attr_rm(struct ntfs_log_handle *log_handle,
+		struct ntfs_inode *ni)
 {
 	struct ntfs_attr_search_ctx *ctx;
+	struct runlist_element *rl;
+	bool has_compressed_size;
 	int err = 0, ret = 0;
 	struct ntfs_inode *base_ni;
 	struct super_block *sb = ni->vol->sb;
 
 	base_ni = ntfs_base_inode(ni);
+	if (log_handle && NInoAttrList(base_ni))
+		return -EOPNOTSUPP;
+	if (log_handle && NInoNonResident(ni)) {
+		has_compressed_size = NInoCompressed(ni) || NInoSparse(ni);
+		if ((NInoEncrypted(ni) && !ntfs_attr_deleted_encrypted(ni)) ||
+		    ni->allocated_size || ni->data_size ||
+		    ni->initialized_size || ni->zeroed_size ||
+		    (has_compressed_size && ni->itype.compressed.size) ||
+		    i_size_read(VFS_I(ni)))
+			return -EOPNOTSUPP;
+		err = ntfs_attr_map_whole_runlist(ni);
+		if (err)
+			return err;
+		down_read(&ni->runlist.lock);
+		rl = ni->runlist.rl;
+		if (!rl || ni->runlist.count != 1 || rl->vcn || rl->length ||
+		    rl->lcn != LCN_ENOENT)
+			err = -EIO;
+		up_read(&ni->runlist.lock);
+		if (err)
+			return err;
+	}
 
 	ntfs_debug("Entering for inode 0x%llx, attr 0x%x.\n",
 			(long long) ni->mft_no, ni->type);
 
 	/* Free cluster allocation. */
-	if (NInoNonResident(ni)) {
+	if (NInoNonResident(ni) && !log_handle) {
 		struct ntfs_attr_search_ctx *ctx;
 		s64 freed;
 
@@ -7765,11 +8213,24 @@ int ntfs_attr_rm(struct ntfs_inode *ni)
 	}
 	while (!(err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
 				CASE_SENSITIVE, 0, NULL, 0, ctx))) {
-		err = ntfs_attr_record_rm(ctx);
+		if (log_handle && ctx->attr->non_resident &&
+		    (!NInoNonResident(ni) ||
+		     ctx->attr->data.non_resident.lowest_vcn ||
+		     le64_to_cpu(ctx->attr->data.non_resident.highest_vcn) != -1 ||
+		     ctx->attr->data.non_resident.allocated_size ||
+		     ctx->attr->data.non_resident.data_size ||
+		     ctx->attr->data.non_resident.initialized_size)) {
+			err = -EOPNOTSUPP;
+			ret = err;
+			break;
+		}
+		err = __ntfs_attr_record_rm(log_handle, ctx);
 		if (err) {
 			ntfs_error(sb,
 				"Failed to remove attribute extent. Leaving inconstant metadata.\n");
 			ret = err;
+			if (log_handle)
+				break;
 		}
 		ntfs_attr_reinit_search_ctx(ctx);
 	}
@@ -7780,6 +8241,19 @@ int ntfs_attr_rm(struct ntfs_inode *ni)
 	}
 
 	return ret;
+}
+
+int ntfs_attr_rm(struct ntfs_inode *ni)
+{
+	return __ntfs_attr_rm(NULL, ni);
+}
+
+int ntfs_attr_rm_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni)
+{
+	if (!handle)
+		return -EINVAL;
+	return __ntfs_attr_rm(handle, ni);
 }
 
 /* Return 1 if present, 0 if absent, or a negative errno on failure. */
