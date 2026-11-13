@@ -1222,6 +1222,21 @@ struct runlist_element *ntfs_rl_seek(const struct runlist *runlist, const s64 vc
 }
 
 /*
+ * ntfs_rl_end - return the terminator element of a runlist
+ * @runlist:	runlist to search
+ *
+ * Return NULL if there is no runlist.
+ *
+ * Locking: The runlist must be locked on entry.
+ */
+struct runlist_element *ntfs_rl_end(const struct runlist *runlist)
+{
+	if (!runlist->rl || !runlist->count)
+		return runlist->rl;
+	return &runlist->rl[runlist->count - 1];
+}
+
+/*
  * ntfs_get_nr_significant_bytes - get number of bytes needed to store a number
  * @n:		number for which to get the number of bytes for
  *
