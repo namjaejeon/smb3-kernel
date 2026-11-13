@@ -20,6 +20,7 @@
 #define ntfs_log_kvmemdup kvmemdup
 
 #define NTFS_LOG_DEFERRED_FLUSH_MS	100
+#define NTFS_LOG_BACKGROUND_CHECKPOINT_DELAY	(30 * HZ)
 
 struct ntfs_log_open_attr {
 	struct list_head list;
@@ -329,9 +330,35 @@ static inline bool ntfs_log_lsn_before_eq(const struct ntfs_logfile_layout *layo
 	return sequence_delta && sequence_delta <= sequence_mask / 2;
 }
 
+static inline u32 ntfs_log_open_attr_index(u16 slot)
+{
+	return (slot - sizeof(struct ntfs_log_restart_table)) /
+		sizeof(struct ntfs_open_attr_entry_disk);
+}
+
+static inline u16 ntfs_log_open_attr_slot(u32 index)
+{
+	return sizeof(struct ntfs_log_restart_table) +
+		index * sizeof(struct ntfs_open_attr_entry_disk);
+}
+
+static inline u64 ntfs_log_open_attr_key(u64 mref, u32 type)
+{
+	return mref ^ ((u64)type << 40);
+}
+
+/* append_lock must be held. Never run home writeback under a caller's locks. */
+static inline void ntfs_log_request_checkpoint(struct ntfs_log *log)
+{
+	if (log->running && !log->aborted && !log->stopping)
+		mod_delayed_work(system_long_wq, &log->reclaim_work, 0);
+}
+
 /* Writer and durability tracking. */
 void ntfs_log_abort_writer(struct ntfs_log *log, int err);
 int ntfs_log_flush(struct ntfs_volume *vol);
+int ntfs_log_drain_deferred_queue(struct ntfs_log *log,
+		enum ntfs_log_deferred_kind kind);
 int ntfs_log_wait_lsn_pinned(struct ntfs_log *log, u64 required_lsn);
 void ntfs_log_handle_touch_mft(struct ntfs_log_handle *handle,
 		u64 mft_no);
@@ -343,8 +370,32 @@ int ntfs_log_track_inode(struct ntfs_log_handle *handle, struct inode *vi,
 int ntfs_log_reserve_pages(struct ntfs_log *log, u32 nr_pages,
 		u64 *record_lsn, u64 *next_lsn);
 int ntfs_log_seal_pending_page(struct ntfs_log *log);
+int ntfs_log_append_record(struct ntfs_log *log,
+		struct ntfs_log_handle *handle, u32 transaction_id, u32 record_type,
+		u64 undo_next_lsn, void *payload, u32 payload_len,
+		bool save_undo, u64 *record_lsn);
 void ntfs_log_aggregate_reset(struct ntfs_log *log);
 int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 		bool allow_delay, bool *flushed);
+
+/* Transaction reservations and logging. */
+int ntfs_log_grow_reservation(struct ntfs_log_handle *handle, u32 grow,
+		u32 *growth_headroom);
+
+/* Checkpoint state and work items. */
+struct ntfs_log_open_attr *ntfs_log_open_attr_by_slot(
+		struct ntfs_log *log, u16 slot);
+void ntfs_log_clear_open_attrs(struct ntfs_log *log);
+void ntfs_log_clear_dirty_pages(struct ntfs_log *log);
+int ntfs_log_track_dirty_page(struct ntfs_log *log,
+		const struct ntfs_log_operation_desc *operation, u64 lsn);
+void ntfs_log_revoke_dirty_clusters(struct ntfs_log *log,
+		const struct ntfs_log_operation_desc *operation);
+int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
+		bool allow_stopping, bool *clean_published);
+int ntfs_log_checkpoint_reason(struct ntfs_volume *vol, bool clean,
+		enum ntfs_log_recording_stat reason, bool *progress);
+void ntfs_log_checkpoint_work(struct work_struct *work);
+void ntfs_log_reclaim_work(struct work_struct *work);
 
 #endif /* _LINUX_NTFS_JOURNAL_WRITER_H */

@@ -157,4 +157,15 @@ static inline void ntfs_log_recording_account_operation(u16 operation, u32 bytes
 		__ntfs_log_recording_account_operation(operation, bytes);
 }
 
+static inline u64 ntfs_log_task_cpu_time(void)
+{
+	u64 system;
+	u64 user;
+
+	if (!ntfs_log_recording_stats_enabled())
+		return 0;
+	task_cputime_adjusted(current, &user, &system);
+	return user + system;
+}
+
 #endif /* _LINUX_NTFS_JOURNAL_STATS_H */
