@@ -714,7 +714,9 @@ ssize_t ntfs_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 
 	inode_lock_shared(vi);
 
-	if (iocb->ki_flags & IOCB_DIRECT) {
+	if (NVolShutdown(NTFS_SB(sb))) {
+		ret = -EIO;
+	} else if (iocb->ki_flags & IOCB_DIRECT) {
 		size_t count = iov_iter_count(to);
 
 		if ((iocb->ki_pos | count) & (sb->s_blocksize - 1)) {
