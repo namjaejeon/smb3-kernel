@@ -9,10 +9,13 @@
 #include <linux/exportfs.h>
 #include <linux/iversion.h>
 #include <linux/namei.h>
+#include <linux/posix_acl.h>
 
 #include "ntfs.h"
+#include "attrlist.h"
 #include "time.h"
 #include "index.h"
+#include "journal.h"
 #include "reparse.h"
 #include "object_id.h"
 #include "ea.h"
@@ -41,6 +44,238 @@ static const __le16 nul_name_le[3] = {
 static const __le16 prn_name_le[3] = {
 	cpu_to_le16('P'), cpu_to_le16('R'), cpu_to_le16('N')
 };
+
+struct ntfs_index_size_snapshot {
+	s64 data_size;
+	s64 initialized_size;
+	s64 allocated_size;
+	s64 zeroed_size;
+	loff_t i_size;
+};
+
+struct ntfs_mft_snapshot {
+	struct ntfs_inode *ni;
+	struct mft_record *mrec;
+	struct mft_record *before;
+	struct ntfs_index_size_snapshot index_size;
+	unsigned int nlink;
+	bool restore_index_size;
+};
+
+static void ntfs_index_size_snapshot(struct ntfs_inode *ni,
+		struct ntfs_index_size_snapshot *snapshot)
+{
+	snapshot->data_size = ni->data_size;
+	snapshot->initialized_size = ni->initialized_size;
+	snapshot->allocated_size = ni->allocated_size;
+	snapshot->zeroed_size = ni->zeroed_size;
+	snapshot->i_size = i_size_read(VFS_I(ni));
+}
+
+static void ntfs_index_size_restore(struct ntfs_inode *ni,
+		const struct ntfs_index_size_snapshot *snapshot)
+{
+	ni->data_size = snapshot->data_size;
+	ni->initialized_size = snapshot->initialized_size;
+	ni->allocated_size = snapshot->allocated_size;
+	ni->zeroed_size = snapshot->zeroed_size;
+	i_size_write(VFS_I(ni), snapshot->i_size);
+}
+
+static __maybe_unused int ntfs_mft_snapshot_take(struct ntfs_mft_snapshot *snapshots,
+		unsigned int *count, unsigned int capacity, struct ntfs_inode *ni,
+		bool restore_index_size)
+{
+	struct ntfs_mft_snapshot *snapshot;
+	unsigned int i;
+
+	for (i = 0; i < *count; i++) {
+		if (snapshots[i].ni != ni)
+			continue;
+		if (restore_index_size && !snapshots[i].restore_index_size) {
+			ntfs_index_size_snapshot(ni, &snapshots[i].index_size);
+			snapshots[i].restore_index_size = true;
+		}
+		return 0;
+	}
+	if (*count >= capacity)
+		return -E2BIG;
+
+	snapshot = &snapshots[*count];
+	snapshot->mrec = map_mft_record(ni);
+	if (IS_ERR(snapshot->mrec)) {
+		int err = PTR_ERR(snapshot->mrec);
+
+		snapshot->mrec = NULL;
+		return err;
+	}
+	snapshot->before = kmemdup(snapshot->mrec, ni->vol->mft_record_size,
+			GFP_NOFS);
+	if (!snapshot->before) {
+		unmap_mft_record(ni);
+		snapshot->mrec = NULL;
+		return -ENOMEM;
+	}
+	snapshot->ni = ni;
+	snapshot->nlink = VFS_I(ni)->i_nlink;
+	snapshot->restore_index_size = restore_index_size;
+	if (restore_index_size)
+		ntfs_index_size_snapshot(ni, &snapshot->index_size);
+	(*count)++;
+	return 0;
+}
+
+static __maybe_unused void ntfs_mft_snapshots_restore(struct ntfs_mft_snapshot *snapshots,
+		unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		struct ntfs_mft_snapshot *snapshot = &snapshots[i];
+
+		memcpy(snapshot->mrec, snapshot->before,
+				snapshot->ni->vol->mft_record_size);
+		set_nlink(VFS_I(snapshot->ni), snapshot->nlink);
+		if (snapshot->restore_index_size)
+			ntfs_index_size_restore(snapshot->ni,
+					&snapshot->index_size);
+		mark_mft_record_dirty(snapshot->ni);
+	}
+}
+
+static __maybe_unused void ntfs_mft_snapshots_release(struct ntfs_mft_snapshot *snapshots,
+		unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++) {
+		kfree(snapshots[i].before);
+		unmap_mft_record(snapshots[i].ni);
+	}
+}
+
+static int ntfs_mft_set_link_count(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, struct mft_record *mrec, u16 count)
+{
+	struct mft_record *after;
+	u64 lsn = 0;
+	int err;
+
+	if (handle && mrec->link_count == cpu_to_le16(count))
+		return 0;
+	if (handle) {
+		after = kmemdup(mrec, ni->vol->mft_record_size, GFP_NOFS);
+		if (!after)
+			return -ENOMEM;
+		after->link_count = cpu_to_le16(count);
+		err = ntfs_attr_mft_register_home_undo(handle, ni, mrec);
+		if (!err)
+			err = ntfs_log_mft_record_update(handle, ni->mft_no,
+					mrec, after, &lsn);
+		kfree(after);
+		if (err)
+			return err;
+	}
+	mrec->link_count = cpu_to_le16(count);
+	if (lsn)
+		mrec->lsn = cpu_to_le64(lsn);
+	mark_mft_record_dirty(ni);
+	return 0;
+}
+
+static int ntfs_filename_log_credits(struct ntfs_volume *vol,
+		u16 name_len, unsigned int entries, bool may_remove)
+{
+	u32 fn_len, attr_len, entry_len;
+	unsigned int attr_credits, per_entry;
+	int allocation_credits, index_credits, snapshot_credits;
+	int node_remove_credits, remove_credits, reparent_credits, split_credits;
+
+	if (!entries || name_len > NTFS_MAX_NAME_LEN)
+		return -EINVAL;
+	fn_len = sizeof(struct file_name_attr) +
+		name_len * sizeof(__le16);
+	attr_len = offsetof(struct attr_record, data.resident.reserved) +
+		sizeof_field(struct attr_record, data.resident.reserved) +
+		ALIGN(fn_len, 8);
+	entry_len = ALIGN(sizeof(struct index_entry_header) + fn_len, 8);
+	if (attr_len > U16_MAX || entry_len > U16_MAX)
+		return -E2BIG;
+
+	if (vol->mft_record_size > U16_MAX)
+		return -E2BIG;
+	snapshot_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, vol->mft_record_size);
+	if (snapshot_credits < 0)
+		return snapshot_credits;
+	/* One update for the filename and one for the base link count. */
+	if (check_mul_overflow((unsigned int)snapshot_credits, 2U,
+			&attr_credits))
+		return -EOVERFLOW;
+	index_credits = ntfs_log_index_root_credits(vol, entry_len);
+	if (index_credits < 0)
+		return index_credits;
+	allocation_credits = ntfs_log_index_allocation_credits(vol,
+			vol->index_record_size, entry_len);
+	if (allocation_credits < 0 && allocation_credits != -EOPNOTSUPP)
+		return allocation_credits;
+	if (allocation_credits >= 0)
+		index_credits = max(index_credits, allocation_credits);
+	reparent_credits = ntfs_index_root_reparent_log_credits(vol,
+			vol->index_record_size);
+	if (reparent_credits < 0 && reparent_credits != -EOPNOTSUPP)
+		return reparent_credits;
+	if (reparent_credits >= 0)
+		index_credits = max(index_credits, reparent_credits);
+	split_credits = ntfs_index_leaf_split_log_credits(vol,
+			vol->index_record_size);
+	if (split_credits < 0 && split_credits != -EOPNOTSUPP)
+		return split_credits;
+	if (split_credits >= 0)
+		index_credits = max(index_credits, split_credits);
+	if (may_remove) {
+		remove_credits = ntfs_index_leaf_remove_log_credits(vol,
+								    vol->index_record_size);
+		if (remove_credits < 0 && remove_credits != -EOPNOTSUPP)
+			return remove_credits;
+		if (remove_credits >= 0)
+			index_credits = max(index_credits, remove_credits);
+		node_remove_credits = ntfs_index_node_remove_log_credits(vol,
+									 vol->index_record_size);
+		if (node_remove_credits < 0 &&
+		    node_remove_credits != -EOPNOTSUPP)
+			return node_remove_credits;
+		if (node_remove_credits >= 0)
+			index_credits = max(index_credits, node_remove_credits);
+	}
+	if (check_add_overflow((unsigned int)attr_credits,
+			(unsigned int)index_credits, &per_entry) ||
+	    check_mul_overflow(per_entry, entries, &per_entry) ||
+	    per_entry > INT_MAX)
+		return -EOVERFLOW;
+	return per_entry;
+}
+
+static __maybe_unused int ntfs_filename_attrlist_extra_credits(struct ntfs_volume *vol,
+		unsigned int entries)
+{
+	unsigned int credits;
+	int extent_credits;
+	int list_credits;
+
+	if (!vol || !entries)
+		return -EINVAL;
+	extent_credits = ntfs_attrlist_extent_log_credits(vol);
+	if (extent_credits < 0)
+		return extent_credits;
+	list_credits = ntfs_attrlist_nonresident_log_credits(vol);
+	if (list_credits < 0)
+		return list_credits;
+	if (check_mul_overflow((unsigned int)max(extent_credits,
+			list_credits), entries, &credits) || credits > INT_MAX)
+		return -EOVERFLOW;
+	return credits;
+}
 
 static inline int ntfs_check_bad_char(const __le16 *wc, unsigned int wc_len)
 {
@@ -351,7 +586,8 @@ err_out:
 	}
 }
 
-static int ntfs_sd_add_everyone(struct ntfs_inode *ni)
+static int ntfs_sd_add_everyone(struct ntfs_log_handle *log_handle,
+		struct ntfs_inode *ni)
 {
 	struct security_descriptor_relative *sd;
 	struct ntfs_acl *acl;
@@ -406,8 +642,13 @@ static int ntfs_sd_add_everyone(struct ntfs_inode *ni)
 	ace->sid.sub_authority[0] = 0;
 	ace->sid.identifier_authority.value[5] = 1;
 
-	ret = ntfs_attr_add(ni, AT_SECURITY_DESCRIPTOR, AT_UNNAMED, 0, (u8 *)sd,
-			sd_len);
+	if (log_handle)
+		ret = ntfs_attr_add_transacted(log_handle, ni,
+				AT_SECURITY_DESCRIPTOR, AT_UNNAMED, 0, (u8 *)sd,
+				sd_len);
+	else
+		ret = ntfs_attr_add(ni, AT_SECURITY_DESCRIPTOR, AT_UNNAMED, 0,
+				(u8 *)sd, sd_len);
 	if (ret && ret != -ENOSPC)
 		ntfs_error(ni->vol->sb, "Failed to add SECURITY_DESCRIPTOR\n");
 
@@ -421,14 +662,26 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 {
 	struct ntfs_inode *dir_ni = NTFS_I(dir);
 	struct ntfs_volume *vol = dir_ni->vol;
+	struct ntfs_log_handle *log_handle = NULL;
 	struct ntfs_inode *ni;
 	bool rollback_data = false, rollback_sd = false, rollback_reparse = false;
 	bool rollback_ea = false;
+	bool created_data = false;
+	bool created_ea = false;
+	bool journal_create = false;
+	bool system_index_locked = false;
+	bool mft_allocation_aborted = false;
+	bool mft_allocation_pending = false;
+	bool needs_reparse;
+	bool reparse_present = false;
+	char *converted_target = NULL;
+	char *native_target = NULL;
 	struct file_name_attr *fn = NULL;
 	struct standard_information *si = NULL;
 	int err = 0, fn_len, si_len;
+	unsigned int journal_credits;
 	struct inode *vi;
-	struct mft_record *ni_mrec, *dni_mrec;
+	struct mft_record *ni_mrec = NULL, *dni_mrec;
 	struct super_block *sb = dir_ni->vol->sb;
 	struct inode *rollback_data_vi = NULL, *rollback_sd_vi = NULL;
 	struct inode *rollback_ea_vi = NULL, *rollback_eai_vi = NULL;
@@ -436,6 +689,10 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 	__le64 parent_mft_ref;
 	u64 child_mft_ref;
 	__le16 ea_size;
+#ifdef CONFIG_NTFS_FS_POSIX_ACL
+	struct posix_acl *default_acl = NULL, *acl = NULL;
+	bool init_acl = false;
+#endif
 
 	vi = new_inode(vol->sb);
 	if (!vi)
@@ -472,6 +729,23 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 	inode_init_owner(idmap, vi, dir, mode);
 
 	mode = vi->i_mode;
+	needs_reparse = S_ISLNK(mode) || S_ISBLK(mode) || S_ISCHR(mode) ||
+		S_ISSOCK(mode) || S_ISFIFO(mode);
+
+#ifdef CONFIG_NTFS_FS_POSIX_ACL
+	if (!S_ISLNK(mode) && (sb->s_flags & SB_POSIXACL)) {
+		err = posix_acl_create(dir, &vi->i_mode, &default_acl, &acl);
+		if (err) {
+			iput(vi);
+			return ERR_PTR(err);
+		}
+		init_acl = true;
+		mode = vi->i_mode;
+	} else
+#endif
+	{
+		vi->i_flags |= S_NOSEC;
+	}
 
 	if (uid_valid(vol->uid))
 		vi->i_uid = vol->uid;
@@ -497,12 +771,115 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 		mark_inode_dirty(dir);
 	}
 
-	err = ntfs_mft_record_alloc(dir_ni->vol, mode, &ni, NULL,
-			&ni_mrec, -1);
-	if (err) {
-		iput(vi);
-		return ERR_PTR(err);
+	if (vol->journal) {
+		int credits = ntfs_log_mft_record_credits(vol);
+		int extra_credits;
+		int filename_credits;
+		int mft_credits;
+		int reparse_credits = 0;
+		unsigned int records = needs_reparse ? 6 : 5;
+
+		if (credits < 0 || check_mul_overflow((unsigned int)credits,
+				records,
+				&journal_credits)) {
+			err = credits < 0 ? credits : -EOVERFLOW;
+			goto free_unhashed_record;
+		}
+		extra_credits = ntfs_attrlist_extent_log_credits(vol);
+		if (extra_credits < 0 || check_add_overflow(journal_credits,
+				(unsigned int)extra_credits, &journal_credits)) {
+			err = extra_credits < 0 ? extra_credits : -EOVERFLOW;
+			goto free_unhashed_record;
+		}
+		mft_credits = ntfs_mft_record_alloc_credits(vol);
+		if (mft_credits < 0 || check_add_overflow(journal_credits,
+				(unsigned int)mft_credits, &journal_credits)) {
+			err = mft_credits < 0 ? mft_credits : -EOVERFLOW;
+			goto free_unhashed_record;
+		}
+		if (needs_reparse) {
+			reparse_credits = S_ISLNK(mode) ?
+				(NVolSymlinkNative(vol) ?
+					ntfs_reparse_native_symlink_log_credits(ni,
+							target_len) :
+					ntfs_reparse_wsl_symlink_log_credits(ni,
+							target_len)) :
+				ntfs_reparse_wsl_not_symlink_log_credits(ni);
+			if (reparse_credits < 0 ||
+			    check_add_overflow(journal_credits,
+					(unsigned int)reparse_credits,
+					&journal_credits)) {
+				err = reparse_credits < 0 ? reparse_credits :
+					-EOVERFLOW;
+				goto free_unhashed_record;
+			}
+		}
+		filename_credits = ntfs_filename_log_credits(vol, name_len, 1,
+							     false);
+		if (filename_credits < 0 ||
+		    check_add_overflow(journal_credits,
+				(unsigned int)filename_credits,
+				&journal_credits)) {
+			err = filename_credits < 0 ? filename_credits : -EOVERFLOW;
+			goto free_unhashed_record;
+		}
+		if (NInoAttrList(dir_ni)) {
+			extra_credits = ntfs_index_attrlist_log_credits(vol, 1);
+			if (extra_credits < 0 ||
+			    check_add_overflow(journal_credits,
+					(unsigned int)extra_credits,
+					&journal_credits)) {
+				err = extra_credits < 0 ? extra_credits :
+					-EOVERFLOW;
+				goto free_unhashed_record;
+			}
+		}
+#ifdef CONFIG_NTFS_FS_POSIX_ACL
+		extra_credits = ntfs_acl_create_log_credits(vol, default_acl, acl);
+		if (extra_credits < 0 ||
+		    check_add_overflow(journal_credits,
+				(unsigned int)extra_credits, &journal_credits)) {
+			err = extra_credits < 0 ? extra_credits : -EOVERFLOW;
+			goto free_unhashed_record;
+		}
+#endif
+		log_handle = ntfs_log_begin(vol, journal_credits);
+		if (IS_ERR(log_handle)) {
+			err = PTR_ERR(log_handle);
+			ntfs_error(sb,
+				"Create journal begin failed (credits %u, error %d).",
+				journal_credits, err);
+			log_handle = NULL;
+			goto free_unhashed_record;
+		}
+		journal_create = true;
+		if (needs_reparse) {
+			mutex_lock(&vol->system_index_lock);
+			system_index_locked = true;
+		}
 	}
+
+	if (log_handle)
+		err = ntfs_mft_base_record_alloc_transacted(log_handle, vol, mode,
+				&ni, &ni_mrec);
+	else
+		err = ntfs_mft_record_alloc(vol, mode, &ni, NULL, &ni_mrec, -1);
+	if (err) {
+		if (log_handle && err != -ENOSPC)
+			ntfs_error(sb,
+				"Create transacted MFT allocation failed (credits %u, error %d).",
+				journal_credits, err);
+		if (log_handle) {
+			int abort_err = ntfs_log_abort(log_handle);
+
+			log_handle = NULL;
+			if (abort_err)
+				err = abort_err;
+		}
+		goto free_unhashed_record;
+	}
+	if (log_handle)
+		mft_allocation_pending = true;
 
 	/*
 	 * Prevent iget and writeback from finding this inode.
@@ -523,8 +900,20 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
 	mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	if (!ni_mrec) {
+		ni_mrec = map_mft_record(ni);
+		if (IS_ERR(ni_mrec)) {
+			err = PTR_ERR(ni_mrec);
+			ni_mrec = NULL;
+			ntfs_error(sb,
+				"Create failed to map new MFT record (error %d).", err);
+			goto err_out;
+		}
+	}
 	if (NInoBeingDeleted(dir_ni)) {
 		err = -ENOENT;
+		ntfs_error(sb, "Create parent inode is being deleted (error %d).",
+			err);
 		goto err_out;
 	}
 
@@ -556,20 +945,35 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 
 	if (!S_ISREG(mode) && !S_ISDIR(mode))
 		si->file_attributes = FILE_ATTR_SYSTEM;
+	if (needs_reparse) {
+		si->file_attributes |= FILE_ATTR_REPARSE_POINT;
+		if (!S_ISLNK(mode))
+			si->file_attributes |= FILE_ATTRIBUTE_RECALL_ON_OPEN;
+	}
 
 	/* Add STANDARD_INFORMATION to inode. */
-	err = ntfs_attr_add(ni, AT_STANDARD_INFORMATION, AT_UNNAMED, 0, (u8 *)si,
-			si_len);
+	if (log_handle)
+		err = ntfs_attr_add_transacted(log_handle, ni,
+				AT_STANDARD_INFORMATION, AT_UNNAMED, 0, (u8 *)si,
+				si_len);
+	else
+		err = ntfs_attr_add(ni, AT_STANDARD_INFORMATION, AT_UNNAMED, 0,
+				(u8 *)si, si_len);
 	if (err) {
 		if (err != -ENOSPC)
 			ntfs_error(sb, "Failed to add STANDARD_INFORMATION attribute.\n");
 		goto err_out;
 	}
 
-	err = ntfs_sd_add_everyone(ni);
-	if (err)
+	err = ntfs_sd_add_everyone(log_handle, ni);
+	if (err) {
+		if (err != -ENOSPC)
+			ntfs_error(sb,
+				"Create failed to add SECURITY_DESCRIPTOR (error %d).", err);
 		goto err_out;
-	rollback_sd = true;
+	}
+	if (!log_handle)
+		rollback_sd = true;
 
 	if (S_ISDIR(mode)) {
 		struct index_root *ir = NULL;
@@ -602,78 +1006,173 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 		ie->flags = INDEX_ENTRY_END;
 
 		/* Add struct index_root attribute to inode. */
-		err = ntfs_attr_add(ni, AT_INDEX_ROOT, I30, 4, (u8 *)ir, ir_len);
+		if (log_handle)
+			err = ntfs_attr_add_transacted(log_handle, ni,
+					AT_INDEX_ROOT, I30, 4, (u8 *)ir, ir_len);
+		else
+			err = ntfs_attr_add(ni, AT_INDEX_ROOT, I30, 4,
+					(u8 *)ir, ir_len);
 		if (err) {
 			kfree(ir);
 			if (err != -ENOSPC)
-				ntfs_error(vi->i_sb, "Failed to add struct index_root attribute.\n");
+				ntfs_error(vi->i_sb,
+					"Create failed to add INDEX_ROOT attribute (error %d).",
+					err);
 			goto err_out;
 		}
 		kfree(ir);
 		err = ntfs_attr_open(ni, AT_INDEX_ROOT, I30, 4);
-		if (err)
+		if (err) {
+			ntfs_error(sb,
+				"Create failed to open INDEX_ROOT attribute (error %d).",
+				err);
 			goto err_out;
+		}
 		i_size_write(vi, ni->data_size);
 	} else {
 		/* Add DATA attribute to inode. */
-		err = ntfs_attr_add(ni, AT_DATA, AT_UNNAMED, 0, NULL, 0);
+		if (log_handle)
+			err = ntfs_attr_add_transacted(log_handle, ni, AT_DATA,
+					AT_UNNAMED, 0, NULL, 0);
+		else
+			err = ntfs_attr_add(ni, AT_DATA, AT_UNNAMED, 0, NULL, 0);
 		if (err) {
 			if (err != -ENOSPC)
-				ntfs_error(dir_ni->vol->sb, "Failed to add DATA attribute.\n");
+				ntfs_error(dir_ni->vol->sb,
+					"Create failed to add DATA attribute (error %d).", err);
 			goto err_out;
 		}
-		rollback_data = true;
+		created_data = true;
+		if (!log_handle)
+			rollback_data = true;
 
 		err = ntfs_attr_open(ni, AT_DATA, AT_UNNAMED, 0);
-		if (err)
+		if (err) {
+			ntfs_error(sb,
+				"Create failed to open DATA attribute (error %d).", err);
 			goto err_out;
+		}
+	}
+	if (log_handle && needs_reparse) {
+		struct reparse_point rp = {};
 
+		err = ntfs_attr_add_transacted(log_handle, ni, AT_REPARSE_POINT,
+				AT_UNNAMED, 0, (u8 *)&rp, sizeof(rp));
+		if (err) {
+			if (err != -ENOSPC)
+				ntfs_error(sb,
+					"Create failed to add REPARSE_POINT attribute (error %d).",
+					err);
+			goto err_out;
+		}
+	}
+	if (log_handle) {
+		err = ntfs_ea_add_wsl_transacted(log_handle, vi, dev, &ea_size,
+				NTFS_EA_UID | NTFS_EA_GID | NTFS_EA_MODE);
+		if (err) {
+			if (err != -ENOSPC)
+				ntfs_error(sb,
+					"Create failed to add initial WSL EA attributes (error %d).",
+					err);
+			goto err_out;
+		}
+		created_ea = true;
+	}
+
+	if (needs_reparse) {
+		int reparse_err;
+
+		if (journal_create) {
+			unmap_mft_record(ni);
+			ni_mrec = NULL;
+			mutex_unlock(&dir_ni->mrec_lock);
+			mutex_unlock(&ni->mrec_lock);
+		}
 		if (S_ISLNK(mode)) {
-			if (NVolSymlinkNative(vol))
-				err = ntfs_reparse_set_native_symlink(ni, target, target_len);
-			else
-				err = ntfs_reparse_set_wsl_symlink(ni, target, target_len);
-			if (!err)
-				rollback_reparse = true;
-		} else if (S_ISBLK(mode) || S_ISCHR(mode) || S_ISSOCK(mode) ||
-			   S_ISFIFO(mode)) {
-			si->file_attributes = FILE_ATTRIBUTE_RECALL_ON_OPEN;
+			if (journal_create) {
+				if (NVolSymlinkNative(vol))
+					reparse_err =
+						ntfs_reparse_set_native_symlink_transacted(
+							log_handle, ni, target,
+							target_len, &native_target);
+				else
+					reparse_err =
+						ntfs_reparse_set_wsl_symlink_transacted(
+							log_handle, ni, target,
+							target_len,
+							&converted_target);
+			} else if (NVolSymlinkNative(vol)) {
+				reparse_err = ntfs_reparse_set_native_symlink(ni,
+						target, target_len);
+			} else {
+				reparse_err = ntfs_reparse_set_wsl_symlink(ni,
+						target, target_len);
+			}
+		} else {
 			ni->flags = FILE_ATTRIBUTE_RECALL_ON_OPEN;
-			err = ntfs_reparse_set_wsl_not_symlink(ni, mode);
-			if (!err)
+			if (journal_create)
+				reparse_err =
+					ntfs_reparse_set_wsl_not_symlink_transacted(
+						log_handle, ni, mode);
+			else
+				reparse_err = ntfs_reparse_set_wsl_not_symlink(ni,
+						mode);
+		}
+		if (journal_create) {
+			mutex_lock_nested(&ni->mrec_lock,
+					NTFS_INODE_MUTEX_NORMAL);
+			mutex_lock_nested(&dir_ni->mrec_lock,
+					NTFS_INODE_MUTEX_PARENT);
+			ni_mrec = map_mft_record(ni);
+			if (IS_ERR(ni_mrec)) {
+				err = PTR_ERR(ni_mrec);
+				ni_mrec = NULL;
+				ntfs_error(sb,
+					"Create failed to remap new MFT record (error %d).",
+					err);
+				goto err_out;
+			}
+		}
+		err = reparse_err;
+		if (!err) {
+			reparse_present = true;
+			ni->flags |= FILE_ATTR_REPARSE_POINT;
+			if (!journal_create)
 				rollback_reparse = true;
 		}
-		if (err)
-			goto err_out;
+	}
+	if (err) {
+		if (err != -ENOSPC)
+			ntfs_error(sb, "Create reparse setup failed (error %d).", err);
+		goto err_out;
 	}
 
-	/* ACL EAs need the allocated MFT record and initialized attributes. */
-	rollback_ea = true;
+	if (!journal_create) {
+		rollback_ea = true;
+		err = ntfs_ea_set_wsl_inode(vi, dev, &ea_size,
+				NTFS_EA_UID | NTFS_EA_GID | NTFS_EA_MODE);
+		if (err) {
+			if (err != -ENOSPC)
+				ntfs_error(sb,
+					"Create failed to set initial WSL EA attributes (error %d).",
+					err);
+			goto err_out;
+		}
+	}
+
 #ifdef CONFIG_NTFS_FS_POSIX_ACL
-	if (!S_ISLNK(mode) && (sb->s_flags & SB_POSIXACL)) {
-		/* The ACL helpers acquire both the parent's and child's locks. */
-		mutex_unlock(&dir_ni->mrec_lock);
-		mutex_unlock(&ni->mrec_lock);
-		err = ntfs_init_acl(idmap, vi, dir);
-		mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
-		mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	if (init_acl) {
+		err = ntfs_init_acl(log_handle, vi, default_acl, acl, &ea_size);
 		if (err)
 			goto err_out;
-		mode = vi->i_mode;
 	}
 #endif
-	if (S_ISLNK(mode) || !(sb->s_flags & SB_POSIXACL))
-		vi->i_flags |= S_NOSEC;
-
-	err = ntfs_ea_set_wsl_inode(vi, dev, &ea_size,
-			NTFS_EA_UID | NTFS_EA_GID | NTFS_EA_MODE);
-	if (err)
-		goto err_out;
 
 	if (!name) {
-		ni_mrec->link_count = 0;
-		mark_mft_record_dirty(ni);
-		goto done;
+		err = ntfs_mft_set_link_count(log_handle, ni, ni_mrec, 0);
+		if (err)
+			goto err_out;
+		goto commit;
 	}
 
 	/* Create FILE_NAME attribute. */
@@ -693,12 +1192,12 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 		fn->file_attributes = FILE_ATTR_DUP_FILE_NAME_INDEX_PRESENT;
 		fn->allocated_size = fn->data_size = 0;
 	} else {
-		fn->data_size = cpu_to_le64(ni->data_size);
+		fn->data_size = cpu_to_le64(ntfs_inode_recorded_data_size(ni));
 		fn->allocated_size = cpu_to_le64(ni->allocated_size);
 	}
 	if (!S_ISREG(mode) && !S_ISDIR(mode)) {
 		fn->file_attributes = FILE_ATTR_SYSTEM;
-		if (rollback_reparse)
+		if (reparse_present)
 			fn->file_attributes |= FILE_ATTR_REPARSE_POINT;
 	}
 	if (NVolHideDotFiles(vol) && name_len > 0 && name[0] == cpu_to_le16('.'))
@@ -707,35 +1206,77 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 	fn->last_mft_change_time = utc2ntfs(inode_get_ctime(vi));
 	fn->last_access_time = fn->creation_time;
 	memcpy(fn->file_name, name, name_len * sizeof(__le16));
-
 	/* Add FILE_NAME attribute to inode. */
-	err = ntfs_attr_add(ni, AT_FILE_NAME, AT_UNNAMED, 0, (u8 *)fn, fn_len);
+	if (log_handle)
+		err = ntfs_attr_add_transacted(log_handle, ni, AT_FILE_NAME,
+				AT_UNNAMED, 0, (u8 *)fn, fn_len);
+	else
+		err = ntfs_attr_add(ni, AT_FILE_NAME, AT_UNNAMED, 0,
+				(u8 *)fn, fn_len);
 	if (err) {
 		if (err != -ENOSPC)
-			ntfs_error(sb, "Failed to add FILE_NAME attribute.\n");
+			ntfs_error(sb,
+				"Create failed to add FILE_NAME attribute (error %d).", err);
 		goto err_out;
 	}
 
 	child_mft_ref = MK_MREF(ni->mft_no,
 				le16_to_cpu(ni_mrec->sequence_number));
-	/* Set hard links count and directory flag. */
-	ni_mrec->link_count = cpu_to_le16(1);
-	mark_mft_record_dirty(ni);
+	err = ntfs_mft_set_link_count(log_handle, ni, ni_mrec, 1);
+	if (err)
+		goto err_out;
 
 	/* Add FILE_NAME attribute to index. */
-	err = ntfs_index_add_filename(dir_ni, fn, child_mft_ref);
+	if (log_handle)
+		err = ntfs_index_add_filename_transacted(log_handle, dir_ni, fn,
+				child_mft_ref);
+	else
+		err = ntfs_index_add_filename(dir_ni, fn, child_mft_ref);
 	if (err) {
-		ni_mrec->link_count = 0;
-		ntfs_debug("Failed to add entry to the index");
+		/* A failed insertion did not publish the new inode. */
+		if (!log_handle)
+			ntfs_mft_set_link_count(NULL, ni, ni_mrec, 0);
+		if (err != -ENOSPC)
+			ntfs_error(sb,
+				"Create failed to add FILE_NAME index entry (error %d).", err);
 		goto err_out;
 	}
-
 	ni->flags = fn->file_attributes |
 		    (ni->flags & FILE_ATTRIBUTE_RECALL_ON_OPEN);
-done:
-	unmap_mft_record(ni);
+commit:
+	if (log_handle) {
+		unmap_mft_record(ni);
+		ni_mrec = NULL;
+		err = ntfs_log_commit(log_handle);
+		log_handle = NULL;
+		if (err) {
+			ntfs_error(sb,
+				"Create transaction commit failed (error %d).", err);
+			mft_allocation_aborted = true;
+			mft_allocation_pending = false;
+			goto err_out;
+		}
+		mft_allocation_pending = false;
+		rollback_sd = true;
+		rollback_data = created_data;
+		if (created_ea)
+			NInoSetHasEA(ni);
+		if (converted_target) {
+			ni->target = converted_target;
+			converted_target = NULL;
+		}
+		if (native_target) {
+			ni->target = native_target;
+			native_target = NULL;
+		}
+	}
+
+	if (ni_mrec)
+		unmap_mft_record(ni);
 	mutex_unlock(&dir_ni->mrec_lock);
 	mutex_unlock(&ni->mrec_lock);
+	if (system_index_locked)
+		mutex_unlock(&vol->system_index_lock);
 
 	/* Set the sequence number. */
 	vi->i_generation = ni->seq_no;
@@ -745,10 +1286,42 @@ done:
 	/* Done! */
 	kfree(fn);
 	kfree(si);
+#ifdef CONFIG_NTFS_FS_POSIX_ACL
+	posix_acl_release(default_acl);
+	posix_acl_release(acl);
+#endif
 	ntfs_debug("Done.\n");
 	return ni;
 
 err_out:
+	/*
+	 * The MFT number can be reused as soon as the allocation is undone.
+	 * Do not leave attribute inodes from the failed create in the hash.
+	 */
+	ntfs_unhash_inode_attributes(ni);
+	if (log_handle) {
+		int abort_err;
+
+		if (mft_allocation_pending && ni_mrec) {
+			unmap_mft_record(ni);
+			ni_mrec = NULL;
+		}
+		abort_err = ntfs_log_abort(log_handle);
+		log_handle = NULL;
+		if (mft_allocation_pending) {
+			mft_allocation_aborted = true;
+			mft_allocation_pending = false;
+		}
+		if (abort_err) {
+			ntfs_error(sb,
+				"Failed to abort create transaction (error %i).",
+				abort_err);
+			NVolSetErrors(vol);
+			err = abort_err;
+		}
+	}
+	kfree(converted_target);
+	kfree(native_target);
 	if (rollback_ea) {
 		int rollback_err;
 
@@ -790,6 +1363,33 @@ err_out:
 			ntfs_error(sb, "Failed to roll back DATA attribute.\n");
 	}
 
+	if (rollback_reparse && vol->journal) {
+		int cleanup_err;
+
+		if (ni_mrec) {
+			unmap_mft_record(ni);
+			ni_mrec = NULL;
+		}
+		mutex_unlock(&dir_ni->mrec_lock);
+		mutex_unlock(&ni->mrec_lock);
+		cleanup_err = ntfs_delete_reparse_index(ni);
+		if (cleanup_err < 0) {
+			ntfs_error(sb,
+				"Failed to roll back reparse index (error %i).",
+				cleanup_err);
+			NVolSetErrors(vol);
+		}
+		mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+		mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+		ni_mrec = map_mft_record(ni);
+		if (IS_ERR(ni_mrec)) {
+			ntfs_error(sb,
+				"Failed to remap new inode during create rollback.");
+			NVolSetErrors(vol);
+			ni_mrec = NULL;
+		}
+		rollback_reparse = false;
+	}
 	if (rollback_reparse) {
 		if (ntfs_delete_reparse_index(ni) < 0)
 			ntfs_error(sb, "Failed to roll back reparse index entry.");
@@ -797,17 +1397,18 @@ err_out:
 				     &rollback_rp_vi))
 			ntfs_error(sb, "Failed to roll back REPARSE_POINT attribute.");
 	}
-	if (NInoAttrList(ni) &&
+	if (!journal_create && NInoAttrList(ni) &&
 	    ntfs_attr_remove(ni, AT_ATTRIBUTE_LIST, AT_UNNAMED, 0,
 			     &rollback_al_vi))
 		ntfs_error(sb, "Failed to roll back ATTRIBUTE_LIST attribute.");
-	ntfs_unhash_inode_attributes(ni);
+	if (!mft_allocation_aborted)
+		ntfs_unhash_inode_attributes(ni);
 	/*
 	 * Free extent MFT records (should not exist any with current
 	 * ntfs_create implementation, but for any case if something will be
 	 * changed in the future).
 	 */
-	while (ni->nr_extents != 0) {
+	while (!mft_allocation_aborted && ni->nr_extents != 0) {
 		int err2;
 
 		err2 = ntfs_mft_record_free(ni->vol, *(ni->ext.extent_ntfs_inos));
@@ -816,15 +1417,18 @@ err_out:
 				"Failed to free extent MFT record. Leaving inconsistent metadata.\n");
 		ntfs_inode_close(*(ni->ext.extent_ntfs_inos));
 	}
-	if (ntfs_mft_record_free(ni->vol, ni))
+	if (!mft_allocation_aborted && ntfs_mft_record_free(ni->vol, ni))
 		ntfs_error(sb,
 			"Failed to free MFT record. Leaving inconsistent metadata. Run chkdsk.\n");
-	unmap_mft_record(ni);
+	if (ni_mrec)
+		unmap_mft_record(ni);
 	kfree(fn);
 	kfree(si);
 
 	mutex_unlock(&dir_ni->mrec_lock);
 	mutex_unlock(&ni->mrec_lock);
+	if (system_index_locked)
+		mutex_unlock(&vol->system_index_lock);
 
 	/* The MFT record has already been freed above. */
 	set_nlink(vi, 1);
@@ -840,8 +1444,22 @@ err_out:
 		iput(rollback_data_vi);
 	if (rollback_sd_vi)
 		iput(rollback_sd_vi);
+#ifdef CONFIG_NTFS_FS_POSIX_ACL
+	posix_acl_release(default_acl);
+	posix_acl_release(acl);
+#endif
 	remove_inode_hash(vi);
 	discard_new_inode(vi);
+	return ERR_PTR(err);
+
+free_unhashed_record:
+	if (system_index_locked)
+		mutex_unlock(&vol->system_index_lock);
+#ifdef CONFIG_NTFS_FS_POSIX_ACL
+	posix_acl_release(default_acl);
+	posix_acl_release(acl);
+#endif
+	iput(vi);
 	return ERR_PTR(err);
 }
 
@@ -898,8 +1516,14 @@ out_free_stream_names:
 	ni = __ntfs_create(idmap, dir, uname, uname_len, S_IFREG | mode, 0,
 			NULL, 0);
 	kmem_cache_free(ntfs_name_cache, uname);
-	if (IS_ERR(ni))
-		return PTR_ERR(ni);
+	if (IS_ERR(ni)) {
+		err = PTR_ERR(ni);
+		if (err != -ENOSPC)
+			ntfs_error(dir->i_sb,
+				"Create failed for inode name length %u (error %d).",
+				dentry->d_name.len, err);
+		return err;
+	}
 
 	d_instantiate_new(dentry, VFS_I(ni));
 
@@ -965,6 +1589,8 @@ static int ntfs_test_inode_attr(struct inode *vi, void *data)
 	u64 mft_no = (u64)(uintptr_t)data;
 
 	if (ni->mft_no != mft_no)
+		return 0;
+	if (!READ_ONCE(vi->i_nlink))
 		return 0;
 	if (NInoAttr(ni) || ni->nr_extents == -1)
 		return 1;
@@ -1183,11 +1809,13 @@ out_unlock:
 
 /*
  * ntfs_delete - delete file or directory from ntfs volume
+ * @log_handle: caller-owned transaction handle, or NULL
  * @ni:         ntfs inode for object to delte
  * @dir_ni:     ntfs inode for directory in which delete object
  * @name:       unicode name of the object to delete
  * @name_len:   length of the name in unicode characters
  * @need_lock:  whether mrec lock is needed or not
+ * @link_count_zero_out: deferred deletion result for caller transaction
  *
  * Delete the specified name from the directory index @dir_ni and decrement
  * the link count of the target inode @ni.
@@ -1504,6 +2132,8 @@ out:
 
 /*
  * __ntfs_link - create hard link for file or directory
+ * @log_handle:	reserved transaction handle, or NULL
+ * @finish_transaction: commit or abort @log_handle in this helper
  * @ni:		ntfs inode for object to create hard link
  * @dir_ni:	ntfs inode for directory in which new link should be placed
  * @name:	unicode name of the new link
