@@ -2406,13 +2406,15 @@ s64 get_nr_free_clusters(struct ntfs_volume *vol)
 
 /*
  * @nr_clusters is the number of clusters requested for allocation.
+ * @metadata is the extra space to protect for mapping updates.
  *
  * Reserve up to @nr_clusters for delayed allocation and return the charge.
  * Return zero when the caller must allocate immediately instead.
  */
-s64 ntfs_reserve_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters)
+s64 ntfs_reserve_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters, s64 metadata)
 {
 	s64 free_clusters, dirty_clusters, reserved;
+	int err;
 
 	if (nr_clusters <= 0) {
 		ntfs_error(vol->sb, "Invalid delayed allocation request (%lld clusters).",
@@ -2421,13 +2423,25 @@ s64 ntfs_reserve_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters)
 	}
 	if (!NVolFreeClusterKnown(vol))
 		wait_event(vol->free_waitq, NVolFreeClusterKnown(vol));
+	if (READ_ONCE(vol->journal)) {
+		free_clusters = ntfs_available_clusters(vol);
+		err = ntfs_log_reclaim_deferred(vol, NTFS_LOG_DEFERRED_CLUSTERS,
+				free_clusters, nr_clusters, false);
+		if (err)
+			return err;
+	}
 
 	down_read(&vol->lcnbmp_lock);
+	/* Include concurrent reservations before testing the data limit. */
+	if (metadata)
+		atomic64_add(metadata, &vol->delalloc_metadata);
 	do {
 		dirty_clusters = atomic64_read(&vol->dirty_clusters);
 		free_clusters = atomic64_read(&vol->free_clusters);
 		reserved = ntfs_delalloc_limit(vol, free_clusters) - dirty_clusters;
 		if (reserved <= 0) {
+			if (metadata)
+				atomic64_sub(metadata, &vol->delalloc_metadata);
 			up_read(&vol->lcnbmp_lock);
 			return 0;
 		}

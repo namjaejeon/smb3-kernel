@@ -5001,6 +5001,22 @@ int ntfs_attr_size_register_home_undo(
 	return err;
 }
 
+/*
+ * Keep the old metadata charge until commit. Conversely, a conversion
+ * in the middle of a run can leave two runs requiring more space.
+ */
+static void ntfs_adjust_delalloc(struct ntfs_inode *ni, unsigned int runs,
+		struct ntfs_attr_allocation_home_undo *undo)
+{
+	s64 metadata = ntfs_delalloc_metadata_clusters(ni, runs, ni->i_dealloc_clusters);
+
+	undo->metadata_delta = metadata - ni->delalloc_metadata;
+	if (undo->metadata_delta > 0)
+		atomic64_add(undo->metadata_delta, &ni->vol->delalloc_metadata);
+	ni->delalloc_runs = runs;
+	ni->delalloc_metadata = metadata;
+}
+
 static int ntfs_attr_allocation_home_restore(void *data)
 {
 	struct ntfs_attr_allocation_home_undo *undo = data;
@@ -10593,6 +10609,182 @@ out:
 	kvfree(old_rl);
 	ntfs_attr_put_search_ctx(ctx);
 	return err;
+}
+
+int ntfs_attr_map_cluster_log_credits(struct ntfs_volume *vol, u64 clusters)
+{
+	int bitmap_updates;
+
+	if (!vol || !clusters || clusters > S64_MAX)
+		return -EINVAL;
+	bitmap_updates = ntfs_attr_alloc_bitmap_updates(clusters, 1);
+	if (bitmap_updates < 0)
+		return bitmap_updates;
+	return ntfs_attr_allocation_log_credits(vol, bitmap_updates + 1, 1);
+}
+
+/* Caller holds mrec_lock and runlist.lock. Inode DELALLOC is consumed here. */
+int ntfs_attr_map_cluster_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
+		s64 *lcn_count, s64 max_clu_count, bool *balloc,
+		bool skip_holes, bool *was_delalloc, s64 zero_clusters)
+{
+	struct ntfs_attr_allocation_home_undo *undo;
+	struct ntfs_volume *vol;
+	struct runlist_element *allocated = NULL;
+	struct runlist_element *new_rl;
+	struct runlist_element *rl;
+	struct runlist_element *seek;
+	s64 lcn_seek_from = -1;
+	s64 clu_count;
+	s64 lcn;
+	s64 vcn = vcn_start;
+	unsigned int runs;
+	size_t new_rl_count;
+	const char *mapping_stage = "extent mapping update";
+	int bitmap_updates;
+	int err;
+
+	if (!handle || !ni || !lcn_start || !lcn_count || !balloc ||
+	    !was_delalloc ||
+	    vcn < 0 || max_clu_count <= 0 || zero_clusters < 0)
+		return -EINVAL;
+	vol = ni->vol;
+	err = ntfs_attr_map_whole_runlist(ni);
+	if (err)
+		return err;
+	rl = ntfs_rl_find_vcn_nolock(ntfs_rl_seek(&ni->runlist, vcn), vcn);
+	if (!rl)
+		return -EIO;
+	lcn = ntfs_rl_vcn_to_lcn(rl, vcn);
+	*was_delalloc = lcn == LCN_DELALLOC;
+	clu_count = min(max_clu_count, rl->length - (vcn - rl->vcn));
+	if (lcn >= LCN_HOLE) {
+		if (lcn > LCN_DELALLOC ||
+		    (lcn == LCN_HOLE && skip_holes)) {
+			*lcn_start = lcn;
+			*lcn_count = clu_count;
+			*balloc = false;
+			return 0;
+		}
+	} else {
+		return lcn == LCN_ENOENT ? -ENOENT : -EIO;
+	}
+	if (*was_delalloc && (!ni->delalloc_runs || clu_count > ni->i_dealloc_clusters)) {
+		ntfs_error(vol->sb,
+			   "Insufficient delayed allocation charge for inode %llu (vcn %lld, clusters %lld, reserved %u).",
+			   (unsigned long long)ni->mft_no, vcn, clu_count,
+			   ni->i_dealloc_clusters);
+		return -EIO;
+	}
+
+	seek = rl;
+	while (seek != ni->runlist.rl) {
+		seek--;
+		if (seek->lcn < 0)
+			continue;
+		lcn_seek_from = NInoCompressed(ni) ?
+			seek->lcn + seek->length :
+			seek->lcn + (vcn - seek->vcn);
+		break;
+	}
+	if (lcn_seek_from == -1) {
+		for (seek = rl; seek->length; seek++) {
+			if (seek->lcn < 0)
+				continue;
+			lcn_seek_from = seek->lcn - (seek->vcn - vcn);
+			if (lcn_seek_from < -1)
+				lcn_seek_from = -1;
+			break;
+		}
+	}
+
+	bitmap_updates = ntfs_attr_alloc_bitmap_updates(clu_count, 1);
+	if (bitmap_updates < 0)
+		return bitmap_updates;
+	err = ntfs_attr_allocation_register_undo(handle, ni, vcn, &undo);
+	if (err)
+		return err;
+	allocated = ntfs_cluster_alloc_transacted_partial(handle, ni, vcn,
+			clu_count, 1, lcn_seek_from, DATA_ZONE, false, true,
+			*was_delalloc, 0, bitmap_updates);
+	if (IS_ERR(allocated))
+		return PTR_ERR(allocated);
+	if (allocated->vcn != vcn || allocated->lcn < 0 ||
+	    allocated->length <= 0 || allocated->length > clu_count ||
+	    allocated[1].length) {
+		ntfs_error(vol->sb,
+			   "Invalid transacted cluster allocation for inode %llu (vcn %lld, requested %lld, returned vcn %lld, lcn %lld, length %lld).",
+			   (unsigned long long)ni->mft_no, vcn, clu_count,
+			   allocated->vcn, allocated->lcn, allocated->length);
+		kvfree(allocated);
+		return -EIO;
+	}
+	lcn = allocated->lcn;
+	clu_count = allocated->length;
+	runs = ni->delalloc_runs;
+	if (*was_delalloc) {
+		/* Replace one run with its unconverted prefix and suffix. */
+		runs--;
+		if (vcn > rl->vcn)
+			runs++;
+		if (vcn + clu_count < rl->vcn + rl->length)
+			runs++;
+	}
+	if (zero_clusters) {
+		/* Readers must not see the new mapping until zeroing succeeds. */
+		err = ntfs_dio_zero_range(VFS_I(ni),
+				ntfs_cluster_to_bytes(vol, lcn),
+				ntfs_cluster_to_bytes(vol,
+					min(zero_clusters, clu_count)));
+		if (!err)
+			err = ntfs_log_ordered_data(handle);
+		if (err) {
+			kvfree(allocated);
+			return err;
+		}
+	}
+	new_rl = ntfs_runlists_merge(&ni->runlist, allocated, 0,
+			&new_rl_count);
+	if (IS_ERR(new_rl)) {
+		kvfree(allocated);
+		return PTR_ERR(new_rl);
+	}
+	ni->runlist.rl = new_rl;
+	ni->runlist.count = new_rl_count;
+	ni->runlist.rl_hint = -1;
+	/* Undo and the mapping locks must cover the delayed-cluster charge too. */
+	if (*was_delalloc) {
+		ni->i_dealloc_clusters -= clu_count;
+		ntfs_adjust_delalloc(ni, runs, undo);
+	}
+	if (NInoSparse(ni) || NInoCompressed(ni))
+		ni->itype.compressed.size += ntfs_cluster_to_bytes(vol,
+				clu_count);
+	VFS_I(ni)->i_blocks += clu_count << (vol->cluster_size_bits - 9);
+	if (ni->type == AT_DATA && ni->name == AT_UNNAMED)
+		NInoSetFileNameDirty(ni);
+	err = ntfs_attr_update_mapping_pairs_transacted(handle, ni);
+	/* The tail updater only rewrites the last extent. A filled hole may be earlier. */
+	if (!err) {
+		mapping_stage = "non-tail mapping update";
+		err = ntfs_attr_update_non_tail_mapping_pairs_range_transacted(
+				handle, ni, vcn, vcn + clu_count);
+	}
+	if (err) {
+		if (err != -ENOSPC || skip_holes)
+			ntfs_error(vol->sb,
+				   "Failed to journal mapping pairs during %s for inode %llu attr 0x%x (vcn %lld, clusters %lld, attribute list %d, error %d).",
+				   mapping_stage, (unsigned long long)ni->mft_no,
+				   le32_to_cpu(ni->type), vcn, clu_count,
+				   !!NInoAttrList(ni), err);
+		return err;
+	}
+	NInoClearRunlistDirty(ni);
+	*lcn_start = lcn;
+	*lcn_count = clu_count;
+	*balloc = true;
+	return 0;
 }
 
 /*
