@@ -21,6 +21,394 @@
 #include "mft.h"
 #include "ntfs.h"
 
+struct ntfs_mft_alloc_home_undo {
+	struct ntfs_volume *vol;
+	struct ntfs_inode *ni;
+	u64 mft_no;
+	bool counted;
+	bool close_on_abort;
+	bool lock_bitmap;
+	u8 record[];
+};
+
+struct ntfs_mft_free_home_undo {
+	struct ntfs_volume *vol;
+	struct ntfs_inode *ni;
+	bool aborted;
+	bool close_on_commit;
+	bool mft_dirty;
+	u8 record[];
+};
+
+struct ntfs_mft_bitmap_home_undo {
+	struct ntfs_volume *vol;
+	s64 start_bit;
+	s64 count;
+	bool lock_bitmap;
+};
+
+struct ntfs_mft_count_home_undo {
+	struct ntfs_volume *vol;
+	s64 records;
+	bool counted;
+};
+
+/*
+ * An MFT record which is already mapped and protected by the caller.
+ *
+ * MFT record allocation holds the page-cache folio while it initializes a
+ * newly allocated record.  Extent inode setup must be able to consume that
+ * record without trying to acquire the same folio lock again.
+ */
+struct ntfs_mft_locked_record {
+	struct mft_record *mrec;
+	unsigned int ofs;
+	struct folio *folio;
+};
+
+static int ntfs_mft_record_format(const struct ntfs_volume *vol,
+		const s64 mft_no);
+static int ntfs_mft_record_layout(const struct ntfs_volume *vol,
+		const s64 mft_no, struct mft_record *m);
+static int ntfs_mft_record_format_transacted(struct ntfs_log_handle *handle,
+					     const struct ntfs_volume *vol,
+					     s64 mft_no);
+static int ntfs_mft_record_alloc_credits_batch(struct ntfs_volume *vol,
+					      u32 batch_records);
+
+static int ntfs_mft_count_home_restore(void *data)
+{
+	struct ntfs_mft_count_home_undo *undo = data;
+
+	if (undo->counted) {
+		ntfs_dec_free_mft_records(undo->vol, undo->records);
+		undo->counted = false;
+	}
+	return 0;
+}
+
+static void ntfs_mft_count_home_release(void *data)
+{
+	kfree(data);
+}
+
+static int ntfs_mft_count_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_volume *vol,
+		s64 records, struct ntfs_mft_count_home_undo **undo_out)
+{
+	struct ntfs_mft_count_home_undo *undo;
+	int err;
+
+	if (!handle || !vol || records <= 0 || !undo_out)
+		return -EINVAL;
+	undo = kzalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	undo->vol = vol;
+	undo->records = records;
+	err = ntfs_log_register_home_undo(handle, ntfs_mft_count_home_restore,
+			ntfs_mft_count_home_release, undo);
+	if (err) {
+		kfree(undo);
+		return err;
+	}
+	*undo_out = undo;
+	return 0;
+}
+
+static int ntfs_mft_free_home_restore(void *data)
+{
+	struct ntfs_mft_free_home_undo *undo = data;
+	struct mft_record *m;
+	int err;
+
+	undo->aborted = true;
+	m = map_mft_record(undo->ni);
+	if (IS_ERR(m)) {
+		err = PTR_ERR(m);
+	} else {
+		memcpy(m, undo->record, undo->vol->mft_record_size);
+		err = ntfs_prepare_mft_record_write(undo->ni);
+		if (!err) {
+			NInoSetDirty(undo->ni);
+			err = write_mft_record(undo->ni, m, 1);
+			if (!err && undo->mft_dirty)
+				NInoSetDirty(undo->ni);
+		}
+		unmap_mft_record(undo->ni);
+	}
+	return err;
+}
+
+static void ntfs_mft_free_home_release(void *data)
+{
+	struct ntfs_mft_free_home_undo *undo = data;
+
+	if (!undo->aborted && undo->close_on_commit && undo->ni)
+		ntfs_inode_close(undo->ni);
+	kvfree(undo);
+}
+
+static int ntfs_mft_free_home_commit(void *data)
+{
+	struct ntfs_mft_free_home_undo *undo = data;
+	struct ntfs_inode *ni;
+
+	if (!undo || !undo->ni)
+		return -EINVAL;
+	if (!undo->close_on_commit)
+		return 0;
+	ni = undo->ni;
+	undo->ni = NULL;
+	undo->close_on_commit = false;
+	return ntfs_inode_close(ni);
+}
+
+static int ntfs_mft_bitmap_home_restore(void *data)
+{
+	if (!data)
+		return -EINVAL;
+	/*
+	 * MFT bitmap bits remain allocated until the durable commit callback.
+	 */
+	return 0;
+}
+
+static int ntfs_mft_bitmap_home_commit(void *data)
+{
+	struct ntfs_mft_bitmap_home_undo *undo = data;
+	unsigned int memalloc_flags;
+	s64 first_mismatch = -1;
+	int err;
+
+	if (!undo || !undo->vol)
+		return -EINVAL;
+	memalloc_flags = memalloc_nofs_save();
+	if (undo->lock_bitmap)
+		down_write(&undo->vol->mftbmp_lock);
+	err = ntfs_bitmap_validate_run_with_mismatch(undo->vol->mftbmp_ino,
+			undo->start_bit, undo->count, 1, &first_mismatch);
+	if (!err)
+		err = __ntfs_bitmap_set_bits_in_run(undo->vol->mftbmp_ino,
+				undo->start_bit, undo->count, 0, true);
+	if (!err)
+		ntfs_inc_free_mft_records(undo->vol, undo->count);
+	if (undo->lock_bitmap)
+		up_write(&undo->vol->mftbmp_lock);
+	memalloc_nofs_restore(memalloc_flags);
+	if (err) {
+		if (first_mismatch >= 0)
+			ntfs_error(undo->vol->sb,
+				   "Committed MFT bitmap free failed for records 0x%llx-0x%llx (first mismatched record 0x%llx, error %d).",
+				   (unsigned long long)undo->start_bit,
+				   (unsigned long long)(undo->start_bit +
+						undo->count - 1),
+				   (unsigned long long)first_mismatch, err);
+		else
+			ntfs_error(undo->vol->sb,
+				   "Committed MFT bitmap free failed for records 0x%llx-0x%llx (error %d).",
+				   (unsigned long long)undo->start_bit,
+				   (unsigned long long)(undo->start_bit +
+						undo->count - 1), err);
+	}
+	return err;
+}
+
+static void ntfs_mft_bitmap_home_release(void *data)
+{
+	kfree(data);
+}
+
+static __maybe_unused int ntfs_mft_bitmap_register_free_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_volume *vol,
+		s64 start_bit, s64 count, bool lock_bitmap)
+{
+	struct ntfs_mft_bitmap_home_undo *undo;
+	int err;
+
+	if (!handle || !vol || start_bit < 0 || count <= 0 ||
+	    start_bit > S64_MAX - count)
+		return -EINVAL;
+	undo = kzalloc(sizeof(*undo), GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	undo->vol = vol;
+	undo->start_bit = start_bit;
+	undo->count = count;
+	undo->lock_bitmap = lock_bitmap;
+	if (lock_bitmap)
+		err = ntfs_log_register_deferred_free(handle,
+				ntfs_mft_bitmap_home_restore,
+				ntfs_mft_bitmap_home_commit,
+				NULL,
+				ntfs_mft_bitmap_home_release, undo,
+				NTFS_LOG_DEFERRED_MFT, count, sizeof(*undo));
+	else
+		err = ntfs_log_register_home_undo_with_commit(handle,
+				ntfs_mft_bitmap_home_restore,
+				ntfs_mft_bitmap_home_commit,
+				ntfs_mft_bitmap_home_release, undo);
+	if (err)
+		ntfs_mft_bitmap_home_release(undo);
+	return err;
+}
+
+static __maybe_unused int ntfs_mft_free_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
+		const struct mft_record *mrec, bool close_on_commit,
+		struct ntfs_mft_free_home_undo **undo_out)
+{
+	struct ntfs_mft_free_home_undo *undo;
+	int err;
+
+	if (!handle || !ni || !mrec || !undo_out)
+		return -EINVAL;
+	undo = kvzalloc(struct_size(undo, record, ni->vol->mft_record_size),
+			GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	undo->vol = ni->vol;
+	undo->ni = ni;
+	undo->close_on_commit = close_on_commit;
+	undo->mft_dirty = NInoDirty(ni);
+	memcpy(undo->record, mrec, ni->vol->mft_record_size);
+	if (close_on_commit)
+		err = ntfs_log_register_home_undo_with_commit(handle,
+				ntfs_mft_free_home_restore,
+				ntfs_mft_free_home_commit,
+				ntfs_mft_free_home_release, undo);
+	else
+		err = ntfs_log_register_home_undo(handle,
+				ntfs_mft_free_home_restore,
+				ntfs_mft_free_home_release, undo);
+	if (err) {
+		kvfree(undo);
+		return err;
+	}
+	*undo_out = undo;
+	return 0;
+}
+
+static int ntfs_mft_alloc_home_restore(void *data)
+{
+	struct ntfs_mft_alloc_home_undo *undo = data;
+	struct mft_record *m;
+	int err = 0;
+
+	m = map_mft_record(undo->ni);
+	if (IS_ERR(m)) {
+		err = PTR_ERR(m);
+	} else {
+		/* A newly extended $MFT may have had a zeroed old record. */
+		if (memchr_inv(undo->record, 0, undo->vol->mft_record_size)) {
+			memcpy(m, undo->record, undo->vol->mft_record_size);
+		} else {
+			err = ntfs_mft_record_layout(undo->vol,
+						 undo->mft_no, m);
+		}
+		if (!err)
+			err = ntfs_prepare_mft_record_write(undo->ni);
+		if (!err) {
+			NInoSetDirty(undo->ni);
+			err = write_mft_record(undo->ni, m, 1);
+		}
+		unmap_mft_record(undo->ni);
+	}
+
+	/* Extent callers drop their mapped hold before abort. */
+	if (undo->close_on_abort) {
+		ntfs_inode_close(undo->ni);
+		undo->ni = NULL;
+		undo->close_on_abort = false;
+	}
+	return err;
+}
+
+static int ntfs_mft_alloc_home_abort(void *data)
+{
+	struct ntfs_mft_alloc_home_undo *undo = data;
+	unsigned int memalloc_flags;
+	s64 first_mismatch = -1;
+	int err;
+
+	if (!undo || !undo->vol)
+		return -EINVAL;
+	/* Home restoration may have reopened attributes of this failed create. */
+	if (undo->ni)
+		ntfs_unhash_inode_attributes(undo->ni);
+	memalloc_flags = memalloc_nofs_save();
+	if (undo->lock_bitmap)
+		down_write(&undo->vol->mftbmp_lock);
+	err = ntfs_bitmap_validate_run_with_mismatch(undo->vol->mftbmp_ino,
+			undo->mft_no, 1, 1, &first_mismatch);
+	if (!err)
+		err = __ntfs_bitmap_set_bits_in_run(undo->vol->mftbmp_ino,
+				undo->mft_no, 1, 0, true);
+	if (undo->lock_bitmap)
+		up_write(&undo->vol->mftbmp_lock);
+	memalloc_nofs_restore(memalloc_flags);
+	if (err) {
+		if (first_mismatch >= 0)
+			ntfs_error(undo->vol->sb,
+				   "Aborted MFT allocation bitmap update failed for record 0x%llx (first mismatched record 0x%llx, error %d).",
+				   (unsigned long long)undo->mft_no,
+				   (unsigned long long)first_mismatch, err);
+		else
+			ntfs_error(undo->vol->sb,
+				   "Aborted MFT allocation bitmap update failed for record 0x%llx (error %d).",
+				   (unsigned long long)undo->mft_no, err);
+		return err;
+	}
+	if (undo->counted) {
+		ntfs_inc_free_mft_records(undo->vol, 1);
+		undo->counted = false;
+	}
+	return 0;
+}
+
+static void ntfs_mft_alloc_home_release(void *data)
+{
+	kvfree(data);
+}
+
+static int ntfs_mft_alloc_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_volume *vol,
+		struct ntfs_inode *ni, u64 mft_no,
+		const struct mft_record *disk_record, bool close_on_abort,
+		struct ntfs_mft_alloc_home_undo **undo_out)
+{
+	struct ntfs_mft_alloc_home_undo *undo;
+	int err;
+
+	if (!handle || !vol || !ni || !disk_record || !undo_out)
+		return -EINVAL;
+	undo = kvzalloc(struct_size(undo, record, vol->mft_record_size),
+			GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	undo->vol = vol;
+	undo->ni = ni;
+	undo->mft_no = mft_no;
+	undo->close_on_abort = close_on_abort;
+	undo->lock_bitmap = mft_no != FILE_MFT;
+	memcpy(undo->record, disk_record, vol->mft_record_size);
+	if (post_read_mst_fixup((struct ntfs_record *)undo->record,
+			vol->mft_record_size)) {
+		kvfree(undo);
+		return -EIO;
+	}
+	err = ntfs_log_register_home_undo_with_abort(handle,
+			ntfs_mft_alloc_home_restore,
+			ntfs_mft_alloc_home_abort,
+			ntfs_mft_alloc_home_release, undo);
+	if (err) {
+		kvfree(undo);
+		return err;
+	}
+	*undo_out = undo;
+	return 0;
+}
+
 /*
  * ntfs_mft_record_check - Check the consistency of an MFT record
  *
@@ -151,8 +539,17 @@ static inline struct mft_record *map_mft_record_folio(struct ntfs_inode *ni)
 	if (!IS_ERR(folio)) {
 		u8 *addr;
 
+		/*
+		 * MFT writeback unlocks the folio before its private BIO snapshot
+		 * completes.  Serialize the copy with both the page-cache update and
+		 * the outstanding device write so a newly mapped inode cannot retain
+		 * an older record image.
+		 */
+		folio_lock(folio);
+		folio_wait_writeback(folio);
 		ni->mrec = kmalloc(vol->mft_record_size, GFP_NOFS);
 		if (!ni->mrec) {
+			folio_unlock(folio);
 			folio_put(folio);
 			folio = ERR_PTR(-ENOMEM);
 			goto err_out;
@@ -174,11 +571,13 @@ static inline struct mft_record *map_mft_record_folio(struct ntfs_inode *ni)
 		if (NVolReplaying(vol) ||
 		    !ntfs_mft_record_check(vol, (struct mft_record *)ni->mrec, ni->mft_no)) {
 			kunmap_local(addr);
+			folio_unlock(folio);
 			ni->folio = folio;
 			ni->folio_ofs = ofs;
 			return ni->mrec;
 		}
 		kunmap_local(addr);
+		folio_unlock(folio);
 		folio_put(folio);
 		kfree(ni->mrec);
 		ni->mrec = NULL;
@@ -189,6 +588,39 @@ err_out:
 	ni->folio = NULL;
 	ni->folio_ofs = 0;
 	return (struct mft_record *)folio;
+}
+
+/*
+ * Map an MFT record from a folio/page which the caller already owns and has
+ * locked.  The caller's mapping reference is retained for the inode.
+ */
+static struct mft_record *map_mft_record_from_locked(
+		struct ntfs_inode *ni,
+		const struct ntfs_mft_locked_record *locked)
+{
+	struct ntfs_volume *vol = ni->vol;
+
+	ni->mrec = kmalloc(vol->mft_record_size, GFP_NOFS);
+	if (!ni->mrec)
+		return ERR_PTR(-ENOMEM);
+	memcpy(ni->mrec, locked->mrec, vol->mft_record_size);
+	post_read_mst_fixup((struct ntfs_record *)ni->mrec,
+			vol->mft_record_size);
+	if (NVolReplaying(vol) ||
+			!ntfs_mft_record_check(vol, (struct mft_record *)ni->mrec,
+			ni->mft_no)) {
+		folio_get(locked->folio);
+		ni->folio = locked->folio;
+		ni->folio_ofs = locked->ofs;
+		/* Account for the mapping reference just installed above. */
+		atomic_inc(&ni->count);
+		return ni->mrec;
+	}
+
+	kfree(ni->mrec);
+	ni->mrec = NULL;
+	NVolSetErrors(vol);
+	return ERR_PTR(-EIO);
 }
 
 /*
@@ -215,6 +647,8 @@ struct mft_record *map_mft_record(struct ntfs_inode *ni)
 
 	if (!ni)
 		return ERR_PTR(-EINVAL);
+	if (NInoRetired(ni))
+		return ERR_PTR(-ESTALE);
 
 	ntfs_debug("Entering for mft_no 0x%llx.", ni->mft_no);
 
@@ -276,8 +710,9 @@ void unmap_mft_record(struct ntfs_inode *ni)
  * On successful return, @ntfs_ino contains a pointer to the ntfs_inode
  * structure of the mapped extent inode.
  */
-struct mft_record *map_extent_mft_record(struct ntfs_inode *base_ni, u64 mref,
-		struct ntfs_inode **ntfs_ino)
+static struct mft_record *__map_extent_mft_record(struct ntfs_inode *base_ni,
+		u64 mref, struct ntfs_inode **ntfs_ino,
+		const struct ntfs_mft_locked_record *locked)
 {
 	struct mft_record *m;
 	struct ntfs_inode *ni = NULL;
@@ -346,8 +781,11 @@ map_err_out:
 	ni->seq_no = seq_no;
 	ni->nr_extents = -1;
 	ni->ext.base_ntfs_ino = base_ni;
-	/* Now map the record. */
-	m = map_mft_record(ni);
+	/* Now map the record, reusing the caller's locked mapping if supplied. */
+	if (locked)
+		m = map_mft_record_from_locked(ni, locked);
+	else
+		m = map_mft_record(ni);
 	if (IS_ERR(m)) {
 		atomic_dec(&base_ni->count);
 		ntfs_clear_extent_inode(ni);
@@ -412,6 +850,20 @@ unm_nolock_err_out:
 	if (destroy_ni)
 		ntfs_clear_extent_inode(ni);
 	return m;
+}
+
+static struct mft_record *map_extent_mft_record_from_locked(
+		struct ntfs_inode *base_ni, u64 mref,
+		struct ntfs_inode **ntfs_ino,
+		const struct ntfs_mft_locked_record *locked)
+{
+	return __map_extent_mft_record(base_ni, mref, ntfs_ino, locked);
+}
+
+struct mft_record *map_extent_mft_record(struct ntfs_inode *base_ni, u64 mref,
+		struct ntfs_inode **ntfs_ino)
+{
+	return __map_extent_mft_record(base_ni, mref, ntfs_ino, NULL);
 }
 
 /*
@@ -1189,6 +1641,57 @@ static const char *es = "  Leaving inconsistent metadata.  Unmount and run chkds
 
 #define FIRST_NORMAL_MFT_RECORD	24
 #define MFT_RECORD_RESERVE	4
+#define MFT_BITMAP_INIT_MIN_BYTES	8
+#define MFT_GROWTH_MAX_RUNS	16
+
+/* Keep optional initialization within both allocation and bitmap coverage. */
+static s64 ntfs_mft_initialized_batch_end(s64 initialized_size,
+		s64 required_size, s64 allocated_size, s64 bitmap_records,
+		u8 record_size_bits, u32 batch_records)
+{
+	s64 initialized_records = initialized_size >> record_size_bits;
+	s64 end_records = initialized_records + batch_records;
+
+	end_records = min_t(s64, end_records,
+			allocated_size >> record_size_bits);
+	end_records = min_t(s64, end_records, bitmap_records);
+	if (end_records <= initialized_records)
+		return required_size;
+	return max_t(s64, required_size, end_records << record_size_bits);
+}
+
+static u32 ntfs_mft_bitmap_initialized_bytes(s64 initialized_size,
+		s64 allocated_size, u32 batch_records)
+{
+	u32 batch_bytes = max_t(u32, MFT_BITMAP_INIT_MIN_BYTES,
+			batch_records >> 3);
+	u32 bytes;
+
+	if (initialized_size < 0 || allocated_size < initialized_size ||
+	    allocated_size - initialized_size < MFT_BITMAP_INIT_MIN_BYTES ||
+	    batch_bytes > MFT_RECORD_INIT_LARGE_BATCH / 8 ||
+	    !is_power_of_2(batch_bytes))
+		return 0;
+	bytes = batch_bytes - ((u64)initialized_size & (batch_bytes - 1));
+	bytes = max_t(u32, bytes, MFT_BITMAP_INIT_MIN_BYTES);
+	return min_t(u64, bytes, allocated_size - initialized_size);
+}
+
+static s64 ntfs_mft_growth_aligned_clusters(s64 old_clusters, s64 preferred,
+		s64 minimum, u64 batch_clusters)
+{
+	s64 end;
+
+	/* Align the allocation end without exceeding the reserved growth. */
+	if (old_clusters < 0 || minimum <= 0 || preferred < minimum ||
+	    batch_clusters > S64_MAX || !is_power_of_2(batch_clusters) ||
+	    check_add_overflow(old_clusters, preferred, &end))
+		return preferred;
+	end &= ~((s64)batch_clusters - 1);
+	if (end < old_clusters || end - old_clusters < minimum)
+		return preferred;
+	return end - old_clusters;
+}
 
 /*
  * Records 12-15 are marked in use by Windows but normally have no name
@@ -1284,7 +1787,8 @@ free_m:
 	return false;
 }
 
-static s64 mft_reserve_end(const u8 *buf, s64 buf_start, s64 buf_end,
+static s64 mft_reserve_end(struct ntfs_volume *vol, const u8 *buf,
+			   s64 buf_start, s64 buf_end,
 			   s64 start, s64 pass_end, s64 initialized_mft_records)
 {
 	s64 end = start + 1;
@@ -1295,6 +1799,7 @@ static s64 mft_reserve_end(const u8 *buf, s64 buf_start, s64 buf_end,
 	if (limit > buf_end)
 		limit = buf_end;
 	while (end < limit &&
+	       !xa_load(&vol->retired_mft_records, end) &&
 	       !(buf[(end - buf_start) >> 3] &
 		 (1 << ((end - buf_start) & 7))))
 		end++;
@@ -1418,6 +1923,9 @@ static s64 mft_bitmap_alloc_free_rec(struct ntfs_volume *vol,
 					ll = data_pos + (bit & ~7ull) + b;
 					if (ll >= pass_end)
 						break;
+					if (xa_load(&vol->retired_mft_records,
+						    ll))
+						continue;
 					/* Keep the dynamic tail reserve for $MFT metadata. */
 					if ((!base_ni || base_ni->mft_no != FILE_MFT) &&
 					    ll >= vol->mft_record_reserve_pos &&
@@ -1465,15 +1973,13 @@ static s64 mft_bitmap_alloc_free_rec(struct ntfs_volume *vol,
 	return -ENOSPC;
 found:
 	if (new_reserve_end)
-		*new_reserve_end = mft_reserve_end(buf, data_pos,
+		*new_reserve_end = mft_reserve_end(vol, buf, data_pos,
 						   data_pos + size, ll, pass_end,
 						   initialized_mft_records);
-	*byte |= 1 << b;
-	folio_mark_dirty(folio);
 	folio_unlock(folio);
 	kunmap_local(buf);
 	folio_put(folio);
-	ntfs_debug("Done.  (Found and allocated mft record 0x%llx.)", ll);
+	ntfs_debug("Done.  (Found free mft record 0x%llx.)", ll);
 	return ll;
 }
 
@@ -1963,6 +2469,800 @@ err_out:
 	return ret;
 }
 
+static int ntfs_mft_bitmap_extend_initialized_transacted_nolock(
+		struct ntfs_log_handle *handle, struct ntfs_volume *vol,
+		u32 batch_records)
+{
+	struct ntfs_new_attribute_sizes old_sizes = { };
+	struct ntfs_new_attribute_sizes new_sizes = { };
+	struct inode *mftbmp_vi;
+	struct ntfs_inode *mft_ni;
+	struct ntfs_inode *mftbmp_ni;
+	struct ntfs_attr_search_ctx *ctx;
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	unsigned long flags;
+	u64 operation_lsn;
+	s64 allocated_size;
+	s64 data_size;
+	s64 initialized_size;
+	ptrdiff_t record_pos;
+	u32 attr_len;
+	u32 bytes;
+	u32 used;
+	u16 record_off;
+	u8 zeroes[MFT_RECORD_INIT_LARGE_BATCH / 8] = { };
+	int err;
+
+	if (!handle || !vol)
+		return -EINVAL;
+	mft_ni = NTFS_I(vol->mft_ino);
+	mftbmp_vi = vol->mftbmp_ino;
+	mftbmp_ni = NTFS_I(mftbmp_vi);
+	mrec = map_mft_record(mft_ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	ctx = ntfs_attr_get_search_ctx(mft_ni, mrec);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		goto out_unmap;
+	}
+	err = ntfs_attr_lookup(mftbmp_ni->type, mftbmp_ni->name,
+			mftbmp_ni->name_len, CASE_SENSITIVE, 0, NULL, 0, ctx);
+	if (err) {
+		if (err == -ENOENT)
+			err = -EIO;
+		goto out_ctx;
+	}
+	attr = ctx->attr;
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	read_lock_irqsave(&mftbmp_ni->size_lock, flags);
+	allocated_size = mftbmp_ni->allocated_size;
+	data_size = i_size_read(mftbmp_vi);
+	initialized_size = mftbmp_ni->initialized_size;
+	read_unlock_irqrestore(&mftbmp_ni->size_lock, flags);
+	bytes = ntfs_mft_bitmap_initialized_bytes(initialized_size,
+			allocated_size, batch_records);
+	if (!attr->non_resident || attr->flags ||
+	    le64_to_cpu(attr->data.non_resident.lowest_vcn) ||
+	    record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || attr_len > U16_MAX ||
+	    record_pos > used || attr_len > used - record_pos ||
+	    allocated_size < 0 || data_size < 0 || initialized_size < 0 ||
+	    initialized_size > data_size || data_size > allocated_size ||
+	    !bytes ||
+	    le64_to_cpu(attr->data.non_resident.allocated_size) !=
+			allocated_size ||
+	    le64_to_cpu(attr->data.non_resident.data_size) != data_size ||
+	    le64_to_cpu(attr->data.non_resident.initialized_size) !=
+			initialized_size) {
+		err = -EIO;
+		goto out_ctx;
+	}
+	record_off = record_pos;
+	new_sizes.alloc_size = old_sizes.alloc_size =
+			attr->data.non_resident.allocated_size;
+	old_sizes.valid_size = attr->data.non_resident.initialized_size;
+	old_sizes.data_size = attr->data.non_resident.data_size;
+	new_sizes.valid_size = cpu_to_le64(initialized_size + bytes);
+	new_sizes.data_size = cpu_to_le64(max(data_size,
+			initialized_size + (s64)bytes));
+	err = ntfs_attr_size_register_home_undo(handle, mftbmp_ni);
+	if (err)
+		goto out_ctx;
+	err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino, mrec);
+	if (err)
+		goto out_ctx;
+	err = ntfs_log_nonresident_value_update(handle, mftbmp_vi,
+			initialized_size, NULL, zeroes, bytes, NULL);
+	if (err)
+		goto out_ctx;
+	err = ntfs_log_mft_attribute_sizes_update(handle,
+			ctx->ntfs_ino->mft_no, record_off, &old_sizes,
+			&new_sizes, false, &operation_lsn);
+	if (err)
+		goto out_ctx;
+	attr->data.non_resident.initialized_size = new_sizes.valid_size;
+	attr->data.non_resident.data_size = new_sizes.data_size;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ctx->ntfs_ino);
+	write_lock_irqsave(&mftbmp_ni->size_lock, flags);
+	mftbmp_ni->initialized_size = initialized_size + bytes;
+	mftbmp_ni->data_size = le64_to_cpu(new_sizes.data_size);
+	mftbmp_ni->zeroed_size = mftbmp_ni->initialized_size;
+	i_size_write(mftbmp_vi, mftbmp_ni->data_size);
+	write_unlock_irqrestore(&mftbmp_ni->size_lock, flags);
+	ntfs_attr_put_search_ctx(ctx);
+	unmap_mft_record(mft_ni);
+	err = ntfs_attr_set(mftbmp_ni, initialized_size, bytes, 0);
+	if (err)
+		return err;
+	return 0;
+
+out_ctx:
+	ntfs_attr_put_search_ctx(ctx);
+out_unmap:
+	unmap_mft_record(mft_ni);
+	return err;
+}
+
+static int ntfs_mft_mapping_growth_preflight(struct ntfs_inode *ni,
+		s64 old_clusters, u64 max_new_runs)
+{
+	struct ntfs_inode *base_ni;
+	struct ntfs_attr_search_ctx *ctx;
+	struct runlist_element *rl;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	u64 extra;
+	s64 lowest_vcn;
+	ptrdiff_t record_pos;
+	u32 allocated;
+	u32 attr_len;
+	u32 mapping_off;
+	u32 required;
+	u32 used;
+	int mapping_size;
+	int err;
+
+	if (!ni || old_clusters <= 0 || !max_new_runs)
+		return -EINVAL;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return -EINVAL;
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+			CASE_SENSITIVE, old_clusters - 1,
+			NULL, 0, ctx);
+	if (err) {
+		if (err == -ENOENT)
+			err = -EIO;
+		goto out;
+	}
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	mapping_off = le16_to_cpu(
+			attr->data.non_resident.mapping_pairs_offset);
+	lowest_vcn = le64_to_cpu(attr->data.non_resident.lowest_vcn);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	allocated = le32_to_cpu(mrec->bytes_allocated);
+	if (!attr->non_resident || attr->flags || lowest_vcn < 0 ||
+	    le64_to_cpu(attr->data.non_resident.highest_vcn) !=
+			old_clusters - 1 ||
+	    record_pos < 0 || record_pos > used || attr_len > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || !IS_ALIGNED(mapping_off, 8) ||
+	    mapping_off >= attr_len || attr_len > used - record_pos ||
+	    used > allocated) {
+		err = -EIO;
+		goto out;
+	}
+	down_read(&ni->runlist.lock);
+	rl = ntfs_attr_find_vcn_nolock(ni, lowest_vcn, NULL);
+	if (IS_ERR(rl)) {
+		err = PTR_ERR(rl);
+		goto out_unlock;
+	}
+	mapping_size = ntfs_get_size_for_mapping_pairs(ni->vol, rl,
+			lowest_vcn, -1, -1);
+	if (mapping_size <= 0) {
+		err = mapping_size ? mapping_size : -EIO;
+		goto out_unlock;
+	}
+	/* Each new run can add a header and two s64 fields. */
+	if (check_mul_overflow(max_new_runs, 17ULL, &extra) ||
+	    extra > U32_MAX) {
+		err = -EOVERFLOW;
+		goto out_unlock;
+	}
+	if (check_add_overflow(mapping_off, (u32)mapping_size, &required) ||
+	    check_add_overflow(required, (u32)extra, &required)) {
+		err = -EOVERFLOW;
+		goto out_unlock;
+	}
+	required = ALIGN(required, 8);
+	err = required <= attr_len + allocated - used && required <= U16_MAX ?
+		0 : -EOPNOTSUPP;
+out_unlock:
+	up_read(&ni->runlist.lock);
+out:
+	ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+static int ntfs_mft_bitmap_extend_allocation_transacted_nolock(
+		struct ntfs_log_handle *handle, struct ntfs_volume *vol)
+{
+	struct runlist_element *allocated_rl = NULL;
+	struct runlist_element *merged_rl;
+	struct runlist_element *rl;
+	struct ntfs_inode *base_ni;
+	struct ntfs_inode *mftbmp_ni;
+	unsigned long flags;
+	s64 allocated_size;
+	s64 lcn_hint = -1;
+	s64 old_clusters;
+	size_t new_rl_count;
+	int err = 0;
+
+	if (!handle || !vol)
+		return -EINVAL;
+	mftbmp_ni = NTFS_I(vol->mftbmp_ino);
+	base_ni = mftbmp_ni->ext.base_ntfs_ino;
+	if (!base_ni || !NInoNonResident(mftbmp_ni) ||
+	    NInoCompressed(mftbmp_ni) || NInoSparse(mftbmp_ni) ||
+	    NInoEncrypted(mftbmp_ni))
+		return -EOPNOTSUPP;
+	err = ntfs_attr_map_whole_runlist(mftbmp_ni);
+	if (err)
+		return err;
+	read_lock_irqsave(&mftbmp_ni->size_lock, flags);
+	allocated_size = mftbmp_ni->allocated_size;
+	read_unlock_irqrestore(&mftbmp_ni->size_lock, flags);
+	if (allocated_size <= 0 ||
+	    !IS_ALIGNED(allocated_size, vol->cluster_size))
+		return -EIO;
+	old_clusters = allocated_size >> vol->cluster_size_bits;
+	err = ntfs_mft_mapping_growth_preflight(mftbmp_ni, old_clusters, 1);
+	if (err && err != -EOPNOTSUPP)
+		return err;
+	/*
+	 * A full mapping-pairs record can be extended into a new attribute-list
+	 * extent by ntfs_attr_update_mapping_pairs_transacted().  Keep the
+	 * preflight as a corruption/state check, but do not refuse that valid
+	 * tail-growth case here.
+	 */
+	down_read(&mftbmp_ni->runlist.lock);
+	for (rl = mftbmp_ni->runlist.rl; rl && rl->length; rl++) {
+		if (rl->lcn < 0 || rl->length <= 0 ||
+		    check_add_overflow(rl->lcn, rl->length, &lcn_hint)) {
+			err = -EIO;
+			break;
+		}
+	}
+	if (!err && (!rl || rl->vcn != old_clusters ||
+		    rl->lcn != LCN_ENOENT))
+		err = -EIO;
+	up_read(&mftbmp_ni->runlist.lock);
+	if (err)
+		return err;
+	allocated_rl = ntfs_cluster_alloc_transacted(handle, vol,
+			old_clusters, 1, lcn_hint, DATA_ZONE, true, false, false);
+	if (IS_ERR(allocated_rl))
+		return PTR_ERR(allocated_rl);
+	if (allocated_rl->vcn != old_clusters || allocated_rl->lcn < 0 ||
+	    allocated_rl->length != 1 || allocated_rl[1].length ||
+	    allocated_rl[1].vcn != old_clusters + 1 ||
+	    allocated_rl[1].lcn != LCN_ENOENT) {
+		err = -EIO;
+		goto out;
+	}
+	down_write(&mftbmp_ni->runlist.lock);
+	read_lock_irqsave(&mftbmp_ni->size_lock, flags);
+	err = mftbmp_ni->allocated_size == allocated_size ? 0 : -EAGAIN;
+	read_unlock_irqrestore(&mftbmp_ni->size_lock, flags);
+	if (err)
+		goto out_unlock;
+	err = ntfs_attr_allocation_register_home_undo(handle, mftbmp_ni);
+	if (err)
+		goto out_unlock;
+	merged_rl = ntfs_runlists_merge(&mftbmp_ni->runlist, allocated_rl, 0,
+			&new_rl_count);
+	if (IS_ERR(merged_rl)) {
+		err = PTR_ERR(merged_rl);
+		goto out_unlock;
+	}
+	allocated_rl = NULL;
+	mftbmp_ni->runlist.rl = merged_rl;
+	mftbmp_ni->runlist.count = new_rl_count;
+	mftbmp_ni->runlist.rl_hint = -1;
+	write_lock_irqsave(&mftbmp_ni->size_lock, flags);
+	mftbmp_ni->allocated_size += vol->cluster_size;
+	VFS_I(mftbmp_ni)->i_blocks = mftbmp_ni->allocated_size >> 9;
+	VFS_I(base_ni)->i_blocks += vol->cluster_size >> 9;
+	write_unlock_irqrestore(&mftbmp_ni->size_lock, flags);
+	up_write(&mftbmp_ni->runlist.lock);
+	down_write(&mftbmp_ni->runlist.lock);
+	err = ntfs_attr_update_mapping_pairs_transacted(handle, mftbmp_ni);
+	up_write(&mftbmp_ni->runlist.lock);
+	return err;
+
+out_unlock:
+	up_write(&mftbmp_ni->runlist.lock);
+out:
+	kvfree(allocated_rl);
+	return err;
+}
+
+/*
+ * Clusters beyond $MFT::$DATA initialized_size can still hold records of an
+ * earlier volume.  Replay trusts the LSN of any FILE record whose LSN is not
+ * beyond the log end, and a fresh log reuses small LSNs, so a stale record can
+ * suppress the InitializeFileRecordSegment of a newly formatted record.  Zero
+ * the home sectors before the format records can become durable; the next log
+ * flush carries a preflush that persists the zeroes first.
+ */
+static int ntfs_mft_zero_home_range(struct ntfs_volume *vol, s64 start,
+				    s64 end)
+{
+	struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+	struct block_device *bdev = vol->sb->s_bdev;
+	unsigned int mask = bdev_logical_block_size(bdev) - 1;
+	struct runlist_element *rl;
+	s64 pos = start;
+	int err = 0;
+
+	if ((start | end) & mask)
+		return 0;
+	down_read(&mft_ni->runlist.lock);
+	while (pos < end) {
+		s64 vcn = pos >> vol->cluster_size_bits;
+		s64 run_end, dev_pos, len;
+
+		rl = ntfs_attr_find_vcn_nolock(mft_ni, vcn, NULL);
+		if (IS_ERR(rl)) {
+			err = PTR_ERR(rl);
+			break;
+		}
+		if (rl->lcn < 0) {
+			err = -EIO;
+			break;
+		}
+		run_end = (rl->vcn + rl->length) << vol->cluster_size_bits;
+		len = min(end, run_end) - pos;
+		dev_pos = ((rl->lcn + vcn - rl->vcn) << vol->cluster_size_bits) +
+			(pos & vol->cluster_size_mask);
+		err = blkdev_issue_zeroout(bdev, dev_pos >> SECTOR_SHIFT,
+					   len >> SECTOR_SHIFT, GFP_NOFS,
+					   BLKDEV_ZERO_NOUNMAP);
+		if (err)
+			break;
+		pos += len;
+	}
+	up_read(&mft_ni->runlist.lock);
+	return err;
+}
+
+static int ntfs_mft_data_extend_initialized_transacted_nolock(
+		struct ntfs_log_handle *handle, struct ntfs_volume *vol,
+		s64 new_initialized_size)
+{
+	struct ntfs_new_attribute_sizes old_sizes = { };
+	struct ntfs_new_attribute_sizes new_sizes = { };
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_inode *mft_ni;
+	struct mft_record *mrec;
+	struct attr_record *attr;
+	unsigned long flags;
+	u64 operation_lsn;
+	s64 allocated_size;
+	s64 byte_pos;
+	s64 data_size;
+	s64 mft_data_size;
+	s64 initialized_size;
+	s64 last_mft_no;
+	s64 mft_no;
+	ptrdiff_t record_pos;
+	u64 attr_allocated_size;
+	u64 attr_data_size;
+	u64 attr_initialized_size;
+	u64 lowest_vcn;
+	u32 attr_len;
+	u32 used;
+	u16 record_off;
+	int err;
+
+	if (!handle || !vol || new_initialized_size <= 0)
+		return -EINVAL;
+	mft_ni = NTFS_I(vol->mft_ino);
+	read_lock_irqsave(&mft_ni->size_lock, flags);
+	allocated_size = mft_ni->allocated_size;
+	data_size = i_size_read(vol->mft_ino);
+	mft_data_size = mft_ni->data_size;
+	initialized_size = mft_ni->initialized_size;
+	err = mft_data_size == data_size ? 0 : -EIO;
+	read_unlock_irqrestore(&mft_ni->size_lock, flags);
+	if (err) {
+		ntfs_error(vol->sb,
+			   "In-memory $MFT::$DATA size mismatch before initialized-size extension to %lld (data_size %lld, i_size %lld, initialized_size %lld, allocated_size %lld).",
+			   (long long)new_initialized_size,
+			   (long long)mft_data_size, (long long)data_size,
+			   (long long)initialized_size,
+			   (long long)allocated_size);
+		return err;
+	}
+	if (allocated_size < 0 || data_size < initialized_size ||
+	    data_size > allocated_size ||
+	    new_initialized_size <= initialized_size ||
+	    new_initialized_size > allocated_size) {
+		ntfs_error(vol->sb,
+			   "Invalid $MFT::$DATA initialized-size extension range (allocated_size %lld, data_size %lld, initialized_size %lld, requested %lld).",
+			   (long long)allocated_size, (long long)data_size,
+			   (long long)initialized_size,
+			   (long long)new_initialized_size);
+		return -EOPNOTSUPP;
+	}
+	mft_no = initialized_size >> vol->mft_record_size_bits;
+	if (check_shl_overflow(mft_no, vol->mft_record_size_bits,
+			&byte_pos) || byte_pos != initialized_size) {
+		ntfs_error(vol->sb,
+			   "Invalid starting MFT record boundary for initialized-size extension (initialized_size %lld, record size bits %u).",
+			   (long long)initialized_size,
+			   vol->mft_record_size_bits);
+		return -EOVERFLOW;
+	}
+	last_mft_no = (new_initialized_size >>
+			vol->mft_record_size_bits) - 1;
+	if (last_mft_no < mft_no ||
+	    check_add_overflow(last_mft_no, 1, &byte_pos)) {
+		ntfs_error(vol->sb,
+			   "Invalid MFT record range for initialized-size extension (first record 0x%llx, last record 0x%llx, requested initialized_size %lld).",
+			   (unsigned long long)mft_no,
+			   (unsigned long long)last_mft_no,
+			   (long long)new_initialized_size);
+		return -EOVERFLOW;
+	}
+	if (check_shl_overflow(byte_pos, vol->mft_record_size_bits,
+			       &byte_pos) || byte_pos != new_initialized_size) {
+		ntfs_error(vol->sb,
+			   "Invalid ending MFT record boundary for initialized-size extension (last record 0x%llx, requested initialized_size %lld, record size bits %u).",
+			   (unsigned long long)last_mft_no,
+			   (long long)new_initialized_size,
+			   vol->mft_record_size_bits);
+		return -EOVERFLOW;
+	}
+	err = ntfs_mft_zero_home_range(vol, initialized_size,
+				       new_initialized_size);
+	if (err) {
+		ntfs_error(vol->sb,
+			   "Failed to zero MFT records 0x%llx-0x%llx before formatting them (error %d).",
+			   (unsigned long long)mft_no,
+			   (unsigned long long)last_mft_no, err);
+		return err;
+	}
+	err = ntfs_attr_size_register_home_undo(handle, mft_ni);
+	if (err) {
+		ntfs_error(vol->sb,
+			   "Failed to register $MFT::$DATA size undo before formatting records 0x%llx-0x%llx (initialized_size %lld, requested %lld, error %d).",
+			   (unsigned long long)mft_no,
+			   (unsigned long long)last_mft_no,
+			   (long long)initialized_size,
+			   (long long)new_initialized_size, err);
+		return err;
+	}
+	write_lock_irqsave(&mft_ni->size_lock, flags);
+	if (new_initialized_size > i_size_read(vol->mft_ino))
+		i_size_write(vol->mft_ino, new_initialized_size);
+	write_unlock_irqrestore(&mft_ni->size_lock, flags);
+	for (;;) {
+		err = ntfs_mft_record_format_transacted(handle, vol, mft_no);
+		if (err) {
+			ntfs_error(vol->sb,
+				   "Failed to format MFT record 0x%llx while extending $MFT::$DATA initialized_size from %lld to %lld (error %d).",
+				   (unsigned long long)mft_no,
+				   (long long)initialized_size,
+				   (long long)new_initialized_size, err);
+			return err;
+		}
+		if (mft_no == last_mft_no)
+			break;
+		mft_no++;
+	}
+	write_lock_irqsave(&mft_ni->size_lock, flags);
+	mft_ni->initialized_size = new_initialized_size;
+	mft_ni->data_size = max(data_size, new_initialized_size);
+	mft_ni->zeroed_size = mft_ni->initialized_size;
+	i_size_write(vol->mft_ino, mft_ni->data_size);
+	write_unlock_irqrestore(&mft_ni->size_lock, flags);
+
+	mrec = map_mft_record(mft_ni);
+	if (IS_ERR(mrec)) {
+		err = PTR_ERR(mrec);
+		ntfs_error(vol->sb,
+			   "Failed to map MFT record 0 while updating $MFT::$DATA initialized_size from %lld to %lld (error %d).",
+			   (long long)initialized_size,
+			   (long long)new_initialized_size, err);
+		return err;
+	}
+	ctx = ntfs_attr_get_search_ctx(mft_ni, mrec);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		ntfs_error(vol->sb,
+			   "Failed to allocate attribute search context for $MFT::$DATA initialized-size update to %lld (error %d).",
+			   (long long)new_initialized_size, err);
+		goto out_unmap;
+	}
+	err = ntfs_attr_lookup(mft_ni->type, mft_ni->name, mft_ni->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, ctx);
+	if (err) {
+		ntfs_error(vol->sb,
+			   "Failed to find $MFT::$DATA while updating initialized_size from %lld to %lld (lookup error %d).",
+			   (long long)initialized_size,
+			   (long long)new_initialized_size, err);
+		if (err == -ENOENT)
+			err = -EIO;
+		goto out_ctx;
+	}
+	attr = ctx->attr;
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	lowest_vcn = 0;
+	attr_allocated_size = 0;
+	attr_data_size = 0;
+	attr_initialized_size = 0;
+	if (attr->non_resident) {
+		lowest_vcn = le64_to_cpu(attr->data.non_resident.lowest_vcn);
+		attr_allocated_size =
+			le64_to_cpu(attr->data.non_resident.allocated_size);
+		attr_data_size = le64_to_cpu(attr->data.non_resident.data_size);
+		attr_initialized_size =
+			le64_to_cpu(attr->data.non_resident.initialized_size);
+	}
+	if (!attr->non_resident || attr->flags ||
+	    lowest_vcn ||
+	    record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || attr_len > U16_MAX ||
+	    record_pos > used || attr_len > used - record_pos ||
+	    attr_allocated_size != (u64)allocated_size ||
+	    attr_data_size != (u64)data_size ||
+	    attr_initialized_size != (u64)initialized_size) {
+		ntfs_error(vol->sb,
+			   "Invalid $MFT::$DATA extent during initialized-size extension to %lld: non_resident %u, flags 0x%x, lowest_vcn 0x%llx, record offset %lld, attribute length 0x%x, bytes in use 0x%x; cached allocated/data/initialized sizes 0x%llx/0x%llx/0x%llx, attribute sizes 0x%llx/0x%llx/0x%llx.",
+			   (long long)new_initialized_size,
+			   (unsigned int)attr->non_resident,
+			   (unsigned int)attr->flags,
+			   (unsigned long long)lowest_vcn,
+			   (long long)record_pos, attr_len, used,
+			   (unsigned long long)allocated_size,
+			   (unsigned long long)data_size,
+			   (unsigned long long)initialized_size,
+			   (unsigned long long)attr_allocated_size,
+			   (unsigned long long)attr_data_size,
+			   (unsigned long long)attr_initialized_size);
+		err = -EIO;
+		goto out_ctx;
+	}
+	record_off = record_pos;
+	old_sizes.alloc_size = attr->data.non_resident.allocated_size;
+	old_sizes.valid_size = attr->data.non_resident.initialized_size;
+	old_sizes.data_size = attr->data.non_resident.data_size;
+	new_sizes.alloc_size = old_sizes.alloc_size;
+	new_sizes.valid_size = cpu_to_le64(new_initialized_size);
+	new_sizes.data_size = cpu_to_le64(max(data_size,
+			new_initialized_size));
+	err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino, mrec);
+	if (err) {
+		ntfs_error(vol->sb,
+			   "Failed to register MFT record 0x%llx undo for $MFT::$DATA initialized-size update to %lld (error %d).",
+			   (unsigned long long)ctx->ntfs_ino->mft_no,
+			   (long long)new_initialized_size, err);
+		goto out_ctx;
+	}
+	err = ntfs_log_mft_attribute_sizes_update(handle,
+			ctx->ntfs_ino->mft_no, record_off, &old_sizes,
+			&new_sizes, false, &operation_lsn);
+	if (err) {
+		ntfs_error(vol->sb,
+			   "Failed to journal $MFT::$DATA size update for initialized-size extension from %lld to %lld (allocated_size 0x%llx, data_size 0x%llx, error %d).",
+			   (long long)initialized_size,
+			   (long long)new_initialized_size,
+			   (unsigned long long)attr_allocated_size,
+			   (unsigned long long)attr_data_size, err);
+		goto out_ctx;
+	}
+	attr->data.non_resident.initialized_size = new_sizes.valid_size;
+	attr->data.non_resident.data_size = new_sizes.data_size;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ctx->ntfs_ino);
+out_ctx:
+	ntfs_attr_put_search_ctx(ctx);
+out_unmap:
+	unmap_mft_record(mft_ni);
+	return err;
+}
+
+static int ntfs_mft_data_extend_allocation_transacted_nolock(
+		struct ntfs_log_handle *handle, struct ntfs_volume *vol,
+		s64 required_size, u32 batch_records)
+{
+	struct runlist_element *allocated_rl = NULL;
+	struct runlist_element *merged_rl;
+	struct runlist_element *rl;
+	struct ntfs_inode *mft_ni;
+	unsigned long flags;
+	u64 added_bytes;
+	u64 batch_clusters;
+	u64 growth_bytes;
+	u64 new_bytes;
+	s64 allocated_size;
+	s64 expected_vcn;
+	s64 lcn_hint = -1;
+	s64 min_nr;
+	s64 nr;
+	s64 required_nr = 0;
+	s64 allocated_nr;
+	s64 new_clusters;
+	s64 old_clusters;
+	size_t new_rl_count;
+	u64 runs;
+	unsigned int max_runs = 0;
+	int err = 0;
+
+	if (!handle || !vol || required_size <= 0 || !batch_records)
+		return -EINVAL;
+	mft_ni = NTFS_I(vol->mft_ino);
+	if (!NInoNonResident(mft_ni) || NInoCompressed(mft_ni) ||
+	    NInoSparse(mft_ni) || NInoEncrypted(mft_ni)) {
+		ntfs_error(vol->sb,
+			   "Unsupported $MFT data state (nonresident %d, compressed %d, sparse %d, encrypted %d).",
+			   NInoNonResident(mft_ni), NInoCompressed(mft_ni),
+			   NInoSparse(mft_ni), NInoEncrypted(mft_ni));
+		return -EOPNOTSUPP;
+	}
+	err = ntfs_attr_map_whole_runlist(mft_ni);
+	if (err)
+		return err;
+	read_lock_irqsave(&mft_ni->size_lock, flags);
+	allocated_size = mft_ni->allocated_size;
+	read_unlock_irqrestore(&mft_ni->size_lock, flags);
+	if (allocated_size <= 0 ||
+	    !IS_ALIGNED(allocated_size, vol->cluster_size))
+		return -EIO;
+	old_clusters = allocated_size >> vol->cluster_size_bits;
+	min_nr = DIV_ROUND_UP_ULL(vol->mft_record_size, vol->cluster_size);
+	if (required_size > allocated_size) {
+		growth_bytes = required_size - allocated_size;
+		required_nr = DIV_ROUND_UP_ULL(growth_bytes,
+					       vol->cluster_size);
+	}
+	min_nr = max(min_nr, required_nr);
+	growth_bytes = (u64)vol->mft_record_size * batch_records;
+	batch_clusters = DIV_ROUND_UP_ULL(growth_bytes, vol->cluster_size);
+	nr = batch_clusters;
+	nr = max(nr, min_nr);
+	if (batch_records > MFT_RECORD_INIT_BATCH)
+		nr = ntfs_mft_growth_aligned_clusters(old_clusters, nr,
+				min_nr, batch_clusters);
+	if (check_shl_overflow((u64)nr, vol->cluster_size_bits,
+			&added_bytes) ||
+	    check_add_overflow((u64)allocated_size, added_bytes,
+			&new_bytes) ||
+	    (new_bytes >> vol->mft_record_size_bits) >= (1ULL << 32))
+		nr = min_nr;
+	if (check_shl_overflow((u64)nr, vol->cluster_size_bits,
+			&added_bytes) ||
+	    check_add_overflow((u64)allocated_size, added_bytes,
+			&new_bytes) ||
+	    (new_bytes >> vol->mft_record_size_bits) >= (1ULL << 32))
+		return -ENOSPC;
+	err = ntfs_mft_mapping_growth_preflight(mft_ni, old_clusters, nr);
+	if (err == -EOPNOTSUPP && nr > MFT_GROWTH_MAX_RUNS &&
+	    min_nr <= MFT_GROWTH_MAX_RUNS &&
+	    batch_records > MFT_RECORD_INIT_BATCH) {
+		/* Bound the actual run count to the mapping space preflighted. */
+		err = ntfs_mft_mapping_growth_preflight(mft_ni, old_clusters,
+				MFT_GROWTH_MAX_RUNS);
+		if (!err)
+			max_runs = MFT_GROWTH_MAX_RUNS;
+	}
+	if (err && nr != min_nr) {
+		nr = min_nr;
+		max_runs = 0;
+		err = ntfs_mft_mapping_growth_preflight(mft_ni, old_clusters,
+				nr);
+	}
+	if (err && err != -EOPNOTSUPP) {
+		ntfs_error(vol->sb,
+			   "Failed $MFT mapping growth preflight (error %d, old clusters %lld, new clusters %lld).",
+			   err, old_clusters, nr);
+		return err;
+	}
+	if (check_shl_overflow((u64)nr, vol->cluster_size_bits,
+			&added_bytes) ||
+	    check_add_overflow((u64)allocated_size, added_bytes,
+			&new_bytes) || new_bytes > S64_MAX)
+		return -EOVERFLOW;
+	new_clusters = new_bytes >> vol->cluster_size_bits;
+	down_read(&mft_ni->runlist.lock);
+	for (rl = mft_ni->runlist.rl; rl && rl->length; rl++) {
+		if (rl->lcn < 0 || rl->length <= 0 ||
+		    check_add_overflow(rl->lcn, rl->length, &lcn_hint)) {
+			err = -EIO;
+			break;
+		}
+	}
+	if (!err && (!rl || rl->vcn != old_clusters ||
+		    rl->lcn != LCN_ENOENT))
+		err = -EIO;
+	up_read(&mft_ni->runlist.lock);
+	if (err)
+		return err;
+	allocated_rl = ntfs_cluster_alloc_transacted_partial(handle, mft_ni,
+			old_clusters, nr, min_nr, lcn_hint, MFT_ZONE, true,
+			false, false, max_runs, 0);
+	if (IS_ERR(allocated_rl)) {
+		return PTR_ERR(allocated_rl);
+	}
+	expected_vcn = old_clusters;
+	runs = 0;
+	for (rl = allocated_rl; rl->length; rl++) {
+		if (rl->vcn != expected_vcn || rl->lcn < 0 ||
+		    rl->length <= 0 ||
+		    check_add_overflow(expected_vcn, rl->length,
+			    &expected_vcn) || ++runs > nr) {
+			err = -EIO;
+			goto out;
+		}
+	}
+	if (expected_vcn <= old_clusters ||
+	    expected_vcn - old_clusters < min_nr ||
+	    expected_vcn - old_clusters > nr) {
+		err = -EIO;
+		goto out;
+	}
+	allocated_nr = expected_vcn - old_clusters;
+	if (allocated_nr != nr) {
+		nr = allocated_nr;
+		if (check_shl_overflow((u64)nr, vol->cluster_size_bits,
+				&added_bytes) ||
+		    check_add_overflow((u64)allocated_size, added_bytes,
+				&new_bytes) || new_bytes > S64_MAX) {
+			err = -EOVERFLOW;
+			goto out;
+		}
+		new_clusters = new_bytes >> vol->cluster_size_bits;
+	}
+	if (expected_vcn != new_clusters || rl->vcn != expected_vcn ||
+	    rl->lcn != LCN_ENOENT) {
+		err = -EIO;
+		goto out;
+	}
+	down_write(&mft_ni->runlist.lock);
+	read_lock_irqsave(&mft_ni->size_lock, flags);
+	err = mft_ni->allocated_size == allocated_size ? 0 : -EAGAIN;
+	read_unlock_irqrestore(&mft_ni->size_lock, flags);
+	if (err)
+		goto out_unlock;
+	err = ntfs_attr_allocation_register_home_undo(handle, mft_ni);
+	if (err)
+		goto out_unlock;
+	merged_rl = ntfs_runlists_merge(&mft_ni->runlist, allocated_rl, 0,
+			&new_rl_count);
+	if (IS_ERR(merged_rl)) {
+		err = PTR_ERR(merged_rl);
+		goto out_unlock;
+	}
+	allocated_rl = NULL;
+	mft_ni->runlist.rl = merged_rl;
+	mft_ni->runlist.count = new_rl_count;
+	mft_ni->runlist.rl_hint = -1;
+	write_lock_irqsave(&mft_ni->size_lock, flags);
+	mft_ni->allocated_size = new_bytes;
+	VFS_I(mft_ni)->i_blocks += added_bytes >> 9;
+	write_unlock_irqrestore(&mft_ni->size_lock, flags);
+	up_write(&mft_ni->runlist.lock);
+	down_write(&mft_ni->runlist.lock);
+	err = ntfs_attr_update_mapping_pairs_transacted(handle, mft_ni);
+	up_write(&mft_ni->runlist.lock);
+	if (err)
+		ntfs_error(vol->sb,
+			   "Failed to update grown $MFT mapping pairs (error %d).",
+			   err);
+	return err;
+
+out_unlock:
+	up_write(&mft_ni->runlist.lock);
+out:
+	kvfree(allocated_rl);
+	return err;
+}
+
 /*
  * ntfs_mft_data_extend_allocation_nolock - extend mft data attribute
  * @vol:	volume on which to extend the mft data attribute
@@ -2378,16 +3678,37 @@ static int ntfs_mft_record_layout(const struct ntfs_volume *vol, const s64 mft_n
  *
  * Return 0 on success and -errno on error.
  */
-static int ntfs_mft_record_format(const struct ntfs_volume *vol, const s64 mft_no)
+static int ntfs_mft_record_format_common(struct ntfs_log_handle *handle,
+					 const struct ntfs_volume *vol,
+					 const s64 mft_no)
 {
 	loff_t i_size;
 	struct inode *mft_vi = vol->mft_ino;
 	struct folio *folio;
+	struct mft_record *log_mrec;
 	struct mft_record *m;
 	pgoff_t index, end_index;
 	unsigned int ofs;
+	u64 operation_lsn;
 	int err;
 
+	if (handle) {
+		log_mrec = kmalloc(vol->mft_record_size, GFP_NOFS);
+		if (!log_mrec)
+			return -ENOMEM;
+		err = ntfs_mft_record_layout(vol, mft_no, log_mrec);
+		if (!err)
+			err = ntfs_log_mft_record_initialize(handle, mft_no,
+							     log_mrec,
+							     &operation_lsn);
+		kfree(log_mrec);
+		if (err) {
+			ntfs_error(vol->sb,
+				   "Failed to journal formatted mft record 0x%llx (error %d).",
+				   (long long)mft_no, err);
+			return err;
+		}
+	}
 	ntfs_debug("Entering for mft record 0x%llx.", (long long)mft_no);
 	/*
 	 * The index into the page cache and the offset within the page cache
@@ -2423,12 +3744,15 @@ static int ntfs_mft_record_format(const struct ntfs_volume *vol, const s64 mft_n
 	if (unlikely(err)) {
 		ntfs_error(vol->sb, "Failed to layout mft record 0x%llx.",
 				(long long)mft_no);
+
 		folio_mark_uptodate(folio);
 		folio_unlock(folio);
 		kunmap_local(m);
 		folio_put(folio);
 		return err;
 	}
+	if (handle)
+		m->lsn = cpu_to_le64(operation_lsn);
 	pre_write_mst_fixup((struct ntfs_record *)m, vol->mft_record_size);
 	folio_mark_uptodate(folio);
 	/*
@@ -2442,6 +3766,60 @@ static int ntfs_mft_record_format(const struct ntfs_volume *vol, const s64 mft_n
 	folio_put(folio);
 	ntfs_debug("Done.");
 	return 0;
+}
+
+static int ntfs_mft_record_format(const struct ntfs_volume *vol,
+				  const s64 mft_no)
+{
+	return ntfs_mft_record_format_common(NULL, vol, mft_no);
+}
+
+static int ntfs_mft_record_format_transacted(struct ntfs_log_handle *handle,
+					     const struct ntfs_volume *vol,
+					     s64 mft_no)
+{
+	if (!handle)
+		return -EINVAL;
+	return ntfs_mft_record_format_common(handle, vol, mft_no);
+}
+
+static struct ntfs_log_handle *ntfs_mft_growth_begin(
+		struct ntfs_log_handle *parent, struct ntfs_volume *vol,
+		u32 *batch_records)
+{
+	static const u32 batches[] = {
+		MFT_RECORD_INIT_LARGE_BATCH, MFT_RECORD_INIT_MEDIUM_BATCH,
+	};
+	struct ntfs_log_handle *handle;
+	int credits, i;
+
+	if (!parent || !vol || !batch_records)
+		return ERR_PTR(-EINVAL);
+	*batch_records = MFT_RECORD_INIT_BATCH;
+	if (!ntfs_can_speculate_allocation(vol))
+		goto default_batch;
+
+	/* Never start optional growth without funding its entire undo budget. */
+	for (i = 0; i < ARRAY_SIZE(batches); i++) {
+		credits = ntfs_mft_record_alloc_credits_batch(vol, batches[i]);
+		if (credits < 0 && credits != -EOVERFLOW && credits != -E2BIG)
+			return ERR_PTR(credits);
+		if (credits < 0 || credits > ntfs_log_operation_credits(parent))
+			continue;
+		handle = ntfs_log_begin_independent_full(parent, credits);
+		if (!IS_ERR(handle)) {
+			*batch_records = batches[i];
+			return handle;
+		}
+		if (PTR_ERR(handle) != -EAGAIN)
+			return handle;
+	}
+
+default_batch:
+	credits = ntfs_mft_record_alloc_credits(vol);
+	if (credits < 0)
+		return ERR_PTR(credits);
+	return ntfs_log_begin_independent(parent, credits);
 }
 
 /*
@@ -2487,21 +3865,24 @@ static int ntfs_mft_record_format(const struct ntfs_volume *vol, const s64 mft_n
  * When scanning the mft bitmap, we only search up to the last allocated mft
  * record.  If there are no free records left in the range 24 to number of
  * allocated mft records, then we extend the $MFT/$DATA attribute in order to
- * create free mft records.  We extend the allocated size of $MFT/$DATA by 16
- * records at a time or one cluster, if cluster size is above 16kiB.  If there
- * is not sufficient space to do this, we try to extend by two mft records or
- * one cluster, if a cluster already contains at least two mft records.
+ * create free mft records.  Non-journaled growth normally allocates 16 records
+ * or one cluster at a time.  Journaled growth can reserve a larger batch when
+ * its complete undo budget fits, and accepts a shorter allocation if necessary.
  *
  * When extending the initialized MFT tail, we also initialize up to four
  * additional records and reserve them in memory for future $MFT metadata
- * extents.  If there are less than 24 mft records, records are initialized
- * until record 24, which is the first record used for normal files.
+ * extents. Journaled growth initializes up to 16, 64, or 256 records per
+ * transaction within the allocated space and initialized bitmap. The
+ * remaining free records can be used without another durable growth commit.
+ * If there are fewer than 24 mft records, records are initialized until record
+ * 24, which is the first record used for normal files.
  *
  * If during any stage we overflow the initialized data in the mft bitmap, we
- * extend the initialized size (and data size) by 8 bytes, allocating another
- * cluster if required.  The bitmap data size has to be at least equal to the
- * number of mft records in the mft, but it can be bigger, in which case the
- * superfluous bits are padded with zeroes.
+ * extend the initialized size (and data size), allocating another cluster if
+ * required.  Non-journaled growth extends by 8 bytes. The largest journaled
+ * batch extends by up to 32 bytes.  The bitmap data size has to cover the
+ * number of mft records, but it can be bigger, in which case the superfluous
+ * bits are padded with zeroes.
  *
  * Thus, when we return successfully (IS_ERR() is false), we will have:
  *	- initialized / extended the mft bitmap if necessary,
@@ -2529,15 +3910,23 @@ static int ntfs_mft_record_format(const struct ntfs_volume *vol, const s64 mft_n
  * easier because otherwise there might be circular invocations of functions
  * when reading the bitmap.
  */
-int ntfs_mft_record_alloc(struct ntfs_volume *vol, const int mode,
-			  struct ntfs_inode **ni, struct ntfs_inode *base_ni,
-			  struct mft_record **ni_mrec, const s64 mft_data_vcn)
+static int __ntfs_mft_record_alloc(struct ntfs_log_handle *caller_handle,
+		struct ntfs_volume *vol, const int mode, struct ntfs_inode **ni,
+		struct ntfs_inode *base_ni, struct mft_record **ni_mrec,
+		const s64 mft_data_vcn)
 {
+	struct ntfs_log_handle *log_handle = caller_handle;
+	struct ntfs_log_handle *growth_handle = NULL;
+	struct ntfs_mft_alloc_home_undo *alloc_undo = NULL;
+	struct ntfs_mft_count_home_undo *count_undo = NULL;
+	struct mft_record *old_disk_mrec = NULL;
+	struct mft_record *log_mrec = NULL;
 	s64 ll, bit, old_data_initialized, old_data_size;
 	s64 nr_new_mft_records = 0;
 	s64 max_mft_no = -1, reserve_start = -1, reserve_end = -1;
 	s64 candidate_reserve_end = -1;
 	s64 *reserve_endp;
+	u64 operation_lsn = 0;
 	unsigned long flags;
 	struct folio *folio;
 	struct ntfs_inode *mft_ni, *mftbmp_ni;
@@ -2546,16 +3935,23 @@ int ntfs_mft_record_alloc(struct ntfs_volume *vol, const int mode,
 	struct attr_record *a;
 	pgoff_t index;
 	unsigned int ofs;
+	int credits;
 	int err;
 	__le16 seq_no, usn;
 	bool record_formatted = false, from_reserve = false, tail_alloc = false;
 	bool reserve_created = false;
 	bool forced_reserved_record = false;
+	bool log_commit_failed = false;
+	bool mft_allocation_grown = false;
+	bool own_log_handle = false;
+	bool corrupt_mft_record = false;
+	u32 growth_batch_records = MFT_RECORD_INIT_BATCH;
 	unsigned int memalloc_flags;
 
-	if (base_ni && *ni)
+	if (!vol || !ni || (base_ni && *ni))
 		return -EINVAL;
-
+	if (NVolShutdown(vol))
+		return -EIO;
 	/* @mode and @base_ni are mutually exclusive. */
 	if (mode && base_ni)
 		return -EINVAL;
@@ -2581,13 +3977,36 @@ int ntfs_mft_record_alloc(struct ntfs_volume *vol, const int mode,
 	else
 		ntfs_debug("Entering (allocating a base mft record).");
 
+	/* $MFT's own extent allocation may already hold mftbmp_lock. */
+	if (READ_ONCE(vol->journal) &&
+	    (!base_ni || base_ni->mft_no != FILE_MFT)) {
+		err = ntfs_log_reclaim_deferred(vol, NTFS_LOG_DEFERRED_MFT,
+				atomic64_read(&vol->free_mft_records), 1, false);
+		if (err)
+			return err;
+	}
+
+	/* Reserve before taking allocator locks so checkpoint writeback cannot recurse. */
+	if (!base_ni && vol->journal && !caller_handle) {
+		credits = ntfs_mft_record_alloc_credits(vol);
+		if (credits < 0)
+			return credits;
+		log_handle = ntfs_log_begin(vol, credits);
+		if (IS_ERR(log_handle))
+			return PTR_ERR(log_handle);
+		own_log_handle = true;
+	}
+
 	memalloc_flags = memalloc_nofs_save();
 
 	mft_ni = NTFS_I(vol->mft_ino);
 	if (!base_ni || base_ni->mft_no != FILE_MFT)
 		mutex_lock(&mft_ni->mrec_lock);
+	if (NVolShutdown(vol)) {
+		err = -EIO;
+		goto err_out;
+	}
 	mftbmp_ni = NTFS_I(vol->mftbmp_ino);
-search_free_rec:
 	from_reserve = false;
 	reserve_created = false;
 	candidate_reserve_end = -1;
@@ -2597,7 +4016,11 @@ search_free_rec:
 	    vol->mft_record_reserve_pos < vol->mft_record_reserve_end &&
 	    (max_mft_no < 0 || vol->mft_record_reserve_pos < max_mft_no)) {
 		bit = vol->mft_record_reserve_pos;
-		err = ntfs_bitmap_set_bit(vol->mftbmp_ino, bit);
+		if (log_handle)
+			err = ntfs_bitmap_set_bits_in_run_transacted(log_handle,
+					vol->mftbmp_ino, bit, 1, 1);
+		else
+			err = ntfs_bitmap_set_bit(vol->mftbmp_ino, bit);
 		if (unlikely(err)) {
 			ntfs_error(vol->sb,
 				   "Failed to allocate reserved MFT record 0x%llx.",
@@ -2621,19 +4044,23 @@ search_free_rec:
 			ntfs_debug("Reserved free MFT records [0x%llx, 0x%llx) for metadata.",
 				   bit + 1, candidate_reserve_end);
 		}
-		ntfs_debug("Found and allocated free record (#1), bit 0x%llx.",
+		ntfs_debug("Found free record (#1), bit 0x%llx.",
 				(long long)bit);
-		goto have_alloc_rec;
+		goto found_free_rec;
 	}
 	if (bit != -ENOSPC) {
-		if (!base_ni || base_ni->mft_no != FILE_MFT) {
+		err = bit;
+		if (!base_ni || base_ni->mft_no != FILE_MFT)
 			up_write(&vol->mftbmp_lock);
-			mutex_unlock(&mft_ni->mrec_lock);
-		}
-		memalloc_nofs_restore(memalloc_flags);
-		return bit;
-	}
+		if (own_log_handle) {
+			int abort_err = ntfs_log_abort(log_handle);
 
+			log_handle = NULL;
+			if (abort_err)
+				err = abort_err;
+		}
+		goto err_out;
+	}
 	if (base_ni && base_ni->mft_no == FILE_MFT) {
 		static const u8 bootstrap_records[] = {
 			FILE_reserved15, FILE_reserved12, FILE_reserved13,
@@ -2690,6 +4117,16 @@ search_free_rec:
 	bit = old_data_initialized << 3;
 	if (unlikely(bit >= (1ll << 32)))
 		goto max_err_out;
+	if (log_handle) {
+		growth_handle = ntfs_mft_growth_begin(log_handle, vol,
+				&growth_batch_records);
+		if (IS_ERR(growth_handle)) {
+			err = PTR_ERR(growth_handle);
+			growth_handle = NULL;
+			up_write(&vol->mftbmp_lock);
+			goto err_out;
+		}
+	}
 	read_lock_irqsave(&mftbmp_ni->size_lock, flags);
 	old_data_size = mftbmp_ni->allocated_size;
 	ntfs_debug("Status of mftbmp before extension: allocated_size 0x%llx, data_size 0x%llx, initialized_size 0x%llx.",
@@ -2699,13 +4136,24 @@ search_free_rec:
 	if (old_data_initialized + 8 > old_data_size) {
 		/* Need to extend bitmap by one more cluster. */
 		ntfs_debug("mftbmp: initialized_size + 8 > allocated_size.");
-		err = ntfs_mft_bitmap_extend_allocation_nolock(vol);
-		if (err == -EAGAIN)
+		if (log_handle)
+			err = ntfs_mft_bitmap_extend_allocation_transacted_nolock(
+					growth_handle, vol);
+		else
 			err = ntfs_mft_bitmap_extend_allocation_nolock(vol);
+		if (err == -EAGAIN)
+			err = log_handle ?
+				ntfs_mft_bitmap_extend_allocation_transacted_nolock(
+					growth_handle, vol) :
+				ntfs_mft_bitmap_extend_allocation_nolock(vol);
 
 		if (unlikely(err)) {
 			if (!base_ni || base_ni->mft_no != FILE_MFT)
 				up_write(&vol->mftbmp_lock);
+			ntfs_error(vol->sb,
+				   "Failed to extend MFT bitmap allocation while allocating record for inode %llu (error %d).",
+				   base_ni ? (unsigned long long)base_ni->mft_no :
+					   (unsigned long long)FILE_MFT, err);
 			goto err_out;
 		}
 #ifdef DEBUG
@@ -2722,10 +4170,18 @@ search_free_rec:
 	 * as well as the data_size if necessary and fill the new space with
 	 * zeroes.
 	 */
-	err = ntfs_mft_bitmap_extend_initialized_nolock(vol);
+	if (log_handle)
+		err = ntfs_mft_bitmap_extend_initialized_transacted_nolock(
+				growth_handle, vol, growth_batch_records);
+	else
+		err = ntfs_mft_bitmap_extend_initialized_nolock(vol);
 	if (unlikely(err)) {
 		if (!base_ni || base_ni->mft_no != FILE_MFT)
 			up_write(&vol->mftbmp_lock);
+		ntfs_error(vol->sb,
+			   "Failed to extend MFT bitmap initialized size while allocating record for inode %llu (error %d).",
+			   base_ni ? (unsigned long long)base_ni->mft_no :
+				   (unsigned long long)FILE_MFT, err);
 		goto err_out;
 	}
 #ifdef DEBUG
@@ -2740,7 +4196,26 @@ search_free_rec:
 found_free_rec:
 	/* @bit is the found free mft record, allocate it in the mft bitmap. */
 	ntfs_debug("At found_free_rec.");
-	err = ntfs_bitmap_set_bit(vol->mftbmp_ino, bit);
+	if (check_shl_overflow(bit + 1, vol->mft_record_size_bits, &ll)) {
+		err = -EOVERFLOW;
+		if (!base_ni || base_ni->mft_no != FILE_MFT)
+			up_write(&vol->mftbmp_lock);
+		goto err_out;
+	}
+	err = ntfs_bitmap_validate_run(vol->mftbmp_ino, bit, 1, 0);
+	if (unlikely(err)) {
+		ntfs_error(vol->sb,
+				"Selected MFT bitmap bit is not free (error %d).",
+				err);
+		if (!base_ni || base_ni->mft_no != FILE_MFT)
+			up_write(&vol->mftbmp_lock);
+		goto err_out;
+	}
+	if (log_handle)
+		err = ntfs_bitmap_set_bits_in_run_transacted(log_handle,
+				vol->mftbmp_ino, bit, 1, 1);
+	else
+		err = ntfs_bitmap_set_bit(vol->mftbmp_ino, bit);
 	if (unlikely(err)) {
 		ntfs_error(vol->sb, "Failed to allocate bit in mft bitmap.");
 		if (!base_ni || base_ni->mft_no != FILE_MFT)
@@ -2748,7 +4223,6 @@ found_free_rec:
 		goto err_out;
 	}
 	ntfs_debug("Set bit 0x%llx in mft bitmap.", (long long)bit);
-have_alloc_rec:
 	/*
 	 * The mft bitmap is now uptodate.  Deal with mft data attribute now.
 	 * Note, we keep hold of the mft bitmap lock for writing until all
@@ -2757,9 +4231,11 @@ have_alloc_rec:
 	 * by a parallel allocation and if the lock is not maintained a
 	 * parallel allocation could allocate the same mft record as this one.
 	 */
+have_alloc_rec:
 	ll = (bit + 1) << vol->mft_record_size_bits;
 	read_lock_irqsave(&mft_ni->size_lock, flags);
 	old_data_initialized = mft_ni->initialized_size;
+	old_data_size = i_size_read(vol->mft_ino);
 	read_unlock_irqrestore(&mft_ni->size_lock, flags);
 	tail_alloc = (!base_ni || base_ni->mft_no != FILE_MFT) &&
 			bit >= (old_data_initialized >> vol->mft_record_size_bits) &&
@@ -2769,6 +4245,16 @@ have_alloc_rec:
 	if (ll <= old_data_initialized) {
 		ntfs_debug("Allocated mft record already initialized.");
 		goto mft_rec_already_initialized;
+	}
+	if (log_handle && !growth_handle &&
+	    (!base_ni || base_ni->mft_no != FILE_MFT)) {
+		growth_handle = ntfs_mft_growth_begin(log_handle, vol,
+				&growth_batch_records);
+		if (IS_ERR(growth_handle)) {
+			err = PTR_ERR(growth_handle);
+			growth_handle = NULL;
+			goto undo_mftbmp_alloc_nolock;
+		}
 	}
 	ntfs_debug("Initializing allocated mft record.");
 	/*
@@ -2784,14 +4270,35 @@ have_alloc_rec:
 				mft_ni->initialized_size);
 		while (ll > mft_ni->allocated_size) {
 			read_unlock_irqrestore(&mft_ni->size_lock, flags);
-			err = ntfs_mft_data_extend_allocation_nolock(vol);
-			if (err == -EAGAIN)
+			if (log_handle) {
+				if (mft_allocation_grown) {
+					read_lock_irqsave(&mft_ni->size_lock, flags);
+					old_data_size = mft_ni->allocated_size;
+					read_unlock_irqrestore(&mft_ni->size_lock,
+							       flags);
+					ntfs_error(vol->sb,
+						   "$MFT allocation remained too small after journaled growth (required 0x%llx, allocated 0x%llx).",
+						   ll, old_data_size);
+					err = -EOPNOTSUPP;
+				} else {
+					err = ntfs_mft_data_extend_allocation_transacted_nolock(
+						growth_handle, vol, ll,
+						growth_batch_records);
+					if (!err)
+						mft_allocation_grown = true;
+				}
+			} else {
 				err = ntfs_mft_data_extend_allocation_nolock(vol);
+				if (err == -EAGAIN)
+					err = ntfs_mft_data_extend_allocation_nolock(
+						vol);
+			}
 
 			if (unlikely(err)) {
 				if (err != -ENOSPC)
 					ntfs_error(vol->sb,
-						   "Failed to extend mft data allocation.");
+						   "Failed to extend mft data allocation (error %d).",
+						   err);
 				goto undo_mftbmp_alloc_nolock;
 			}
 			read_lock_irqsave(&mft_ni->size_lock, flags);
@@ -2826,6 +4333,30 @@ have_alloc_rec:
 	} else if (ll > mft_ni->allocated_size) {
 		err = -ENOSPC;
 		goto undo_mftbmp_alloc_nolock;
+	}
+	if (log_handle) {
+		s64 allocated_size, bitmap_records;
+
+		read_lock_irqsave(&mft_ni->size_lock, flags);
+		allocated_size = mft_ni->allocated_size;
+		read_unlock_irqrestore(&mft_ni->size_lock, flags);
+		read_lock_irqsave(&mftbmp_ni->size_lock, flags);
+		bitmap_records = mftbmp_ni->initialized_size << 3;
+		read_unlock_irqrestore(&mftbmp_ni->size_lock, flags);
+		ll = ntfs_mft_initialized_batch_end(old_data_initialized, ll,
+				allocated_size, bitmap_records,
+				vol->mft_record_size_bits, growth_batch_records);
+		err = ntfs_mft_data_extend_initialized_transacted_nolock(
+				growth_handle ? growth_handle : log_handle,
+				vol, ll);
+		if (err) {
+			ntfs_error(vol->sb,
+				   "Failed to extend mft data initialized size to 0x%llx (error %d).",
+				   ll, err);
+			goto undo_mftbmp_alloc_nolock;
+		}
+		record_formatted = true;
+		goto mft_data_initialized;
 	}
 	/*
 	 * Extend mft data initialized size (and data size of course) to reach
@@ -2892,12 +4423,7 @@ have_alloc_rec:
 	mark_mft_record_dirty(ctx->ntfs_ino);
 	ntfs_attr_put_search_ctx(ctx);
 	unmap_mft_record(mft_ni);
-	if (reserve_start >= 0 && reserve_end > reserve_start) {
-		vol->mft_record_reserve_pos = reserve_start;
-		vol->mft_record_reserve_end = reserve_end;
-		ntfs_debug("Reserved MFT records [0x%llx, 0x%llx) for metadata.",
-			   reserve_start, reserve_end);
-	}
+mft_data_initialized:
 	read_lock_irqsave(&mft_ni->size_lock, flags);
 	ntfs_debug("Status of mft data after mft record initialization: allocated_size 0x%llx, data_size 0x%llx, initialized_size 0x%llx.",
 			mft_ni->allocated_size,	i_size_read(vol->mft_ino),
@@ -2909,8 +4435,37 @@ have_alloc_rec:
 	read_unlock_irqrestore(&mft_ni->size_lock, flags);
 mft_rec_already_initialized:
 	/* Account for newly visible MFT records before dropping the lock. */
-	if (nr_new_mft_records > 0)
+	if (nr_new_mft_records > 0) {
+		if (log_handle) {
+			err = ntfs_mft_count_register_home_undo(
+					growth_handle ? growth_handle : log_handle, vol,
+					nr_new_mft_records, &count_undo);
+			if (err)
+				goto undo_mftbmp_alloc_nolock;
+		}
 		ntfs_inc_free_mft_records(vol, nr_new_mft_records);
+		if (count_undo)
+			count_undo->counted = true;
+	}
+	if (growth_handle) {
+		/*
+		 * Keep the MFT mutex until growth is durable. Bitmap callbacks
+		 * acquire mftbmp_lock themselves, so do not hold it at finish.
+		 */
+		up_write(&vol->mftbmp_lock);
+		err = ntfs_log_commit(growth_handle);
+		growth_handle = NULL;
+		count_undo = NULL;
+		down_write(&vol->mftbmp_lock);
+		if (err)
+			goto undo_mftbmp_alloc_nolock;
+	}
+	if (reserve_start >= 0 && reserve_end > reserve_start) {
+		vol->mft_record_reserve_pos = reserve_start;
+		vol->mft_record_reserve_end = reserve_end;
+		ntfs_debug("Reserved MFT records [0x%llx, 0x%llx) for metadata.",
+			   reserve_start, reserve_end);
+	}
 	/*
 	 * We can finally drop the mft bitmap lock as the mft data attribute
 	 * has been fully updated.  The only disparity left is that the
@@ -2941,20 +4496,40 @@ mft_rec_already_initialized:
 		folio_wait_writeback(folio);
 	folio_clear_uptodate(folio);
 	m = (struct mft_record *)((u8 *)kmap_local_folio(folio, 0) + ofs);
+	if (log_handle) {
+		old_disk_mrec = kmemdup(m, vol->mft_record_size, GFP_NOFS);
+		if (!old_disk_mrec) {
+			err = -ENOMEM;
+			folio_mark_uptodate(folio);
+			folio_unlock(folio);
+			kunmap_local(m);
+			folio_put(folio);
+			goto undo_mftbmp_alloc;
+		}
+	}
+
 	/* If we just formatted the mft record no need to do it again. */
 	if (!record_formatted) {
 		/* Sanity check that the mft record is really not in use. */
 		if (!forced_reserved_record && ntfs_is_file_record(m->magic) &&
 		    (m->flags & MFT_RECORD_IN_USE)) {
+			bool mft_folio_dirty = folio_test_dirty(folio);
+
 			ntfs_warning(vol->sb,
-				"Mft record 0x%llx was marked free in mft bitmap but is marked used itself. Unmount and run chkdsk.",
-				bit);
+				"Mft record 0x%llx was marked free in mft bitmap but is marked used itself (flags 0x%x, sequence %u, LSN 0x%llx, base 0x%llx, MFT folio dirty %u). Unmount and run chkdsk.",
+				bit, le16_to_cpu(m->flags),
+				le16_to_cpu(m->sequence_number),
+				(unsigned long long)le64_to_cpu(m->lsn),
+				(unsigned long long)le64_to_cpu(m->base_mft_record),
+				mft_folio_dirty);
 			folio_mark_uptodate(folio);
 			folio_unlock(folio);
 			kunmap_local(m);
 			folio_put(folio);
 			NVolSetErrors(vol);
-			goto search_free_rec;
+			corrupt_mft_record = true;
+			err = -EIO;
+			goto undo_mftbmp_alloc;
 		}
 		/*
 		 * We need to (re-)format the mft record, preserving the
@@ -2979,6 +4554,8 @@ mft_rec_already_initialized:
 		if (unlikely(err)) {
 			ntfs_error(vol->sb, "Failed to layout allocated mft record 0x%llx.",
 					bit);
+			if (old_disk_mrec)
+				memcpy(m, old_disk_mrec, vol->mft_record_size);
 			folio_mark_uptodate(folio);
 			folio_unlock(folio);
 			kunmap_local(m);
@@ -2997,8 +4574,6 @@ mft_rec_already_initialized:
 		m->flags |= MFT_RECORD_IS_DIRECTORY;
 	folio_mark_uptodate(folio);
 	if (base_ni) {
-		struct mft_record *m_tmp;
-
 		/*
 		 * Setup the base mft record in the extent mft record.  This
 		 * completes initialization of the allocated extent mft record
@@ -3006,14 +4581,43 @@ mft_rec_already_initialized:
 		 */
 		m->base_mft_record = MK_LE_MREF(base_ni->mft_no,
 				base_ni->seq_no);
+	}
+	if (log_handle) {
+		log_mrec = kmemdup(m, vol->mft_record_size, GFP_NOFS);
+		if (!log_mrec) {
+			err = -ENOMEM;
+			goto restore_locked_record;
+		}
+		if (post_read_mst_fixup((struct ntfs_record *)log_mrec,
+				vol->mft_record_size)) {
+			err = -EIO;
+			goto restore_locked_record;
+		}
+		err = ntfs_log_mft_record_initialize(log_handle, bit, log_mrec,
+				&operation_lsn);
+		if (err)
+			goto restore_locked_record;
+		m->lsn = cpu_to_le64(operation_lsn);
+		kfree(log_mrec);
+		log_mrec = NULL;
+	}
+	if (base_ni) {
+		struct mft_record *m_tmp;
+		struct ntfs_mft_locked_record locked = {
+			.mrec = m,
+			.ofs = ofs,
+			.folio = folio,
+		};
+
 		/*
 		 * Allocate an extent inode structure for the new mft record,
-		 * attach it to the base inode @base_ni and map, pin, and lock
-		 * its, i.e. the allocated, mft record.
+		 * attach it to the base inode @base_ni and map and pin the
+		 * allocated mft record.  The folio is already locked here, so
+		 * pass that mapping through instead of acquiring the lock again.
 		 */
-		m_tmp = map_extent_mft_record(base_ni,
+		m_tmp = map_extent_mft_record_from_locked(base_ni,
 					      MK_MREF(bit, le16_to_cpu(m->sequence_number)),
-					      ni);
+					      ni, &locked);
 		if (IS_ERR(m_tmp)) {
 			ntfs_error(vol->sb, "Failed to map allocated extent mft record 0x%llx.",
 					bit);
@@ -3031,6 +4635,16 @@ mft_rec_already_initialized:
 			kunmap_local(m);
 			folio_put(folio);
 			goto undo_mftbmp_alloc;
+		}
+		if (caller_handle) {
+			err = ntfs_mft_alloc_register_home_undo(caller_handle, vol,
+					*ni, bit, old_disk_mrec, true, &alloc_undo);
+			if (err) {
+				unmap_mft_record(*ni);
+				ntfs_inode_close(*ni);
+				*ni = NULL;
+				goto restore_locked_record;
+			}
 		}
 
 		/*
@@ -3067,14 +4681,33 @@ mft_rec_already_initialized:
 
 		(*ni)->mrec = kmemdup(m, vol->mft_record_size, GFP_NOFS);
 		if (!(*ni)->mrec) {
+			err = -ENOMEM;
+			if (log_handle)
+				goto restore_locked_record;
 			folio_unlock(folio);
 			kunmap_local(m);
 			folio_put(folio);
-			err = -ENOMEM;
 			goto undo_mftbmp_alloc;
 		}
 
 		post_read_mst_fixup((struct ntfs_record *)(*ni)->mrec, vol->mft_record_size);
+		if (caller_handle) {
+			err = ntfs_mft_alloc_register_home_undo(caller_handle, vol,
+					*ni, bit, old_disk_mrec, false, &alloc_undo);
+			if (err)
+				goto restore_locked_record;
+			kfree(old_disk_mrec);
+			old_disk_mrec = NULL;
+		} else if (log_handle) {
+			err = ntfs_log_commit(log_handle);
+			log_handle = NULL;
+			if (err) {
+				log_commit_failed = true;
+				goto restore_locked_record;
+			}
+			kfree(old_disk_mrec);
+			old_disk_mrec = NULL;
+		}
 		ntfs_mft_mark_dirty(folio);
 		folio_unlock(folio);
 		(*ni)->folio = folio;
@@ -3096,9 +4729,27 @@ mft_rec_already_initialized:
 	(*ni)->mft_no = bit;
 	if (ni_mrec)
 		*ni_mrec = (*ni)->mrec;
-	if (!forced_reserved_record)
+	if (!forced_reserved_record) {
 		ntfs_dec_free_mft_records(vol, 1);
+		if (alloc_undo)
+			alloc_undo->counted = true;
+	}
 	return 0;
+
+restore_locked_record:
+	kfree(log_mrec);
+	log_mrec = NULL;
+	if (old_disk_mrec)
+		memcpy(m, old_disk_mrec, vol->mft_record_size);
+	if (!base_ni && *ni) {
+		kfree((*ni)->mrec);
+		(*ni)->mrec = NULL;
+	}
+	folio_mark_uptodate(folio);
+	folio_unlock(folio);
+	kunmap_local(m);
+	folio_put(folio);
+	goto undo_mftbmp_alloc;
 undo_data_init:
 	write_lock_irqsave(&mft_ni->size_lock, flags);
 	mft_ni->initialized_size = old_data_initialized;
@@ -3109,7 +4760,10 @@ undo_mftbmp_alloc:
 	if (!base_ni || base_ni->mft_no != FILE_MFT)
 		down_write(&vol->mftbmp_lock);
 undo_mftbmp_alloc_nolock:
-	if (!forced_reserved_record && ntfs_bitmap_clear_bit(vol->mftbmp_ino, bit)) {
+	if (!forced_reserved_record &&
+	    ((log_handle || log_commit_failed) ?
+	     __ntfs_bitmap_set_bits_in_run(vol->mftbmp_ino, bit, 1, 0, true) :
+	     ntfs_bitmap_clear_bit(vol->mftbmp_ino, bit))) {
 		ntfs_error(vol->sb, "Failed to clear bit in mft bitmap.%s", es);
 		NVolSetErrors(vol);
 	}
@@ -3119,6 +4773,38 @@ undo_mftbmp_alloc_nolock:
 	if (!base_ni || base_ni->mft_no != FILE_MFT)
 		up_write(&vol->mftbmp_lock);
 err_out:
+	if (growth_handle) {
+		int abort_err = ntfs_log_abort(growth_handle);
+
+		growth_handle = NULL;
+		if (abort_err) {
+			ntfs_error(vol->sb,
+				"Failed to abort MFT growth transaction (error %i).",
+				abort_err);
+			NVolSetErrors(vol);
+			err = abort_err;
+		}
+	}
+	if (own_log_handle && log_handle) {
+		int abort_err = ntfs_log_abort(log_handle);
+
+		log_handle = NULL;
+		if (abort_err) {
+			ntfs_error(vol->sb,
+				"Failed to abort MFT allocation transaction (error %i).",
+				abort_err);
+			NVolSetErrors(vol);
+		}
+	}
+	kfree(log_mrec);
+	kfree(old_disk_mrec);
+	if (corrupt_mft_record) {
+		NVolSetShutdown(vol);
+		vol->sb->s_flags |= SB_RDONLY;
+		ntfs_error(vol->sb,
+			"Stopping writes: MFT record 0x%llx is in use but its bitmap bit is free.",
+			(unsigned long long)bit);
+	}
 	if (!base_ni || base_ni->mft_no != FILE_MFT)
 		mutex_unlock(&mft_ni->mrec_lock);
 	memalloc_nofs_restore(memalloc_flags);
@@ -3132,6 +4818,150 @@ max_err_out:
 	}
 	memalloc_nofs_restore(memalloc_flags);
 	return -ENOSPC;
+}
+
+static int ntfs_mft_record_alloc_credits_batch(struct ntfs_volume *vol,
+		u32 batch_records)
+{
+	struct ntfs_inode *mft_ni;
+	unsigned long flags;
+	s64 allocated_size;
+	s64 initialized_size;
+	u64 credits;
+	u64 growth_bytes;
+	u64 mft_clusters;
+	u64 record_count = 1 + MFT_RECORD_RESERVE;
+	u64 record_range_credits;
+	u64 required_bytes;
+	u64 required_clusters = 0;
+	int allocation_credits;
+	int bitmap_credits;
+	int data_allocation_credits;
+	int mapping_credits;
+	int record_credits;
+	int size_credits;
+	int value_credits;
+
+	if (!vol || !vol->mft_ino || !batch_records)
+		return -EINVAL;
+	mft_ni = NTFS_I(vol->mft_ino);
+	read_lock_irqsave(&mft_ni->size_lock, flags);
+	allocated_size = mft_ni->allocated_size;
+	initialized_size = mft_ni->initialized_size;
+	read_unlock_irqrestore(&mft_ni->size_lock, flags);
+	if (allocated_size <= 0 || initialized_size < 0 ||
+	    initialized_size > allocated_size)
+		return -EIO;
+	required_bytes = (u64)FIRST_NORMAL_MFT_RECORD + 1;
+	if (check_shl_overflow(required_bytes, vol->mft_record_size_bits,
+			       &required_bytes))
+		return -EOVERFLOW;
+	if (required_bytes > allocated_size) {
+		growth_bytes = required_bytes - allocated_size;
+		required_clusters = DIV_ROUND_UP_ULL(growth_bytes,
+						     vol->cluster_size);
+	}
+	if (required_bytes > initialized_size) {
+		growth_bytes = required_bytes - initialized_size;
+		record_count = DIV_ROUND_UP_ULL(growth_bytes,
+						vol->mft_record_size) +
+				MFT_RECORD_RESERVE;
+	}
+	record_count = max_t(u64, record_count, batch_records);
+	record_credits = ntfs_log_mft_record_credits(vol);
+	if (record_credits < 0)
+		return record_credits;
+	if (!record_credits)
+		return -EIO;
+	if (check_mul_overflow(record_count, (u64)record_credits - 1,
+			       &record_range_credits))
+		return -EOVERFLOW;
+	if (check_add_overflow(record_range_credits, 1,
+			       &record_range_credits))
+		return -EOVERFLOW;
+	bitmap_credits = ntfs_log_bitmap_update_credits(0, 1);
+	if (bitmap_credits < 0)
+		return bitmap_credits;
+	size_credits = ntfs_log_mft_attribute_sizes_credits(vol, false);
+	if (size_credits < 0)
+		return size_credits;
+	value_credits = ntfs_log_nonresident_value_update_credits(vol,
+			max_t(u32, MFT_BITMAP_INIT_MIN_BYTES,
+			      batch_records >> 3), false);
+	if (value_credits < 0)
+		return value_credits;
+	allocation_credits = ntfs_cluster_alloc_log_credits(1);
+	if (allocation_credits < 0)
+		return allocation_credits;
+	mapping_credits = ntfs_attr_update_mapping_pairs_log_credits(vol,
+			vol->mft_record_size, vol->mft_record_size, 0, 0);
+	if (mapping_credits < 0)
+		return mapping_credits;
+	growth_bytes = (u64)vol->mft_record_size * batch_records;
+	mft_clusters = DIV_ROUND_UP_ULL(growth_bytes, vol->cluster_size);
+	mft_clusters = max(mft_clusters, required_clusters);
+	data_allocation_credits = ntfs_cluster_alloc_log_credits(mft_clusters);
+	if (data_allocation_credits < 0)
+		return data_allocation_credits;
+	credits = record_range_credits;
+	if (check_add_overflow(credits, (u64)bitmap_credits, &credits) ||
+	    check_add_overflow(credits, (u64)size_credits * 2, &credits) ||
+	    check_add_overflow(credits, (u64)value_credits, &credits) ||
+	    check_add_overflow(credits, (u64)allocation_credits, &credits) ||
+	    check_add_overflow(credits, (u64)data_allocation_credits,
+			&credits) ||
+	    check_add_overflow(credits, (u64)mapping_credits * 2, &credits) ||
+	    credits > INT_MAX)
+		return -EOVERFLOW;
+	return credits;
+}
+
+int ntfs_mft_record_alloc_credits(struct ntfs_volume *vol)
+{
+	return ntfs_mft_record_alloc_credits_batch(vol, MFT_RECORD_INIT_BATCH);
+}
+
+int ntfs_mft_record_alloc(struct ntfs_volume *vol, const int mode,
+		struct ntfs_inode **ni, struct ntfs_inode *base_ni,
+		struct mft_record **ni_mrec, const s64 mft_data_vcn)
+{
+	return __ntfs_mft_record_alloc(NULL, vol, mode, ni, base_ni, ni_mrec,
+			mft_data_vcn);
+}
+
+int ntfs_mft_base_record_alloc_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_volume *vol, int mode, struct ntfs_inode **ni,
+		struct mft_record **ni_mrec)
+{
+	if (!handle || !ni || !*ni || !mode)
+		return -EINVAL;
+	return __ntfs_mft_record_alloc(handle, vol, mode, ni, NULL, ni_mrec,
+			-1);
+}
+
+/*
+ * Allocate an already initialized extent record in a caller-owned journal
+ * transaction.  The caller must unmap the returned record before commit or
+ * abort.  Abort (including a failed commit) restores and detaches the extent.
+ * Commit leaves it attached to the base inode.  Physical growth of $MFT or
+ * its bitmap stays on this handle. Mapping-pairs tail growth may allocate a
+ * further attribute-list extent before the new record is published.
+ */
+int ntfs_mft_record_alloc_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_volume *vol, struct ntfs_inode **ni,
+		struct ntfs_inode *base_ni, struct mft_record **ni_mrec)
+{
+	int err;
+
+	if (!handle || !vol || !base_ni)
+		return -EINVAL;
+	err = __ntfs_mft_record_alloc(handle, vol, 0, ni, base_ni, ni_mrec,
+			-1);
+	if (err && err != -ENOSPC)
+		ntfs_error(vol->sb,
+			   "Transacted extent MFT record allocation failed for inode %llu (error %d).",
+			   (unsigned long long)base_ni->mft_no, err);
+	return err;
 }
 
 /*
