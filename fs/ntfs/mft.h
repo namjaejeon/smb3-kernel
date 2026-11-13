@@ -34,12 +34,13 @@ void __mark_mft_record_dirty(struct ntfs_inode *ni);
  * vfs inode dirty.  This ensures that any changes to the mft record are
  * written out to disk.
  *
- * NOTE:  Do not do anything if the mft record is already marked dirty.
+ * Always requeue the VFS inode: writeback can clear its dirty flags while the
+ * private MFT record is still dirty and another metadata update is made.
  */
 static inline void mark_mft_record_dirty(struct ntfs_inode *ni)
 {
-	if (!NInoTestSetDirty(ni))
-		__mark_mft_record_dirty(ni);
+	NInoSetDirty(ni);
+	__mark_mft_record_dirty(ni);
 }
 
 int ntfs_mft_bioset_init(void);
