@@ -63,55 +63,49 @@ int ntfs_cluster_free_from_rl_nolock(struct ntfs_volume *vol,
 	return ret;
 }
 
-static s64 max_empty_bit_range(unsigned char *buf, int size)
+static s64 max_empty_bit_range(const unsigned char *buf, int start, int end)
 {
-	int i, j, run = 0;
+	int pos = start, run = 0;
 	int max_range = 0;
 	s64 start_pos = -1;
 
 	ntfs_debug("Entering\n");
 
-	i = 0;
-	while (i < size) {
-		switch (*buf) {
-		case 0:
-			do {
-				buf++;
-				run += 8;
-				i++;
-			} while ((i < size) && !*buf);
-			break;
-		case 255:
+	while (pos < end) {
+		int bits = min_t(int, 8 - (pos & 7), end - pos);
+		unsigned int mask = ((1U << bits) - 1) << (pos & 7);
+		unsigned int used = buf[pos >> 3] & mask;
+
+		if (!used) {
+			run += bits;
+			pos += bits;
+		} else if (used == mask) {
 			if (run > max_range) {
 				max_range = run;
-				start_pos = (s64)i * 8 - run;
+				start_pos = pos - run;
 			}
 			run = 0;
-			do {
-				buf++;
-				i++;
-			} while ((i < size) && (*buf == 255));
-			break;
-		default:
-			for (j = 0; j < 8; j++) {
-				int bit = *buf & (1 << j);
+			pos += bits;
+		} else {
+			int last = pos + bits;
 
-				if (bit) {
+			while (pos < last) {
+				if (buf[pos >> 3] & (1U << (pos & 7))) {
 					if (run > max_range) {
 						max_range = run;
-						start_pos = (s64)i * 8 + (j - run);
+						start_pos = pos - run;
 					}
 					run = 0;
-				} else
+				} else {
 					run++;
+				}
+				pos++;
 			}
-			i++;
-			buf++;
 		}
 	}
 
 	if (run > max_range)
-		start_pos = (s64)i * 8 - run;
+		start_pos = end - run;
 
 	return start_pos;
 }
@@ -196,7 +190,7 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 st
 	struct address_space *mapping;
 	struct folio *folio = NULL;
 	u8 *buf = NULL, *byte;
-	int err = 0, rlpos, rlsize, buf_size, pg_off;
+	int err = 0, rlpos, rlsize, buf_size, pg_off, buf_first;
 	u8 pass, done_zones, search_zone, need_writeback = 0, bit;
 	unsigned int memalloc_flags;
 	u8 has_guess, used_zone_pos;
@@ -335,6 +329,7 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 st
 			buf_size = i_size - last_read_pos;
 		buf_size <<= 3;
 		lcn = bmp_pos & 7;
+		buf_first = lcn;
 		bmp_pos &= ~(s64)7;
 
 		if (vol->lcn_empty_bits_per_page[index] == 0)
@@ -366,10 +361,15 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 st
 						goto done;
 
 					has_guess = 0;
-					break;
+					if (!used_zone_pos)
+						break;
+					/* Other free runs can share this page. */
+					continue;
 				}
 			} else {
-				lcn = max_empty_bit_range(buf, buf_size >> 3);
+				int end = min_t(s64, buf_size, zone_end - bmp_pos);
+
+				lcn = max_empty_bit_range(buf, buf_first, end);
 				if (lcn < 0)
 					break;
 				has_guess = 1;
