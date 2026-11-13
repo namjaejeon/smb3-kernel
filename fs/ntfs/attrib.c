@@ -5642,6 +5642,140 @@ int ntfs_attr_make_base_record_space_initial_transacted(
 	}
 }
 
+static int __ntfs_attr_update_mapping_pairs_log_credits(struct ntfs_volume *vol,
+		u16 old_len, u16 new_len, u64 max_new_extents,
+		u64 max_removed_extents, u32 max_list_bytes)
+{
+	u32 max_extents;
+	int alloc_credits;
+	int attr_credits;
+	int delete_credits;
+	int extent_mapping_credits;
+	int free_credits;
+	int list_credits;
+	int mapping_credits;
+	int per_extent_credits;
+	int remove_credits;
+	int size_credits;
+	int single_credits;
+	int sparse_credits;
+	int sparse_create_credits;
+	int sparse_flag_credits;
+	int credits;
+
+	mapping_credits = ntfs_log_mft_mapping_pairs_credits(vol, old_len,
+			new_len);
+	if (mapping_credits < 0)
+		return mapping_credits;
+	size_credits = ntfs_log_mft_attribute_sizes_credits(vol, true);
+	if (size_credits < 0)
+		return size_credits;
+	if (check_add_overflow(mapping_credits, size_credits, &single_credits))
+		return -EOVERFLOW;
+	/* A mapping update can add/remove the sparse header in the base extent. */
+	sparse_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, 0);
+	if (sparse_credits < 0)
+		return sparse_credits;
+	sparse_create_credits = ntfs_log_mft_attribute_credits(vol,
+			0, vol->mft_record_size);
+	if (sparse_create_credits < 0)
+		return sparse_create_credits;
+	sparse_flag_credits = ntfs_log_mft_attribute_credits(vol,
+			sizeof(__le32), sizeof(__le32));
+	if (sparse_flag_credits < 0)
+		return sparse_flag_credits;
+	if (check_add_overflow(sparse_credits, sparse_create_credits,
+			&sparse_credits) ||
+	    check_add_overflow(sparse_credits, sparse_flag_credits,
+			&sparse_credits) ||
+	    check_add_overflow(single_credits, sparse_credits, &single_credits))
+		return -EOVERFLOW;
+	if (!max_new_extents && !max_removed_extents)
+		return single_credits;
+	attr_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, vol->mft_record_size);
+	if (attr_credits < 0)
+		return attr_credits;
+	if (max_new_extents)
+		list_credits = ntfs_attrlist_nonresident_log_credits(vol);
+	else
+		list_credits = ntfs_attrlist_shrink_log_credits(vol,
+				max_list_bytes);
+	if (list_credits < 0)
+		return list_credits;
+	list_credits = max(list_credits, attr_credits);
+	credits = single_credits;
+	if (max_new_extents) {
+		alloc_credits = ntfs_mft_record_alloc_credits(vol);
+		if (alloc_credits < 0)
+			return alloc_credits;
+		extent_mapping_credits = ntfs_log_mft_mapping_pairs_credits(vol,
+				vol->mft_record_size, vol->mft_record_size);
+		if (extent_mapping_credits < 0)
+			return extent_mapping_credits;
+		/* The 256-KiB attribute-list format bounds published extents. */
+		max_extents = min_t(u64, max_new_extents,
+				(256 * 1024) /
+				ALIGN(sizeof(struct attr_list_entry), 8));
+		if (!max_extents)
+			return -E2BIG;
+		/* Per extent: MFT allocation, create, mapping, list resize. */
+		if (check_add_overflow(alloc_credits, attr_credits,
+				&per_extent_credits) ||
+		    check_add_overflow(per_extent_credits,
+				extent_mapping_credits, &per_extent_credits) ||
+		    check_add_overflow(per_extent_credits, list_credits,
+				&per_extent_credits) ||
+		    check_mul_overflow(max_extents, per_extent_credits,
+				&per_extent_credits) ||
+		    /* The no-list path may create a resident list first. */
+		    check_add_overflow(per_extent_credits, attr_credits,
+				&per_extent_credits) ||
+		    /* The existing last extent may consume another prefix. */
+		    check_add_overflow(per_extent_credits,
+				extent_mapping_credits, &per_extent_credits) ||
+		    check_add_overflow(per_extent_credits, single_credits,
+				&per_extent_credits))
+			return -EOVERFLOW;
+		credits = max(credits, per_extent_credits);
+	}
+	if (max_removed_extents) {
+		delete_credits = ntfs_log_mft_attribute_credits(vol,
+				vol->mft_record_size, 0);
+		if (delete_credits < 0)
+			return delete_credits;
+		free_credits = ntfs_mft_record_free_credits(vol);
+		if (free_credits < 0)
+			return free_credits;
+		max_extents = min_t(u64, max_removed_extents,
+				(256 * 1024) /
+				ALIGN(sizeof(struct attr_list_entry), 8));
+		if (!max_extents)
+			return -E2BIG;
+		/* Per extent: attribute delete, list resize, MFT record free. */
+		if (check_add_overflow(delete_credits, list_credits,
+				&remove_credits) ||
+		    check_add_overflow(remove_credits, free_credits,
+				&remove_credits) ||
+		    check_mul_overflow(max_extents, remove_credits,
+				&remove_credits) ||
+		    check_add_overflow(remove_credits, single_credits,
+				&remove_credits))
+			return -EOVERFLOW;
+		credits = max(credits, remove_credits);
+	}
+	return credits;
+}
+
+int ntfs_attr_update_mapping_pairs_log_credits(struct ntfs_volume *vol,
+		u16 old_len, u16 new_len, u64 max_new_extents,
+		u64 max_removed_extents)
+{
+	return __ntfs_attr_update_mapping_pairs_log_credits(vol, old_len,
+			new_len, max_new_extents, max_removed_extents, 256 * 1024);
+}
+
 static bool ntfs_attr_has_compressed_size(struct ntfs_inode *ni)
 {
 	return NInoCompressed(ni) || NInoSparse(ni);
@@ -5665,9 +5799,1511 @@ static bool ntfs_attr_record_flags_match(struct ntfs_inode *ni,
 		    (NInoCompressed(ni) ? ATTR_IS_COMPRESSED : 0)) ||
 	    (!!(attr->flags & ATTR_IS_SPARSE) != !!NInoSparse(ni)))
 		return false;
-	return !NInoCompressed(ni) ||
+	return !NInoCompressed(ni) || attr->data.non_resident.lowest_vcn ||
 		attr->data.non_resident.compression_unit ==
 			STANDARD_COMPRESSION_UNIT;
+}
+
+/* The mapping-pairs callers hold @ni's runlist lock for writing. */
+static bool ntfs_attr_holds_mft_runlist(struct ntfs_inode *ni)
+{
+	return ni == NTFS_I(ni->vol->mft_ino);
+}
+
+static int ntfs_attr_log_mapping_update(struct ntfs_log_handle *handle,
+					struct ntfs_inode *ni,
+					u64 mft_no, u16 record_off, u16 attr_off,
+					const void *old_pairs, u16 old_len,
+					const void *new_pairs, u16 new_len, u64 *lsn_out)
+{
+	if (ntfs_attr_holds_mft_runlist(ni))
+		return ntfs_log_mft_mapping_pairs_locked(handle, mft_no,
+				record_off, attr_off, old_pairs, old_len,
+				new_pairs, new_len, lsn_out);
+	return ntfs_log_mft_mapping_pairs_update(handle, mft_no, record_off,
+			attr_off, old_pairs, old_len, new_pairs, new_len, lsn_out);
+}
+
+static int ntfs_attr_log_sizes_update(struct ntfs_log_handle *handle,
+				      struct ntfs_inode *ni,
+				      u64 mft_no, u16 record_off,
+				      const struct ntfs_new_attribute_sizes *old_sizes,
+				      const struct ntfs_new_attribute_sizes *new_sizes,
+				      bool has_compressed_size, u64 *lsn_out)
+{
+	if (ntfs_attr_holds_mft_runlist(ni))
+		return ntfs_log_mft_attribute_sizes_locked(handle, mft_no,
+				record_off, old_sizes, new_sizes,
+				has_compressed_size, lsn_out);
+	return ntfs_log_mft_attribute_sizes_update(handle, mft_no, record_off,
+			old_sizes, new_sizes, has_compressed_size, lsn_out);
+}
+
+static int ntfs_attr_update_base_sizes_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
+		struct ntfs_inode *base_ni, __le16 *attr_flags)
+{
+	struct ntfs_new_attribute_sizes old_sizes = { };
+	struct ntfs_new_attribute_sizes new_sizes = { };
+	struct ntfs_attr_search_ctx *ctx;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	u64 operation_lsn;
+	u32 attr_len;
+	u32 used;
+	u16 mapping_off;
+	u16 record_off;
+	ptrdiff_t record_pos;
+	bool has_compressed_size;
+	int err;
+
+	has_compressed_size = ntfs_attr_has_compressed_size(ni);
+
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, ctx);
+	if (err)
+		goto out;
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	if (!attr || !mrec || !attr->non_resident ||
+	    le64_to_cpu(attr->data.non_resident.lowest_vcn) ||
+	    !ntfs_attr_record_flags_match(ni, attr)) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	mapping_off = le16_to_cpu(attr->data.non_resident.mapping_pairs_offset);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || !IS_ALIGNED(mapping_off, 8) ||
+	    mapping_off < offsetof(struct attr_record,
+			data.non_resident.compressed_size) +
+			(has_compressed_size ? sizeof(__le64) : 0) ||
+	    mapping_off > attr_len || attr_len > U16_MAX ||
+	    record_pos > used || attr_len > used - record_pos) {
+		err = -EIO;
+		goto out;
+	}
+	record_off = record_pos;
+	err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+	old_sizes.alloc_size = attr->data.non_resident.allocated_size;
+	old_sizes.valid_size = attr->data.non_resident.initialized_size;
+	old_sizes.data_size = attr->data.non_resident.data_size;
+	new_sizes.alloc_size = cpu_to_le64(ni->allocated_size);
+	new_sizes.valid_size = cpu_to_le64(ntfs_inode_recorded_initialized_size(ni));
+	new_sizes.data_size = cpu_to_le64(ntfs_inode_recorded_data_size(ni));
+	if (has_compressed_size) {
+		old_sizes.total_size = attr->data.non_resident.compressed_size;
+		new_sizes.total_size = cpu_to_le64(ni->itype.compressed.size);
+	}
+	err = ntfs_attr_log_sizes_update(handle, ni, ctx->ntfs_ino->mft_no,
+					 record_off, &old_sizes, &new_sizes, has_compressed_size,
+					 &operation_lsn);
+	if (err)
+		goto out;
+	attr->data.non_resident.allocated_size = new_sizes.alloc_size;
+	attr->data.non_resident.initialized_size = new_sizes.valid_size;
+	attr->data.non_resident.data_size = new_sizes.data_size;
+	if (has_compressed_size)
+		attr->data.non_resident.compressed_size = new_sizes.total_size;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ctx->ntfs_ino);
+	*attr_flags = attr->flags;
+	err = 0;
+out:
+	ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+static int ntfs_attr_new_extent_mapping_capacity(struct ntfs_inode *ni,
+		const struct mft_record *mrec, __le16 attr_flags, s64 lowest_vcn)
+{
+	u32 allocated;
+	u32 fixed;
+	u32 free_bytes;
+	u32 used;
+
+	allocated = le32_to_cpu(mrec->bytes_allocated);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	fixed = ntfs_non_resident_attr_header_size(attr_flags, lowest_vcn) +
+		ALIGN(ni->name_len * sizeof(__le16), 8);
+	if (used > allocated)
+		return -EIO;
+	free_bytes = allocated - used;
+	if (free_bytes <= fixed)
+		return -ENOSPC;
+	free_bytes = round_down(free_bytes - fixed, 8);
+	if (!free_bytes || free_bytes > U16_MAX)
+		return free_bytes ? -E2BIG : -ENOSPC;
+	return free_bytes;
+}
+
+static int ntfs_attr_extent_remove_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_attr_search_ctx *ctx,
+		struct ntfs_inode **empty_ni)
+{
+	struct ntfs_inode *ni;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	u64 operation_lsn;
+	u32 attr_len;
+	u32 attrs_off;
+	u32 used;
+	u16 record_off;
+	ptrdiff_t record_pos;
+	int err;
+
+	if (!handle || !ctx || !ctx->ntfs_ino || !ctx->mrec || !ctx->attr ||
+	    !ctx->al_entry || !empty_ni)
+		return -EINVAL;
+	*empty_ni = NULL;
+	ni = ctx->ntfs_ino;
+	mrec = ctx->mrec;
+	attr = ctx->attr;
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	attrs_off = le16_to_cpu(mrec->attrs_offset);
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || attr_len > U16_MAX ||
+	    record_pos > used || attr_len > used - record_pos ||
+	    attrs_off > used - attr_len)
+		return -EIO;
+	record_off = record_pos;
+	err = ntfs_attr_mft_register_home_undo(handle, ni, mrec);
+	if (err)
+		return err;
+	err = ntfs_log_mft_attribute_delete(handle, ni->mft_no, record_off,
+			attr, attr_len, &operation_lsn);
+	if (err)
+		return err;
+	err = ntfs_attr_record_resize(mrec, attr, 0);
+	if (err)
+		return err;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ni);
+	err = ntfs_attrlist_entry_rm_transacted(handle, ctx);
+	if (err)
+		return err;
+	used = le32_to_cpu(mrec->bytes_in_use);
+	attrs_off = le16_to_cpu(mrec->attrs_offset);
+	if (ni->nr_extents == -1 && attrs_off <= used &&
+	    used - attrs_off == 8)
+		*empty_ni = ni;
+	return 0;
+}
+
+/* Leave the surviving tail mapped for the common resize/split path. */
+static int ntfs_attr_remove_truncated_extents_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
+		struct ntfs_inode *base_ni, s64 end_vcn,
+		struct ntfs_attr_search_ctx **last_ctx)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_inode *empty_ni;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	s64 highest_vcn;
+	s64 lowest_vcn;
+	int err;
+
+	*last_ctx = NULL;
+	for (;;) {
+		ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+		if (IS_ERR(ctx))
+			return PTR_ERR(ctx);
+		err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+				CASE_SENSITIVE, S64_MAX, NULL, 0, ctx);
+		if (err)
+			goto out;
+		attr = ctx->attr;
+		mrec = ctx->mrec;
+		if (!attr || !mrec || !attr->non_resident ||
+		    !ntfs_attr_record_flags_match(ni, attr)) {
+			err = -EIO;
+			goto out;
+		}
+		lowest_vcn = le64_to_cpu(attr->data.non_resident.lowest_vcn);
+		highest_vcn = le64_to_cpu(attr->data.non_resident.highest_vcn);
+		if (lowest_vcn < 0 || highest_vcn < lowest_vcn - 1 ||
+		    highest_vcn == S64_MAX) {
+			err = -EIO;
+			goto out;
+		}
+		if (lowest_vcn < end_vcn || !lowest_vcn) {
+			*last_ctx = ctx;
+			return 0;
+		}
+		err = ntfs_attr_extent_remove_transacted(handle, ctx, &empty_ni);
+		ntfs_attr_put_search_ctx(ctx);
+		ctx = NULL;
+		if (err)
+			return err;
+		if (empty_ni) {
+			err = ntfs_mft_record_free_transacted(handle, empty_ni);
+			if (err)
+				return err;
+		}
+	}
+out:
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+/*
+ * Create extents for runs [@next_vcn, @last_vcn] (or to the end of the runlist
+ * when @last_vcn is -1) and publish them in the attribute list.
+ */
+static int ntfs_attr_publish_mapping_extents_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
+		struct ntfs_inode *base_ni, s64 next_vcn,
+		struct runlist_element *next_rl, s64 last_vcn,
+		__le16 attr_flags)
+{
+	struct ntfs_inode *ext_ni = NULL;
+	struct mft_record *ext_mrec = NULL;
+	struct attr_record *attr;
+	u8 *new_pairs = NULL;
+	u8 *old_pairs = NULL;
+	u64 operation_lsn;
+	u32 attr_len;
+	u16 mapping_len;
+	u16 mapping_off;
+	s64 lowest_vcn;
+	bool finished;
+	int mapping_size;
+	int offset;
+	const char *stage = "input validation";
+	int err;
+
+	if (!next_rl || !next_rl->length || next_vcn < 0 ||
+	    (last_vcn != -1 && last_vcn < next_vcn)) {
+		err = -EIO;
+		goto out;
+	}
+	for (;;) {
+		stage = "MFT extent allocation";
+		err = ntfs_mft_record_alloc_transacted(handle, ni->vol, &ext_ni,
+				base_ni, &ext_mrec);
+		if (err)
+			goto out;
+		stage = "extent mapping capacity";
+		lowest_vcn = next_vcn;
+		mapping_size = ntfs_attr_new_extent_mapping_capacity(ni,
+				ext_mrec, attr_flags, lowest_vcn);
+		if (mapping_size < 0) {
+			err = mapping_size;
+			goto out;
+		}
+		stage = "mapping-pair sizing";
+		err = ntfs_get_size_for_mapping_pairs(ni->vol, next_rl,
+				lowest_vcn, last_vcn, mapping_size);
+		if (err <= 0)
+			goto out;
+		mapping_size = min(mapping_size, err);
+		stage = "extent attribute creation";
+		offset = ntfs_non_resident_attr_record_add_transacted(handle,
+				ext_ni, ni->type, ni->name, ni->name_len, lowest_vcn,
+				mapping_size, attr_flags);
+		if (offset < 0) {
+			err = offset;
+			goto out;
+		}
+		attr = (struct attr_record *)((u8 *)ext_mrec + offset);
+		attr_len = le32_to_cpu(attr->length);
+		mapping_off = le16_to_cpu(
+				attr->data.non_resident.mapping_pairs_offset);
+		stage = "extent attribute validation";
+		if (mapping_off >= attr_len || attr_len > U16_MAX ||
+		    mapping_off < ntfs_non_resident_attr_header_size(attr->flags,
+				lowest_vcn) ||
+		    !IS_ALIGNED(mapping_off, 8)) {
+			err = -EIO;
+			goto out;
+		}
+		mapping_len = attr_len - mapping_off;
+		stage = "mapping-pair buffer allocation";
+		old_pairs = kmemdup((u8 *)attr + mapping_off, mapping_len,
+				GFP_NOFS);
+		new_pairs = kzalloc(mapping_len, GFP_NOFS);
+		if (!old_pairs || !new_pairs) {
+			err = -ENOMEM;
+			goto out;
+		}
+		stage = "mapping-pair encoding";
+		err = ntfs_mapping_pairs_build(ni->vol, new_pairs, mapping_len,
+				next_rl, lowest_vcn, last_vcn, &next_vcn,
+				&next_rl, NULL);
+		if (err && err != -ENOSPC)
+			goto out;
+		finished = !err;
+		if (next_vcn <= lowest_vcn || !next_rl ||
+		    (!finished && !next_rl->length) ||
+		    (finished && last_vcn != -1 && next_vcn != last_vcn + 1)) {
+			err = -EIO;
+			goto out;
+		}
+		stage = "mapping-pair journal record";
+		err = ntfs_attr_log_mapping_update(handle, ni, ext_ni->mft_no,
+				offset, mapping_off, old_pairs,
+				mapping_len, new_pairs, mapping_len,
+				&operation_lsn);
+		if (err)
+			goto out;
+		memcpy((u8 *)attr + mapping_off, new_pairs, mapping_len);
+		attr->data.non_resident.highest_vcn =
+				cpu_to_le64(next_vcn - 1);
+		ext_mrec->lsn = cpu_to_le64(operation_lsn);
+		mark_mft_record_dirty(ext_ni);
+		stage = "attribute-list entry update";
+		err = ntfs_attrlist_entry_add_transacted(handle, ext_ni, attr);
+		if (err)
+			goto out;
+		unmap_mft_record(ext_ni);
+		ext_ni = NULL;
+		ext_mrec = NULL;
+		kfree(old_pairs);
+		old_pairs = NULL;
+		kfree(new_pairs);
+		new_pairs = NULL;
+		if (finished)
+			return 0;
+	}
+out:
+	if (err && err != -ENOSPC)
+		ntfs_error(ni->vol->sb,
+			   "Failed to publish mapping extent for inode %llu attr 0x%x at %s (error %d).",
+			   (unsigned long long)base_ni->mft_no,
+			   le32_to_cpu(ni->type), stage, err);
+	if (ext_ni)
+		unmap_mft_record(ext_ni);
+	kfree(old_pairs);
+	kfree(new_pairs);
+	return err;
+}
+
+static int ntfs_attr_update_mapping_pairs_extent_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_inode *base_ni;
+	struct runlist_element *next_rl = NULL;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	u8 *new_pairs = NULL;
+	u8 *old_pairs = NULL;
+	u64 operation_lsn;
+	u32 allocated;
+	u32 attr_len;
+	u32 entry_len;
+	u32 free_bytes;
+	u32 max_attr_len;
+	u32 new_attr_len;
+	u32 used;
+	__le16 attr_flags;
+	u16 mapping_len;
+	u16 mapping_off;
+	u16 old_mapping_len;
+	u16 record_off;
+	s64 end_vcn;
+	s64 highest_vcn;
+	s64 lowest_vcn;
+	s64 next_vcn;
+	s64 old_next_vcn;
+	ptrdiff_t record_pos;
+	bool finished;
+	int required_mapping_size;
+	const char *stage = "runlist validation";
+	int err;
+
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni ||
+	    (NInoEncrypted(ni) && !ntfs_attr_deleted_encrypted(ni)) ||
+	    (NInoCompressed(ni) && NInoSparse(ni)))
+		return -EOPNOTSUPP;
+	if (!ni->runlist.rl)
+		return -EINVAL;
+	next_rl = ntfs_rl_end(&ni->runlist);
+	end_vcn = next_rl->vcn;
+	if (end_vcn < 0)
+		return -EOPNOTSUPP;
+
+	if (!NInoAttrList(base_ni)) {
+		if (base_ni->nr_extents)
+			return -EOPNOTSUPP;
+		stage = "initial attribute-list creation";
+		err = ntfs_inode_add_attrlist_transacted(handle, base_ni);
+		if (err)
+			return err;
+	}
+	/*
+	 * Only rewrite the last extent.  If its new mapping pairs no longer fit,
+	 * the remaining runs (including any previously covered tail) can start
+	 * in a new extent at the returned run boundary.
+	 */
+	stage = "last extent lookup/truncation";
+	err = ntfs_attr_remove_truncated_extents_transacted(handle, ni,
+			base_ni, end_vcn, &ctx);
+	if (err)
+		goto out;
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	stage = "last extent validation";
+	if (!attr || !mrec || !attr->non_resident ||
+	    !ntfs_attr_record_flags_match(ni, attr)) {
+		err = -EIO;
+		goto out;
+	}
+	lowest_vcn = le64_to_cpu(attr->data.non_resident.lowest_vcn);
+	highest_vcn = le64_to_cpu(attr->data.non_resident.highest_vcn);
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	mapping_off = le16_to_cpu(attr->data.non_resident.mapping_pairs_offset);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	allocated = le32_to_cpu(mrec->bytes_allocated);
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || !IS_ALIGNED(mapping_off, 8) ||
+	    mapping_off < ntfs_non_resident_attr_header_size(attr->flags,
+				lowest_vcn) ||
+	    mapping_off >= attr_len || attr_len > U16_MAX || used > allocated ||
+	    record_pos > used || attr_len > used - record_pos ||
+	    lowest_vcn < 0 || lowest_vcn > end_vcn ||
+	    highest_vcn < lowest_vcn - 1 ||
+	    highest_vcn == S64_MAX) {
+		err = -EIO;
+		goto out;
+	}
+	record_off = record_pos;
+	old_mapping_len = attr_len - mapping_off;
+	old_next_vcn = highest_vcn + 1;
+	if (ni->type == AT_ATTRIBUTE_LIST) {
+		stage = "attribute-list mapping capacity";
+		required_mapping_size = ntfs_get_size_for_mapping_pairs(ni->vol,
+				ntfs_rl_seek(&ni->runlist, lowest_vcn),
+				lowest_vcn, -1, -1);
+		if (required_mapping_size <= 0 ||
+		    check_add_overflow((u32)mapping_off,
+				(u32)required_mapping_size, &max_attr_len)) {
+			err = required_mapping_size < 0 ?
+				required_mapping_size : -EIO;
+			goto out;
+		}
+		max_attr_len = ALIGN(max_attr_len, 8);
+		if (max_attr_len > attr_len + allocated - used) {
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+	} else if (ctx->ntfs_ino == base_ni) {
+		max_attr_len = attr_len;
+	} else {
+		max_attr_len = attr_len + allocated - used;
+	}
+	if (max_attr_len > U16_MAX || max_attr_len <= mapping_off) {
+		err = -E2BIG;
+		goto out;
+	}
+	mapping_len = max_attr_len - mapping_off;
+	new_attr_len = max_attr_len;
+	stage = "mapping-pair buffer allocation";
+	old_pairs = kmemdup((u8 *)attr + mapping_off, old_mapping_len,
+			GFP_NOFS);
+	new_pairs = kzalloc(mapping_len, GFP_NOFS);
+	if (!old_pairs || !new_pairs) {
+		err = -ENOMEM;
+		goto out;
+	}
+	next_vcn = lowest_vcn;
+	stage = "mapping-pair encoding";
+	err = ntfs_mapping_pairs_build(ni->vol, new_pairs, mapping_len,
+			ntfs_rl_seek(&ni->runlist, lowest_vcn), lowest_vcn,
+			-1, &next_vcn, &next_rl, NULL);
+	/* An empty base extent may need a few more bytes for its first run. */
+	if (err == -ENOSPC && next_vcn == lowest_vcn && next_rl &&
+	    highest_vcn == lowest_vcn - 1 && next_rl->length &&
+	    next_rl[1].vcn > lowest_vcn) {
+		required_mapping_size = ntfs_get_size_for_mapping_pairs(
+				ni->vol, next_rl, lowest_vcn,
+				next_rl[1].vcn - 1, -1);
+		if (required_mapping_size <= 0 ||
+		    check_add_overflow((u32)mapping_off,
+				(u32)required_mapping_size, &new_attr_len)) {
+			err = required_mapping_size < 0 ?
+				required_mapping_size : -EIO;
+			goto out;
+		}
+		new_attr_len = ALIGN(new_attr_len, 8);
+		free_bytes = allocated - used;
+		entry_len = next_rl[1].length ?
+			ALIGN(sizeof(struct attr_list_entry) +
+				ni->name_len * sizeof(__le16), 8) : 0;
+		if (new_attr_len > U16_MAX || entry_len > free_bytes ||
+		    new_attr_len > attr_len + free_bytes - entry_len) {
+			err = -EOPNOTSUPP;
+			goto out;
+		}
+		mapping_len = new_attr_len - mapping_off;
+		kfree(new_pairs);
+		new_pairs = kzalloc(mapping_len, GFP_NOFS);
+		if (!new_pairs) {
+			err = -ENOMEM;
+			goto out;
+		}
+		next_vcn = lowest_vcn;
+		err = ntfs_mapping_pairs_build(ni->vol, new_pairs,
+				mapping_len,
+				ntfs_rl_seek(&ni->runlist, lowest_vcn),
+				lowest_vcn, -1, &next_vcn, &next_rl, NULL);
+	}
+	if (err && err != -ENOSPC)
+		goto out;
+	if (err == -ENOSPC && ni->type == AT_ATTRIBUTE_LIST) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	finished = !err;
+	if (!next_rl || (finished && next_vcn != end_vcn) ||
+	    (!finished && !next_rl->length)) {
+		err = -EIO;
+		goto out;
+	}
+	if (!finished && next_vcn <= lowest_vcn) {
+		ntfs_error(ni->vol->sb,
+			   "Last mapping extent cannot fit its first run (inode %llu, attr 0x%x, start %lld, old end %lld, stream end %lld).",
+			   (unsigned long long)base_ni->mft_no,
+			   le32_to_cpu(ni->type), lowest_vcn, old_next_vcn,
+			   end_vcn);
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	if (next_vcn != old_next_vcn ||
+	    mapping_len != old_mapping_len ||
+	    memcmp(old_pairs, new_pairs, mapping_len)) {
+		stage = "mapping-pair home undo registration";
+		err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino,
+				mrec);
+		if (err)
+			goto out;
+		stage = "mapping-pair journal record";
+		err = ntfs_attr_log_mapping_update(handle, ni,
+						   ctx->ntfs_ino->mft_no, record_off, mapping_off,
+						   old_pairs, old_mapping_len, new_pairs,
+						   mapping_len, &operation_lsn);
+		if (err)
+			goto out;
+		stage = "mapping-pair record resize";
+		err = ntfs_attr_record_resize(mrec, attr, new_attr_len);
+		if (err)
+			goto out;
+		memcpy((u8 *)attr + mapping_off, new_pairs, mapping_len);
+		attr->data.non_resident.highest_vcn =
+				cpu_to_le64(next_vcn - 1);
+		mrec->lsn = cpu_to_le64(operation_lsn);
+		mark_mft_record_dirty(ctx->ntfs_ino);
+		kfree(old_pairs);
+		old_pairs = NULL;
+		kfree(new_pairs);
+		new_pairs = NULL;
+	} else {
+		kfree(old_pairs);
+		old_pairs = NULL;
+		kfree(new_pairs);
+		new_pairs = NULL;
+	}
+	ntfs_attr_put_search_ctx(ctx);
+	ctx = NULL;
+	if (next_vcn < 0 || next_vcn > end_vcn) {
+		stage = "mapping extent boundary";
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	stage = "base inode size update";
+	err = ntfs_attr_update_base_sizes_transacted(handle, ni, base_ni,
+			&attr_flags);
+	if (err)
+		goto out;
+	if (finished)
+		return 0;
+
+	stage = "split extent publication";
+	err = ntfs_attr_publish_mapping_extents_transacted(handle, ni, base_ni,
+			next_vcn, next_rl, -1, attr_flags);
+	goto out;
+out:
+	if (err && err != -ENOSPC)
+		ntfs_error(ni->vol->sb,
+			   "Failed to update mapping extent for inode %llu attr 0x%x at %s (error %d).",
+			   (unsigned long long)base_ni->mft_no,
+			   le32_to_cpu(ni->type), stage, err);
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	kfree(old_pairs);
+	kfree(new_pairs);
+	return err;
+}
+
+/*
+ * Rewrite the non-tail extents whose VCN range touches
+ * [@range_start, @range_end). A runlist change limited to that range only
+ * merges or splits runs at its edges, so extents ending before
+ * @range_start - 1 or starting after @range_end encode to the same mapping
+ * pairs and are skipped.
+ */
+static int ntfs_attr_update_non_tail_mapping_pairs_range_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
+		s64 range_start, s64 range_end)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct ntfs_inode *base_ni;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	struct runlist_element *end_rl;
+	struct runlist_element *stop_rl;
+	u8 *old_pairs = NULL;
+	u8 *new_pairs = NULL;
+	u64 last_mft_no;
+	u64 operation_lsn;
+	u32 attr_len;
+	u32 new_attr_len;
+	u32 used;
+	u32 allocated;
+	u32 free_bytes;
+	u16 last_record_off;
+	u16 last_instance;
+	u16 record_off;
+	u16 mapping_off;
+	u16 mapping_len;
+	u16 old_mapping_len;
+	u16 name_off;
+	s64 end_vcn;
+	s64 lowest_vcn;
+	s64 highest_vcn;
+	s64 stop_vcn;
+	ptrdiff_t record_pos;
+	__le16 attr_flags;
+	bool split;
+	int mapping_size;
+	const char *stage = "runlist validation";
+	int err;
+
+	if (!handle || !ni || !ni->runlist.rl)
+		return -EINVAL;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return -EINVAL;
+	if (!NInoAttrList(base_ni))
+		return 0;
+
+	end_rl = ntfs_rl_end(&ni->runlist);
+	end_vcn = end_rl->vcn;
+	if (end_vcn < 0) {
+		stage = "runlist end";
+		err = -EIO;
+		goto out;
+	}
+
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	stage = "last extent lookup";
+	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+			CASE_SENSITIVE, S64_MAX, NULL, 0, ctx);
+	if (err)
+		goto out;
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	stage = "last extent validation";
+	if (!attr || !mrec || !ctx->ntfs_ino || !attr->non_resident ||
+	    !ntfs_attr_record_flags_match(ni, attr)) {
+		err = -EIO;
+		goto out;
+	}
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	allocated = le32_to_cpu(mrec->bytes_allocated);
+	lowest_vcn = le64_to_cpu(attr->data.non_resident.lowest_vcn);
+	highest_vcn = le64_to_cpu(attr->data.non_resident.highest_vcn);
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || used > allocated ||
+	    record_pos > used || attr_len > used - record_pos ||
+	    attr_len > U16_MAX || lowest_vcn < 0 ||
+	    highest_vcn < lowest_vcn - 1 || highest_vcn == S64_MAX) {
+		err = -EIO;
+		goto out;
+	}
+	last_mft_no = ctx->ntfs_ino->mft_no;
+	last_record_off = record_pos;
+	last_instance = attr->instance;
+	ntfs_attr_put_search_ctx(ctx);
+	ctx = NULL;
+
+restart:
+	stage = "non-tail extent scan";
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	while (!(err = ntfs_attrs_walk(ctx))) {
+		stage = "non-tail attribute scan";
+		attr = ctx->attr;
+		if (!attr->non_resident ||
+		    attr->type != ni->type ||
+		    !ntfs_attr_record_flags_match(ni, attr) ||
+		    attr->name_length != ni->name_len)
+			continue;
+
+		attr_len = le32_to_cpu(attr->length);
+		name_off = le16_to_cpu(attr->name_offset);
+		if (attr->name_length &&
+		    (name_off > attr_len ||
+		     attr->name_length * sizeof(__le16) > attr_len - name_off)) {
+			err = -EIO;
+			break;
+		}
+		if (attr->name_length &&
+		    !ntfs_are_names_equal((__le16 *)((u8 *)attr + name_off),
+			    attr->name_length, ni->name, ni->name_len,
+			    CASE_SENSITIVE, ni->vol->upcase,
+			    ni->vol->upcase_len))
+			continue;
+
+		stage = "non-tail extent validation";
+		mrec = ctx->mrec;
+		record_pos = (u8 *)attr - (u8 *)mrec;
+		if (record_pos < 0 || record_pos > U16_MAX ||
+		    !IS_ALIGNED(record_pos, 8)) {
+			err = -EIO;
+			break;
+		}
+		if (ctx->ntfs_ino->mft_no == last_mft_no &&
+		    record_pos == last_record_off &&
+		    attr->instance == last_instance)
+			continue;
+
+		lowest_vcn = le64_to_cpu(attr->data.non_resident.lowest_vcn);
+		highest_vcn = le64_to_cpu(attr->data.non_resident.highest_vcn);
+		if (lowest_vcn < 0 || highest_vcn < lowest_vcn - 1 ||
+		    highest_vcn == S64_MAX) {
+			err = -EIO;
+			break;
+		}
+		if (lowest_vcn >= end_vcn ||
+		    highest_vcn == lowest_vcn - 1)
+			continue;
+		/* The tail updater handles the extent overlapping the new end. */
+		if (highest_vcn + 1 >= end_vcn)
+			continue;
+		if (highest_vcn + 1 < range_start || lowest_vcn > range_end)
+			continue;
+
+		used = le32_to_cpu(mrec->bytes_in_use);
+		allocated = le32_to_cpu(mrec->bytes_allocated);
+		mapping_off =
+			le16_to_cpu(attr->data.non_resident.mapping_pairs_offset);
+		if (used > allocated || attr_len > U16_MAX ||
+		    record_pos > used || attr_len > used - record_pos ||
+		    !IS_ALIGNED(mapping_off, 8) ||
+		    mapping_off < ntfs_non_resident_attr_header_size(attr->flags,
+				lowest_vcn) ||
+		    mapping_off >= attr_len) {
+			err = -EIO;
+			break;
+		}
+		stage = "non-tail mapping-pair sizing";
+		old_mapping_len = attr_len - mapping_off;
+		mapping_size = ntfs_get_size_for_mapping_pairs(ni->vol,
+				ntfs_rl_seek(&ni->runlist, lowest_vcn),
+				lowest_vcn, highest_vcn, -1);
+		if (mapping_size <= 0) {
+			err = mapping_size ? mapping_size : -EIO;
+			break;
+		}
+		stage = "non-tail extent sizing";
+		new_attr_len = attr_len;
+		split = false;
+		if (mapping_size > old_mapping_len) {
+			if (check_add_overflow((u32)mapping_off,
+					(u32)mapping_size, &new_attr_len)) {
+				err = -EOVERFLOW;
+				break;
+			}
+			new_attr_len = ALIGN(new_attr_len, 8);
+			free_bytes = allocated - used;
+			if (new_attr_len > U16_MAX ||
+			    new_attr_len - attr_len > free_bytes) {
+				/*
+				 * Keep what fits here and move the remaining
+				 * runs of this extent into new extent records.
+				 * The base record keeps its size so the
+				 * attribute list can still grow.
+				 */
+				split = true;
+				new_attr_len = attr_len;
+				if (ctx->ntfs_ino != base_ni)
+					new_attr_len = round_down(min_t(u32,
+						attr_len + free_bytes,
+						U16_MAX), 8);
+				if (new_attr_len <= mapping_off) {
+					err = -EOPNOTSUPP;
+					break;
+				}
+			}
+		}
+		mapping_len = new_attr_len - mapping_off;
+		stage = "non-tail mapping-pair buffer allocation";
+		old_pairs = kmemdup((u8 *)attr + mapping_off, old_mapping_len,
+				GFP_NOFS);
+		new_pairs = kzalloc(mapping_len, GFP_NOFS);
+		if (!old_pairs || !new_pairs) {
+			err = -ENOMEM;
+			break;
+		}
+		stop_vcn = highest_vcn + 1;
+		stop_rl = NULL;
+		stage = "non-tail mapping-pair encoding";
+		/*
+		 * Converting a DELALLOC run grows its mapping pair. Packing
+		 * this extent full again can split off a tiny suffix on each
+		 * subsequent conversion. Split it roughly in half while more
+		 * conversions are pending. Leave the attribute size unchanged
+		 * and allow room for at least one maximum pair and the end byte.
+		 */
+		if (split && ni->i_dealloc_clusters &&
+		    mapping_len / 2 > 1 + 2 * sizeof(s64))
+			mapping_size = mapping_len / 2;
+		else
+			mapping_size = mapping_len;
+		err = ntfs_mapping_pairs_build(ni->vol, (s8 *)new_pairs,
+				mapping_size,
+				ntfs_rl_seek(&ni->runlist, lowest_vcn),
+				lowest_vcn, highest_vcn, &stop_vcn, &stop_rl,
+				NULL);
+		if (err == -ENOSPC && split) {
+			if (stop_vcn <= lowest_vcn || stop_vcn > highest_vcn ||
+			    !stop_rl || !stop_rl->length) {
+				ntfs_error(ni->vol->sb,
+					   "Cannot split mapping extent (inode %llu, attr 0x%x, vcn %lld-%lld, stop %lld).",
+					   (unsigned long long)base_ni->mft_no,
+					   le32_to_cpu(ni->type), lowest_vcn,
+					   highest_vcn, stop_vcn);
+				err = -EOPNOTSUPP;
+				break;
+			}
+			err = 0;
+		} else if (err) {
+			break;
+		} else {
+			split = false;
+		}
+		if (mapping_len != old_mapping_len ||
+		    memcmp(old_pairs, new_pairs, old_mapping_len)) {
+			record_off = record_pos;
+			stage = "non-tail MFT undo registration";
+			err = ntfs_attr_mft_register_home_undo(handle,
+					ctx->ntfs_ino, mrec);
+			if (err)
+				break;
+			stage = "non-tail mapping-pair journal record";
+			err = ntfs_attr_log_mapping_update(handle, ni,
+					ctx->ntfs_ino->mft_no, record_off,
+					mapping_off, old_pairs, old_mapping_len,
+					new_pairs, mapping_len, &operation_lsn);
+			if (err)
+				break;
+			stage = "non-tail mapping-pair record resize";
+			err = ntfs_attr_record_resize(mrec, attr, new_attr_len);
+			if (err)
+				break;
+			memcpy((u8 *)attr + mapping_off, new_pairs, mapping_len);
+			if (split)
+				attr->data.non_resident.highest_vcn =
+						cpu_to_le64(stop_vcn - 1);
+			mrec->lsn = cpu_to_le64(operation_lsn);
+			mark_mft_record_dirty(ctx->ntfs_ino);
+		}
+		kfree(old_pairs);
+		old_pairs = NULL;
+		kfree(new_pairs);
+		new_pairs = NULL;
+		if (split) {
+			attr_flags = attr->flags;
+			ntfs_attr_put_search_ctx(ctx);
+			ctx = NULL;
+			stage = "non-tail split extent publication";
+			err = ntfs_attr_publish_mapping_extents_transacted(
+					handle, ni, base_ni, stop_vcn, stop_rl,
+					highest_vcn, attr_flags);
+			if (err)
+				goto out;
+			/* The attribute list changed. Rescan the extents. */
+			goto restart;
+		}
+	}
+	if (err == -ENOENT)
+		err = 0;
+out:
+	if (err)
+		ntfs_error(ni->vol->sb,
+			   "Failed to update non-tail mapping pairs for inode %llu attr 0x%x at %s (error %d).",
+			   (unsigned long long)base_ni->mft_no,
+			   le32_to_cpu(ni->type), stage, err);
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	kfree(old_pairs);
+	kfree(new_pairs);
+	return err;
+}
+
+int ntfs_attr_update_non_tail_mapping_pairs_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
+{
+	return ntfs_attr_update_non_tail_mapping_pairs_range_transacted(handle,
+			ni, 0, S64_MAX);
+}
+
+static int ntfs_attr_sync_sparse_flag_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni, bool sparse)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct standard_information *si;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	const u32 flag_end = offsetof(struct standard_information, file_attributes) +
+			sizeof(si->file_attributes);
+	ptrdiff_t record_pos;
+	u64 operation_lsn;
+	u32 attr_len;
+	u32 used;
+	u16 value_off;
+	u16 flag_off;
+	__le32 old_flags;
+	__le32 new_flags;
+	int err;
+
+	if (NInoAttr(ni) || ni->name != AT_UNNAMED)
+		return 0;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	err = ntfs_attr_lookup(AT_STANDARD_INFORMATION, NULL, 0,
+			CASE_SENSITIVE, 0, NULL, 0, ctx);
+	if (err)
+		goto out;
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	if (attr->non_resident || record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || record_pos > used ||
+	    attr_len > used - record_pos || value_off > attr_len ||
+	    le32_to_cpu(attr->data.resident.value_length) < flag_end ||
+	    flag_end > attr_len - value_off ||
+	    value_off > U16_MAX - flag_end) {
+		err = -EIO;
+		goto out;
+	}
+	flag_off = value_off +
+			offsetof(struct standard_information, file_attributes);
+	si = (struct standard_information *)((u8 *)attr + value_off);
+	old_flags = si->file_attributes;
+	new_flags = sparse ? old_flags | FILE_ATTR_SPARSE_FILE :
+			old_flags & ~FILE_ATTR_SPARSE_FILE;
+	if (old_flags == new_flags) {
+		err = 0;
+		goto out;
+	}
+	err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+	err = ntfs_log_mft_resident_update(handle, ctx->ntfs_ino->mft_no,
+			record_pos, flag_off, &old_flags, sizeof(old_flags),
+			&new_flags, sizeof(new_flags), &operation_lsn);
+	if (err)
+		goto out;
+	si->file_attributes = new_flags;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ctx->ntfs_ino);
+out:
+	ntfs_attr_put_search_ctx(ctx);
+	return err;
+}
+
+/* Caller holds the stream runlist and base MFT locks. */
+static int ntfs_attr_update_sparse_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni)
+{
+	struct runlist_element *end_rl;
+	struct runlist_element *stop_rl;
+	struct ntfs_inode *base_ni;
+	struct ntfs_inode *target_ni;
+	struct ntfs_attr_search_ctx *ctx;
+	struct attr_record *attr;
+	struct attr_record *new_attr = NULL;
+	struct mft_record *mrec;
+	struct mft_record *target_mrec;
+	u64 operation_lsn;
+	s64 physical_size;
+	s64 lowest_vcn;
+	s64 end_vcn;
+	s64 stop_vcn;
+	ptrdiff_t record_pos;
+	u32 attr_len;
+	u32 new_len;
+	u32 old_header;
+	u32 new_header;
+	u32 used;
+	u32 allocated;
+	u16 name_off;
+	u16 mapping_off;
+	u16 new_mapping_off;
+	__le16 split_flags;
+	bool old_sparse;
+	bool repack;
+	bool split;
+	int sparse;
+	int err;
+
+	if (ni->type != AT_DATA || NInoCompressed(ni) || NInoEncrypted(ni))
+		return 0;
+	sparse = ntfs_rl_sparse(ni->runlist.rl);
+	if (sparse < 0)
+		return sparse;
+	physical_size = ntfs_rl_get_compressed_size(ni->vol, ni->runlist.rl);
+	if (physical_size < 0)
+		return physical_size;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return -EINVAL;
+	if (!!sparse == !!NInoSparse(ni))
+		goto update_size;
+	err = ntfs_attr_allocation_register_home_undo(handle, ni);
+	if (err)
+		return err;
+restart:
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	while (!(err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, ctx))) {
+		attr = ctx->attr;
+		mrec = ctx->mrec;
+		if (!attr || !mrec || !attr->non_resident ||
+		    (attr->flags & (ATTR_IS_COMPRESSED | ATTR_IS_ENCRYPTED))) {
+			err = -EIO;
+			goto out;
+		}
+		old_sparse = !!(attr->flags & ATTR_IS_SPARSE);
+		if (old_sparse == !!sparse)
+			continue;
+		record_pos = (u8 *)attr - (u8 *)mrec;
+		attr_len = le32_to_cpu(attr->length);
+		used = le32_to_cpu(mrec->bytes_in_use);
+		allocated = le32_to_cpu(mrec->bytes_allocated);
+		mapping_off = le16_to_cpu(attr->data.non_resident.mapping_pairs_offset);
+		name_off = le16_to_cpu(attr->name_offset);
+		old_header = offsetof(struct attr_record,
+				data.non_resident.compressed_size) +
+				(old_sparse ? sizeof(__le64) : 0);
+		new_header = offsetof(struct attr_record,
+				data.non_resident.compressed_size) +
+				(sparse ? sizeof(__le64) : 0);
+		if (record_pos < 0 || record_pos > U16_MAX ||
+		    !IS_ALIGNED(record_pos, 8) || !IS_ALIGNED(attr_len, 8) ||
+		    attr_len > U16_MAX || used > allocated || record_pos > used ||
+		    attr_len > used - record_pos || mapping_off < old_header ||
+		    mapping_off >= attr_len ||
+		    (attr->name_length && (name_off < old_header ||
+		     name_off > mapping_off ||
+		     attr->name_length * sizeof(__le16) > mapping_off - name_off))) {
+			err = -EIO;
+			goto out;
+		}
+		new_len = attr_len - old_header + new_header;
+		if (new_len > U16_MAX) {
+			err = -E2BIG;
+			goto out;
+		}
+		repack = false;
+		split = false;
+		stop_rl = NULL;
+		new_mapping_off = mapping_off - old_header + new_header;
+		if (new_len > attr_len + allocated - used) {
+			if (!NInoAttrList(base_ni)) {
+				ntfs_attr_put_search_ctx(ctx);
+				err = ntfs_inode_add_attrlist_transacted(handle, base_ni);
+				if (err)
+					return err;
+				goto restart;
+			}
+			/* A full extent cannot gain space by moving unchanged. */
+			if (new_mapping_off >= attr_len)
+				goto relocate;
+			repack = true;
+			new_len = attr_len;
+		}
+		new_attr = kzalloc(new_len, GFP_NOFS);
+		if (!new_attr) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(new_attr, attr, offsetof(struct attr_record,
+				data.non_resident.compressed_size));
+		memcpy((u8 *)new_attr + new_header, (u8 *)attr + old_header,
+				repack ? mapping_off - old_header :
+					attr_len - old_header);
+		new_attr->length = cpu_to_le32(new_len);
+		new_attr->flags = sparse ? attr->flags | ATTR_IS_SPARSE :
+				attr->flags & ~ATTR_IS_SPARSE;
+		new_attr->data.non_resident.compression_unit = 0;
+		if (name_off)
+			new_attr->name_offset = cpu_to_le16(name_off - old_header +
+					new_header);
+		new_attr->data.non_resident.mapping_pairs_offset =
+				cpu_to_le16(new_mapping_off);
+		if (sparse)
+			new_attr->data.non_resident.compressed_size =
+					cpu_to_le64(physical_size);
+		if (repack) {
+			lowest_vcn = le64_to_cpu(attr->data.non_resident.lowest_vcn);
+			end_vcn = le64_to_cpu(attr->data.non_resident.highest_vcn);
+			if (!ni->runlist.rl || lowest_vcn < 0 ||
+			    end_vcn < lowest_vcn - 1 || end_vcn == S64_MAX) {
+				err = -EIO;
+				goto out;
+			}
+			end_vcn++;
+			end_rl = ntfs_rl_end(&ni->runlist);
+			end_vcn = min(end_vcn, end_rl->vcn);
+			stop_vcn = lowest_vcn;
+			if (end_vcn > lowest_vcn) {
+				err = ntfs_mapping_pairs_build(ni->vol,
+						(s8 *)new_attr + new_mapping_off,
+						new_len - new_mapping_off,
+						ntfs_rl_seek(&ni->runlist,
+							lowest_vcn),
+						lowest_vcn, end_vcn - 1,
+						&stop_vcn, &stop_rl, NULL);
+				if (err && err != -ENOSPC)
+					goto out;
+				if (stop_vcn <= lowest_vcn)
+					goto relocate;
+				split = err == -ENOSPC;
+				if (stop_vcn > end_vcn ||
+				    (split && (!stop_rl || !stop_rl->length)) ||
+				    (!split && stop_vcn != end_vcn)) {
+					err = -EIO;
+					goto out;
+				}
+			}
+			new_attr->data.non_resident.highest_vcn =
+					cpu_to_le64(stop_vcn - 1);
+		}
+		err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino, mrec);
+		if (err)
+			goto out;
+		/* Header layout changes must replay as whole attribute replacements. */
+		err = ntfs_log_mft_attribute_delete(handle, ctx->ntfs_ino->mft_no,
+				record_pos, attr, attr_len, &operation_lsn);
+		if (!err)
+			err = ntfs_log_mft_attribute_create(handle, ctx->ntfs_ino->mft_no,
+					record_pos, new_attr, new_len, &operation_lsn);
+		if (err)
+			goto out;
+		err = ntfs_attr_record_resize(mrec, attr, new_len);
+		if (err)
+			goto out;
+		memcpy(attr, new_attr, new_len);
+		kfree(new_attr);
+		new_attr = NULL;
+		mrec->lsn = cpu_to_le64(operation_lsn);
+		mark_mft_record_dirty(ctx->ntfs_ino);
+		if (split) {
+			split_flags = attr->flags;
+			ntfs_attr_put_search_ctx(ctx);
+			err = ntfs_attr_publish_mapping_extents_transacted(handle,
+					ni, base_ni, stop_vcn, stop_rl,
+					end_vcn - 1, split_flags);
+			if (err)
+				return err;
+			goto restart;
+		}
+		continue;
+
+relocate:
+		kfree(new_attr);
+		new_attr = NULL;
+		target_ni = NULL;
+		target_mrec = NULL;
+		err = ntfs_mft_record_alloc_transacted(handle, ni->vol,
+				&target_ni, base_ni, &target_mrec);
+		if (err)
+			goto out;
+		/* Relocation must leave room for the expanded header. */
+		if (le32_to_cpu(target_mrec->bytes_in_use) >
+		    le32_to_cpu(target_mrec->bytes_allocated) ||
+		    attr_len - old_header + new_header >
+			le32_to_cpu(target_mrec->bytes_allocated) -
+			le32_to_cpu(target_mrec->bytes_in_use))
+			err = -EOPNOTSUPP;
+		else
+			err = ntfs_attr_record_move_to_new_extent_transacted(handle,
+					ctx, target_ni, target_mrec, NULL, 0);
+		unmap_mft_record(target_ni);
+		ntfs_attr_put_search_ctx(ctx);
+		if (err)
+			return err;
+		goto restart;
+	}
+	if (err == -ENOENT)
+		err = 0;
+out:
+	kfree(new_attr);
+	ntfs_attr_put_search_ctx(ctx);
+	if (err)
+		return err;
+	err = ntfs_attr_sync_sparse_flag_transacted(handle, ni, sparse);
+	if (err)
+		return err;
+	if (sparse) {
+		NInoSetSparse(ni);
+		ni->flags |= FILE_ATTR_SPARSE_FILE;
+	} else {
+		NInoClearSparse(ni);
+		ni->flags &= ~FILE_ATTR_SPARSE_FILE;
+	}
+	ni->itype.compressed.block_size = 0;
+	ni->itype.compressed.block_size_bits = 0;
+	ni->itype.compressed.block_clusters = 0;
+update_size:
+	ni->itype.compressed.size = physical_size;
+	VFS_I(ni)->i_blocks = physical_size >> 9;
+	ntfs_attr_accounting_inode(ni)->i_blocks = VFS_I(ni)->i_blocks;
+	if (ni->name == AT_UNNAMED)
+		NInoSetFileNameDirty(ni);
+	return 0;
+}
+
+/*
+ * Writeback converts delayed data in bounded transactions.  Publishing the EOF
+ * while part of the file is still delayed would let a crash expose that part
+ * as a hole, so wait until the last delayed run below EOF is allocated.
+ *
+ * Caller holds the runlist lock.
+ */
+static bool ntfs_attr_pending_eof_mapped(struct ntfs_inode *ni)
+{
+	struct runlist_element *rl;
+	bool mapped = false;
+	s64 last_vcn;
+
+	if (!ni->data_size)
+		return true;
+	last_vcn = ntfs_bytes_to_cluster(ni->vol, ni->data_size - 1);
+	for (rl = ni->runlist.rl; rl && rl->length && rl->vcn <= last_vcn; rl++) {
+		if (rl->lcn >= 0)
+			mapped = true;
+		else if (rl->lcn != LCN_HOLE)
+			return false;
+	}
+	return mapped;
+}
+
+int ntfs_attr_update_mapping_pairs_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni)
+{
+	struct ntfs_new_attribute_sizes old_sizes = { };
+	struct ntfs_new_attribute_sizes new_sizes = { };
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_inode *base_ni;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	struct runlist_element *stop_rl;
+	ptrdiff_t record_pos;
+	s64 stop_vcn;
+	u64 operation_lsn;
+	u8 *new_pairs = NULL;
+	u8 *old_pairs = NULL;
+	u32 attr_len;
+	u32 new_attr_len;
+	u32 used;
+	u32 allocated;
+	u16 record_off;
+	u16 mapping_off;
+	u16 old_len;
+	u16 new_len;
+	int mapping_size;
+	const char *stage = "attribute lookup";
+	bool has_compressed_size;
+	bool publish_pending = false;
+	int err;
+
+	if (!handle || !ni || !NInoNonResident(ni))
+		return -EINVAL;
+	if ((NInoEncrypted(ni) && !ntfs_attr_deleted_encrypted(ni)) ||
+	    (NInoCompressed(ni) && NInoSparse(ni)))
+		return -EOPNOTSUPP;
+	/* Publish the deferred EOF only with a mapping inside the file. */
+	if (NInoPendingEmptyEof(ni) && ntfs_attr_pending_eof_mapped(ni)) {
+		NInoClearPendingEmptyEof(ni);
+		publish_pending = true;
+	}
+	err = ntfs_attr_update_sparse_transacted(handle, ni);
+	if (err)
+		goto out_pending;
+	has_compressed_size = ntfs_attr_has_compressed_size(ni);
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni) {
+		err = -EINVAL;
+		goto out_pending;
+	}
+	if (NInoAttrList(base_ni)) {
+		err = ntfs_attr_update_mapping_pairs_extent_transacted(handle, ni);
+		if (err && ni == NTFS_I(ni->vol->mft_ino))
+			ntfs_error(ni->vol->sb,
+				   "Failed transacted $MFT mapping extent update (error %d).",
+				   err);
+		goto out_pending;
+	}
+
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		ctx = NULL;
+		goto out_pending;
+	}
+	err = ntfs_attr_lookup(ni->type, ni->name, ni->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, ctx);
+	if (err)
+		goto out;
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	stage = "attribute state";
+	if (!attr || !mrec || !attr->non_resident ||
+	    le64_to_cpu(attr->data.non_resident.lowest_vcn) ||
+	    !ntfs_attr_record_flags_match(ni, attr)) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	mapping_off = le16_to_cpu(attr->data.non_resident.mapping_pairs_offset);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	allocated = le32_to_cpu(mrec->bytes_allocated);
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || !IS_ALIGNED(mapping_off, 8) ||
+	    mapping_off < offsetof(struct attr_record,
+			data.non_resident.compressed_size) +
+			(has_compressed_size ? sizeof(__le64) : 0) ||
+	    mapping_off > attr_len || attr_len > U16_MAX ||
+	    used < record_pos + attr_len || used > allocated) {
+		err = -EIO;
+		goto out;
+	}
+	record_off = record_pos;
+	old_len = attr_len - mapping_off;
+	if (!old_len) {
+		err = -EIO;
+		goto out;
+	}
+
+	stage = "mapping size";
+	mapping_size = ntfs_get_size_for_mapping_pairs(ni->vol,
+			ni->runlist.rl, 0, -1, -1);
+	if (mapping_size <= 0) {
+		err = mapping_size ? mapping_size : -EIO;
+		goto out;
+	}
+	if (check_add_overflow((u32)mapping_off, (u32)mapping_size,
+			&new_attr_len)) {
+		err = -EOVERFLOW;
+		goto out;
+	}
+	new_attr_len = ALIGN(new_attr_len, 8);
+	if (new_attr_len > U16_MAX ||
+	    new_attr_len > attr_len + allocated - used) {
+		ntfs_attr_put_search_ctx(ctx);
+		err = ntfs_attr_update_mapping_pairs_extent_transacted(handle, ni);
+		goto out_pending;
+	}
+	new_len = new_attr_len - mapping_off;
+	old_pairs = kmemdup((u8 *)attr + mapping_off, old_len, GFP_NOFS);
+	new_pairs = kzalloc(new_len, GFP_NOFS);
+	if (!old_pairs || !new_pairs) {
+		err = -ENOMEM;
+		goto out;
+	}
+	stop_vcn = 0;
+	stop_rl = NULL;
+	stage = "mapping build";
+	err = ntfs_mapping_pairs_build(ni->vol, new_pairs, mapping_size,
+			ni->runlist.rl, 0, -1, &stop_vcn, &stop_rl, NULL);
+	if (err || !stop_rl || stop_rl->length) {
+		if (!err)
+			err = -EIO;
+		goto out;
+	}
+
+	old_sizes.alloc_size = attr->data.non_resident.allocated_size;
+	old_sizes.valid_size = attr->data.non_resident.initialized_size;
+	old_sizes.data_size = attr->data.non_resident.data_size;
+	new_sizes.alloc_size = cpu_to_le64(ni->allocated_size);
+	new_sizes.valid_size = cpu_to_le64(ntfs_inode_recorded_initialized_size(ni));
+	new_sizes.data_size = cpu_to_le64(ntfs_inode_recorded_data_size(ni));
+	if (has_compressed_size) {
+		old_sizes.total_size = attr->data.non_resident.compressed_size;
+		new_sizes.total_size = cpu_to_le64(ni->itype.compressed.size);
+	}
+	stage = "home undo registration";
+	err = ntfs_attr_mft_register_home_undo(handle, ctx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+	stage = "mapping journal record";
+	err = ntfs_attr_log_mapping_update(handle, ni, ctx->ntfs_ino->mft_no,
+					   record_off, mapping_off, old_pairs, old_len, new_pairs,
+					   new_len, &operation_lsn);
+	if (err)
+		goto out;
+	stage = "size journal record";
+	err = ntfs_attr_log_sizes_update(handle, ni, ctx->ntfs_ino->mft_no,
+					 record_off, &old_sizes, &new_sizes, has_compressed_size,
+					 &operation_lsn);
+	if (err)
+		goto out;
+
+	stage = "attribute resize";
+	err = ntfs_attr_record_resize(mrec, attr, new_attr_len);
+	if (err)
+		goto out;
+	memcpy((u8 *)attr + mapping_off, new_pairs, new_len);
+	attr->data.non_resident.highest_vcn = cpu_to_le64(stop_vcn - 1);
+	attr->data.non_resident.allocated_size = new_sizes.alloc_size;
+	attr->data.non_resident.initialized_size = new_sizes.valid_size;
+	attr->data.non_resident.data_size = new_sizes.data_size;
+	if (has_compressed_size)
+		attr->data.non_resident.compressed_size = new_sizes.total_size;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(ctx->ntfs_ino);
+out:
+	if (err)
+		ntfs_error(ni->vol->sb,
+			   "Failed transacted mapping update for inode %llu attr 0x%x at %s (error %d).",
+			   (unsigned long long)base_ni->mft_no,
+			   le32_to_cpu(ni->type), stage, err);
+	kfree(new_pairs);
+	kfree(old_pairs);
+	ntfs_attr_put_search_ctx(ctx);
+out_pending:
+	if (err && publish_pending)
+		NInoSetPendingEmptyEof(ni);
+	return err;
 }
 
 int ntfs_attr_initialized_grow_log_credits(struct ntfs_volume *vol,
@@ -6324,19 +7960,6 @@ out:
 	kfree(new_attr);
 	kvfree(value);
 	return err;
-}
-
-int ntfs_attr_update_mapping_pairs_log_credits(struct ntfs_volume *vol,
-		u16 old_len, u16 new_len, u64 max_new_extents,
-		u64 max_removed_extents)
-{
-	return -EOPNOTSUPP;
-}
-
-int ntfs_attr_update_mapping_pairs_transacted(struct ntfs_log_handle *handle,
-		struct ntfs_inode *ni)
-{
-	return -EOPNOTSUPP;
 }
 
 /*
