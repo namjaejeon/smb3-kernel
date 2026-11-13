@@ -15,11 +15,25 @@
  */
 
 #include <linux/overflow.h>
+#include <linux/blkdev.h>
+#include <linux/ktime.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/vmalloc.h>
+#include <linux/xarray.h>
 
 #include "collate.h"
 #include "index.h"
 #include "ntfs.h"
 #include "attrlist.h"
+#include "lcnalloc.h"
+#include "logfile.h"
+
+#define ntfs_index_kvmemdup kvmemdup
+
+#define MAX_RETIRED_INDEX_VCNS	(MAX_PARENT_VCN + 1)
+
+static int ntfs_index_entries_validate(struct index_header *ih, bool node);
 
 /*
  * ntfs_index_entry_inconsistent - Check the consistency of an index entry
@@ -115,10 +129,416 @@ static int ntfs_icx_ia_ensure(struct ntfs_index_context *icx)
 	return 0;
 }
 
+struct ntfs_index_block_home_undo {
+	struct inode *vi;
+	s64 pos;
+	u32 block_size;
+	u8 block[];
+};
+
+struct ntfs_index_bitmap_byte_home_undo {
+	struct inode *vi;
+	u64 dev_off;
+	s64 byte_pos;
+	u8 old_byte;
+};
+
+struct ntfs_index_allocation_home_undo {
+	struct inode *vi;
+	struct inode *base_vi;
+	struct runlist_element *runlist;
+	size_t runlist_count;
+	int runlist_hint;
+	s64 allocated_size;
+	s64 data_size;
+	s64 initialized_size;
+	s64 zeroed_size;
+	loff_t i_size;
+	blkcnt_t vi_i_blocks;
+	blkcnt_t i_blocks;
+};
+
+struct ntfs_index_state_home_undo {
+	struct inode *vi;
+	bool index_alloc_present;
+};
+
+struct ntfs_index_inode_state_home_undo {
+	struct inode *vi;
+	unsigned long state;
+	__le32 type;
+	blkcnt_t i_blocks;
+	unsigned int nlink;
+};
+
+struct ntfs_index_attr_size_home_undo {
+	struct inode *vi;
+	s64 allocated_size;
+	s64 data_size;
+	s64 initialized_size;
+	s64 zeroed_size;
+	loff_t i_size;
+};
+
+static int ntfs_index_state_home_restore(void *data)
+{
+	struct ntfs_index_state_home_undo *undo = data;
+	struct ntfs_inode *ni = NTFS_I(undo->vi);
+
+	if (undo->index_alloc_present)
+		NInoSetIndexAllocPresent(ni);
+	else
+		NInoClearIndexAllocPresent(ni);
+	return 0;
+}
+
+static void ntfs_index_state_home_release(void *data)
+{
+	struct ntfs_index_state_home_undo *undo = data;
+
+	iput(undo->vi);
+	kfree(undo);
+}
+
+static __maybe_unused int ntfs_index_state_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
+{
+	struct ntfs_index_state_home_undo *undo;
+	struct inode *vi;
+	int err;
+
+	if (!handle || !ni)
+		return -EINVAL;
+	undo = kmalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	vi = VFS_I(ni);
+	ihold(vi);
+	undo->vi = vi;
+	undo->index_alloc_present = NInoIndexAllocPresent(ni);
+	err = ntfs_log_register_home_undo(handle,
+			ntfs_index_state_home_restore,
+			ntfs_index_state_home_release, undo);
+	if (err)
+		ntfs_index_state_home_release(undo);
+	return err;
+}
+
+static int ntfs_index_inode_state_home_restore(void *data)
+{
+	struct ntfs_index_inode_state_home_undo *undo = data;
+	struct ntfs_inode *ni = NTFS_I(undo->vi);
+
+	ni->state = undo->state;
+	ni->type = undo->type;
+	undo->vi->i_blocks = undo->i_blocks;
+	set_nlink(undo->vi, undo->nlink);
+	return 0;
+}
+
+static void ntfs_index_inode_state_home_release(void *data)
+{
+	struct ntfs_index_inode_state_home_undo *undo = data;
+
+	iput(undo->vi);
+	kfree(undo);
+}
+
+static __maybe_unused int ntfs_index_inode_state_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
+{
+	struct ntfs_index_inode_state_home_undo *undo;
+	struct inode *vi;
+	int err;
+
+	if (!handle || !ni)
+		return -EINVAL;
+	undo = kmalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	vi = VFS_I(ni);
+	ihold(vi);
+	undo->vi = vi;
+	undo->state = ni->state;
+	undo->type = ni->type;
+	undo->i_blocks = vi->i_blocks;
+	undo->nlink = vi->i_nlink;
+	err = ntfs_log_register_home_undo(handle,
+			ntfs_index_inode_state_home_restore,
+			ntfs_index_inode_state_home_release, undo);
+	if (err)
+		ntfs_index_inode_state_home_release(undo);
+	return err;
+}
+
+static int ntfs_index_allocation_home_restore(void *data)
+{
+	struct ntfs_index_allocation_home_undo *undo = data;
+	struct ntfs_inode *ni = NTFS_I(undo->vi);
+
+	down_write(&ni->runlist.lock);
+	kvfree(ni->runlist.rl);
+	ni->runlist.rl = undo->runlist;
+	undo->runlist = NULL;
+	ni->runlist.count = undo->runlist_count;
+	ni->runlist.rl_hint = undo->runlist_hint;
+	ni->allocated_size = undo->allocated_size;
+	ni->data_size = undo->data_size;
+	ni->initialized_size = undo->initialized_size;
+	ni->zeroed_size = undo->zeroed_size;
+	i_size_write(undo->vi, undo->i_size);
+	undo->vi->i_blocks = undo->vi_i_blocks;
+	undo->base_vi->i_blocks = undo->i_blocks;
+	up_write(&ni->runlist.lock);
+	return 0;
+}
+
+static int ntfs_index_attr_size_home_restore(void *data)
+{
+	struct ntfs_index_attr_size_home_undo *undo = data;
+	struct ntfs_inode *ni = NTFS_I(undo->vi);
+
+	ni->allocated_size = undo->allocated_size;
+	ni->data_size = undo->data_size;
+	ni->initialized_size = undo->initialized_size;
+	ni->zeroed_size = undo->zeroed_size;
+	i_size_write(undo->vi, undo->i_size);
+	return 0;
+}
+
+static void ntfs_index_attr_size_home_release(void *data)
+{
+	struct ntfs_index_attr_size_home_undo *undo = data;
+
+	iput(undo->vi);
+	kfree(undo);
+}
+
+static __maybe_unused int ntfs_index_attr_size_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
+{
+	struct ntfs_index_attr_size_home_undo *undo;
+	struct inode *vi;
+	int err;
+
+	if (!handle || !ni)
+		return -EINVAL;
+	undo = kmalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	vi = VFS_I(ni);
+	ihold(vi);
+	undo->vi = vi;
+	undo->allocated_size = ni->allocated_size;
+	undo->data_size = ni->data_size;
+	undo->initialized_size = ni->initialized_size;
+	undo->zeroed_size = ni->zeroed_size;
+	undo->i_size = i_size_read(vi);
+	err = ntfs_log_register_home_undo(handle,
+			ntfs_index_attr_size_home_restore,
+			ntfs_index_attr_size_home_release, undo);
+	if (err)
+		ntfs_index_attr_size_home_release(undo);
+	return err;
+}
+
+static void ntfs_index_allocation_home_release(void *data)
+{
+	struct ntfs_index_allocation_home_undo *undo = data;
+
+	kvfree(undo->runlist);
+	iput(undo->base_vi);
+	iput(undo->vi);
+	kfree(undo);
+}
+
+static int ntfs_index_allocation_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
+{
+	struct ntfs_index_allocation_home_undo *undo;
+	struct ntfs_inode *base_ni;
+	struct inode *vi;
+	struct inode *base_vi;
+	size_t bytes;
+	int err;
+
+	if (!handle || !ni || (ni->runlist.count && !ni->runlist.rl))
+		return -EINVAL;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return -EINVAL;
+	if (ni->runlist.count &&
+	    check_mul_overflow(ni->runlist.count,
+		    sizeof(*ni->runlist.rl), &bytes))
+		return -EOVERFLOW;
+	undo = kzalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	if (ni->runlist.count) {
+		undo->runlist = ntfs_index_kvmemdup(ni->runlist.rl, bytes,
+				GFP_NOFS);
+		if (!undo->runlist) {
+			kfree(undo);
+			return -ENOMEM;
+		}
+	}
+	vi = VFS_I(ni);
+	base_vi = VFS_I(base_ni);
+	ihold(vi);
+	ihold(base_vi);
+	undo->vi = vi;
+	undo->base_vi = base_vi;
+	undo->runlist_count = ni->runlist.count;
+	undo->runlist_hint = ni->runlist.rl_hint;
+	undo->allocated_size = ni->allocated_size;
+	undo->data_size = ni->data_size;
+	undo->initialized_size = ni->initialized_size;
+	undo->zeroed_size = ni->zeroed_size;
+	undo->i_size = i_size_read(vi);
+	undo->vi_i_blocks = vi->i_blocks;
+	undo->i_blocks = base_vi->i_blocks;
+	err = ntfs_log_register_home_undo(handle,
+			ntfs_index_allocation_home_restore,
+			ntfs_index_allocation_home_release, undo);
+	if (err)
+		ntfs_index_allocation_home_release(undo);
+	return err;
+}
+
+/*
+ * Reinitialize a cached index-allocation inode after the on-disk stream was
+ * removed and a new empty stream was created in the same transaction.  Index
+ * inodes are cached by base inode and name, so an inode from an earlier
+ * allocation can survive while ntfs_attr_exist() quite correctly reports no
+ * current attribute.  Keep the old in-memory state undoable, then make the
+ * inode describe the newly-created empty stream.
+ */
+static __maybe_unused int ntfs_index_allocation_reset_empty_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
+{
+	struct ntfs_inode *base_ni;
+	struct inode *vi;
+	bool stale;
+	int err;
+
+	if (!handle || !ni || !NInoAttr(ni))
+		return -EINVAL;
+	base_ni = ni->ext.base_ntfs_ino;
+	if (!base_ni)
+		return -EIO;
+	vi = VFS_I(ni);
+	stale = ni->runlist.rl || ni->runlist.count ||
+		ni->allocated_size || ni->data_size || ni->initialized_size ||
+		ni->zeroed_size || i_size_read(vi) || vi->i_blocks ||
+		NInoNonResident(ni) || NInoIndexAllocPresent(ni) ||
+		NInoFullyMapped(ni) || NInoCompressed(ni) ||
+		NInoEncrypted(ni) || NInoSparse(ni) || NInoRunlistDirty(ni);
+	if (!stale)
+		return 0;
+
+	err = ntfs_index_allocation_register_home_undo(handle, ni);
+	if (err)
+		return err;
+
+	down_write(&ni->runlist.lock);
+	kvfree(ni->runlist.rl);
+	ni->runlist.rl = NULL;
+	ni->runlist.count = 0;
+	ni->runlist.rl_hint = -1;
+	ni->allocated_size = 0;
+	ni->data_size = 0;
+	ni->initialized_size = 0;
+	ni->zeroed_size = 0;
+	i_size_write(vi, 0);
+	vi->i_blocks = 0;
+	VFS_I(base_ni)->i_blocks = 0;
+	NInoClearNonResident(ni);
+	NInoClearIndexAllocPresent(ni);
+	NInoClearFullyMapped(ni);
+	NInoClearCompressed(ni);
+	NInoClearEncrypted(ni);
+	NInoClearSparse(ni);
+	NInoClearRunlistDirty(ni);
+	ni->itype.compressed.size = 0;
+	up_write(&ni->runlist.lock);
+	truncate_inode_pages(vi->i_mapping, 0);
+	return 0;
+}
+
+static int ntfs_index_block_home_restore(void *data)
+{
+	struct ntfs_index_block_home_undo *undo = data;
+	s64 ret;
+
+	ret = pre_write_mst_fixup((struct ntfs_record *)undo->block,
+			undo->block_size);
+	if (ret)
+		return -EIO;
+	ret = ntfs_inode_attr_pwrite(undo->vi, undo->pos, undo->block_size,
+			undo->block, false);
+	if (ret == undo->block_size)
+		return 0;
+	return ret < 0 ? ret : -EIO;
+}
+
+static void ntfs_index_block_home_release(void *data)
+{
+	struct ntfs_index_block_home_undo *undo = data;
+
+	iput(undo->vi);
+	kvfree(undo);
+}
+
+static int ntfs_index_block_register_buffer_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		const struct index_block *ib)
+{
+	struct ntfs_index_block_home_undo *undo;
+	struct inode *vi;
+	s64 vcn;
+	s64 pos;
+	int err;
+
+	if (!handle || !icx || !icx->ia_ni || !ib)
+		return -EINVAL;
+	vcn = le64_to_cpu(ib->index_block_vcn);
+	if (vcn < 0 || check_shl_overflow(vcn, icx->vcn_size_bits, &pos))
+		return -EOVERFLOW;
+
+	undo = kvzalloc(struct_size(undo, block, icx->block_size), GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	vi = VFS_I(icx->ia_ni);
+	ihold(vi);
+	undo->vi = vi;
+	undo->pos = pos;
+	undo->block_size = icx->block_size;
+	memcpy(undo->block, ib, icx->block_size);
+	err = ntfs_log_register_home_undo(handle,
+			ntfs_index_block_home_restore,
+			ntfs_index_block_home_release, undo);
+	if (err)
+		ntfs_index_block_home_release(undo);
+	return err;
+}
+
+static __maybe_unused int ntfs_index_block_register_home_undo(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx)
+{
+	return ntfs_index_block_register_buffer_home_undo(handle, icx,
+			icx ? icx->ib : NULL);
+}
+
 static int ntfs_ib_write(struct ntfs_index_context *icx, struct index_block *ib)
 {
 	s64 ret, vcn = le64_to_cpu(ib->index_block_vcn);
 
+	/* Buffered INDX writes are gated by the attribute inode's writeback LSN. */
+	if (icx->sync_write) {
+		ret = ntfs_log_wait_lsn(icx->ia_ni->vol, le64_to_cpu(ib->lsn));
+		if (ret)
+			return ret;
+	}
 	ntfs_debug("vcn: %lld\n", vcn);
 
 	ret = ntfs_icx_ia_ensure(icx);
@@ -243,6 +663,21 @@ void ntfs_index_ctx_put(struct ntfs_index_context *icx)
 {
 	ntfs_index_ctx_free(icx);
 	kmem_cache_free(ntfs_index_ctx_cache, icx);
+}
+
+void ntfs_system_index_ctx_put(struct ntfs_system_index_ctx *ctx)
+{
+	if (ctx->index) {
+		struct inode *vi = VFS_I(ctx->index->idx_ni);
+
+		ntfs_index_ctx_put(ctx->index);
+		iput(vi);
+		ctx->index = NULL;
+	}
+	if (ctx->attr) {
+		iput(ctx->attr);
+		ctx->attr = NULL;
+	}
 }
 
 /*
@@ -1049,6 +1484,212 @@ static struct index_block *ntfs_ib_alloc(s64 ib_vcn, u32 ib_size,
 	return ib;
 }
 
+int ntfs_index_block_initialize_log_credits(struct ntfs_volume *vol,
+		u32 block_size)
+{
+	return ntfs_log_index_allocation_initialize_credits(vol, block_size);
+}
+
+int ntfs_index_allocation_extend_log_credits(struct ntfs_volume *vol,
+		s64 old_allocated_size, s64 new_size)
+{
+	u64 old_clusters;
+	u64 new_clusters;
+	u64 cluster_count;
+	int allocation_credits;
+	int attribute_credits;
+	int credits;
+
+	if (!vol || old_allocated_size < 0 || new_size < 0)
+		return -EINVAL;
+	if (vol->mft_record_size > U16_MAX)
+		return -E2BIG;
+	if (new_size <= old_allocated_size)
+		return ntfs_attr_update_mapping_pairs_log_credits(vol,
+				vol->mft_record_size, vol->mft_record_size, 0, 0);
+	old_clusters = DIV_ROUND_UP_ULL(old_allocated_size, vol->cluster_size);
+	new_clusters = DIV_ROUND_UP_ULL(new_size, vol->cluster_size);
+	cluster_count = new_clusters - old_clusters;
+	if (cluster_count > S64_MAX)
+		return -EOVERFLOW;
+	allocation_credits = ntfs_cluster_alloc_log_credits(cluster_count);
+	if (allocation_credits < 0)
+		return allocation_credits;
+	/* Pessimistically allow one new extent per newly allocated cluster. */
+	attribute_credits = ntfs_attr_update_mapping_pairs_log_credits(vol,
+			vol->mft_record_size, vol->mft_record_size,
+			cluster_count, 0);
+	if (attribute_credits < 0)
+		return attribute_credits;
+	if (check_add_overflow(allocation_credits, attribute_credits,
+			&credits))
+		return -EOVERFLOW;
+	return credits;
+}
+
+int ntfs_index_allocation_extend_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx, s64 new_size)
+{
+	struct runlist_element *allocated_rl;
+	struct runlist_element *merged_rl;
+	struct runlist_element *rl;
+	struct ntfs_inode *base_ni;
+	struct ntfs_inode *ni;
+	struct ntfs_volume *vol;
+	u64 old_clusters;
+	u64 new_clusters;
+	s64 lcn_hint = -1;
+	s64 cluster_count;
+	size_t new_rl_count;
+	int err;
+
+	if (!handle || !icx || !icx->ia_ni || new_size < 0 ||
+	    icx->block_size < NTFS_BLOCK_SIZE ||
+	    !is_power_of_2(icx->block_size) ||
+	    !IS_ALIGNED(new_size, icx->block_size))
+		return -EINVAL;
+	ni = icx->ia_ni;
+	vol = ni->vol;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni || !NInoNonResident(ni) ||
+	    NInoCompressed(ni) || NInoSparse(ni) || NInoEncrypted(ni))
+		return -EOPNOTSUPP;
+	if (ni->allocated_size < 0 || ni->data_size < 0 ||
+	    ni->initialized_size < 0 || ni->zeroed_size < 0 ||
+	    ni->data_size != ni->initialized_size ||
+	    ni->data_size > ni->allocated_size)
+		return -EIO;
+	if (new_size <= ni->initialized_size)
+		return 0;
+	err = ntfs_index_allocation_register_home_undo(handle, ni);
+	if (err)
+		return err;
+	err = ntfs_attr_map_whole_runlist(ni);
+	if (err) {
+		if (err == -EOPNOTSUPP)
+			ntfs_error(vol->sb,
+				   "Index allocation runlist mapping is unsupported for inode %llu.",
+				  (unsigned long long)base_ni->mft_no);
+		return err;
+	}
+
+	down_write(&ni->runlist.lock);
+	if (new_size <= ni->allocated_size) {
+		ni->data_size = new_size;
+		ni->initialized_size = new_size;
+		ni->zeroed_size = new_size;
+		i_size_write(VFS_I(ni), new_size);
+		err = ntfs_attr_update_mapping_pairs_transacted(handle, ni);
+		goto out_unlock;
+	}
+	old_clusters = DIV_ROUND_UP_ULL(ni->allocated_size,
+			vol->cluster_size);
+	new_clusters = DIV_ROUND_UP_ULL(new_size, vol->cluster_size);
+	if (new_clusters <= old_clusters) {
+		err = -EOPNOTSUPP;
+		goto out_unlock;
+	}
+	cluster_count = new_clusters - old_clusters;
+	if (cluster_count <= 0) {
+		err = -EOVERFLOW;
+		goto out_unlock;
+	}
+	for (rl = ni->runlist.rl; rl && rl->length; rl++) {
+		if (rl->lcn >= 0)
+			lcn_hint = rl->lcn + rl->length;
+	}
+	allocated_rl = ntfs_cluster_alloc_transacted(handle, vol,
+			old_clusters, cluster_count, lcn_hint, DATA_ZONE, true,
+			false, false);
+	if (IS_ERR(allocated_rl)) {
+		err = PTR_ERR(allocated_rl);
+		goto out_unlock;
+	}
+	merged_rl = ntfs_runlists_merge(&ni->runlist, allocated_rl, 0,
+			&new_rl_count);
+	if (IS_ERR(merged_rl)) {
+		err = PTR_ERR(merged_rl);
+		kvfree(allocated_rl);
+		goto out_unlock;
+	}
+	ni->runlist.rl = merged_rl;
+	ni->runlist.count = new_rl_count;
+	ni->runlist.rl_hint = -1;
+	ni->allocated_size = ntfs_cluster_to_bytes(vol, new_clusters);
+	ni->data_size = new_size;
+	ni->initialized_size = new_size;
+	ni->zeroed_size = new_size;
+	i_size_write(VFS_I(ni), new_size);
+	VFS_I(base_ni)->i_blocks = ni->allocated_size >> 9;
+	err = ntfs_attr_update_mapping_pairs_transacted(handle, ni);
+out_unlock:
+	up_write(&ni->runlist.lock);
+	if (err == -EOPNOTSUPP)
+		ntfs_error(vol->sb,
+			   "Index allocation mapping update is unsupported for inode %llu.",
+				  (unsigned long long)base_ni->mft_no);
+	return err;
+}
+
+int ntfs_index_block_initialize_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx, struct index_block *ib)
+{
+	s64 byte_pos;
+	s64 vcn;
+	u64 operation_lsn;
+	int err;
+
+	if (!handle || !icx || !icx->ia_ni || !ib ||
+	    icx->block_size < NTFS_BLOCK_SIZE || icx->block_size > U16_MAX)
+		return -EINVAL;
+	vcn = le64_to_cpu(ib->index_block_vcn);
+	if (vcn < 0 || check_shl_overflow(vcn, icx->vcn_size_bits,
+			&byte_pos))
+		return -EOVERFLOW;
+	/* Stream growth and its mapping-pairs update are a later stage. */
+	if (byte_pos > icx->ia_ni->initialized_size ||
+	    icx->block_size > icx->ia_ni->initialized_size - byte_pos)
+		return -EOPNOTSUPP;
+
+	err = ntfs_log_index_allocation_initialize(handle,
+			VFS_I(icx->ia_ni), icx->block_size, byte_pos, ib,
+			&operation_lsn);
+	if (err)
+		return err;
+	ib->lsn = cpu_to_le64(operation_lsn);
+	return ntfs_ib_write(icx, ib);
+}
+
+static __maybe_unused int ntfs_index_block_update_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		const struct index_block *old_ib, struct index_block *new_ib)
+{
+	s64 byte_pos;
+	s64 old_vcn;
+	s64 new_vcn;
+	u64 operation_lsn;
+	int err;
+
+	if (!handle || !icx || !icx->ia_ni || !old_ib || !new_ib ||
+	    icx->block_size < NTFS_BLOCK_SIZE || icx->block_size > U16_MAX)
+		return -EINVAL;
+	old_vcn = le64_to_cpu(old_ib->index_block_vcn);
+	new_vcn = le64_to_cpu(new_ib->index_block_vcn);
+	if (old_vcn < 0 || new_vcn != old_vcn ||
+	    check_shl_overflow(old_vcn, icx->vcn_size_bits, &byte_pos))
+		return -EINVAL;
+	err = ntfs_log_index_allocation_update(handle, VFS_I(icx->ia_ni),
+			icx->block_size, byte_pos, old_ib, new_ib,
+			&operation_lsn);
+	if (err)
+		return err;
+	err = ntfs_index_block_register_buffer_home_undo(handle, icx, old_ib);
+	if (err)
+		return err;
+	new_ib->lsn = cpu_to_le64(operation_lsn);
+	return ntfs_ib_write(icx, new_ib);
+}
+
 /*
  *  Find the median by going through all the entries
  */
@@ -1836,12 +2477,218 @@ err_out:
 	return ret;
 }
 
+static int ntfs_index_entries_validate(struct index_header *ih, bool node)
+{
+	struct index_entry *ie;
+	u8 *end;
+	u16 entry_len;
+	u16 key_len;
+	u16 min_len;
+
+	if (!ih || ((ih->flags & NODE_MASK) == INDEX_NODE) != node)
+		return -EIO;
+	ie = ntfs_ie_get_first(ih);
+	end = ntfs_ie_get_end(ih);
+	min_len = sizeof(struct index_entry_header) +
+		(node ? sizeof(s64) : 0);
+	for (;;) {
+		if ((u8 *)ie + sizeof(struct index_entry_header) > end)
+			return -EIO;
+		entry_len = le16_to_cpu(ie->length);
+		key_len = le16_to_cpu(ie->key_length);
+		if (entry_len < min_len || !IS_ALIGNED(entry_len, 8) ||
+		    entry_len > end - (u8 *)ie ||
+		    !!(ie->flags & INDEX_ENTRY_NODE) != node)
+			return -EIO;
+		if (ie->flags & INDEX_ENTRY_END)
+			return key_len || (u8 *)ie + entry_len != end ? -EIO : 0;
+		if (key_len > entry_len - min_len)
+			return -EIO;
+		ie = ntfs_ie_get_next(ie);
+	}
+}
+
+static int ntfs_index_entry_check_unlinked(const struct index_entry *ie,
+		u64 mft_no, enum ntfs_system_index index)
+{
+	__le64 file_id;
+	u16 key_len = le16_to_cpu(ie->key_length);
+	u16 entry_len = le16_to_cpu(ie->length);
+	u16 data_off, data_len;
+	u16 trailer = (ie->flags & INDEX_ENTRY_NODE) ? sizeof(s64) : 0;
+
+	if (index == NTFS_SYSTEM_INDEX_REPARSE) {
+		if (key_len != sizeof(struct reparse_index_key) ||
+		    ie->data.vi.data_length)
+			return -EIO;
+		memcpy(&file_id, &ie->key.reparse.file_id, sizeof(file_id));
+	} else if (index == NTFS_SYSTEM_INDEX_OBJECT_ID) {
+		data_off = le16_to_cpu(ie->data.vi.data_offset);
+		data_len = le16_to_cpu(ie->data.vi.data_length);
+		if (key_len != sizeof(struct guid) ||
+		    data_off < offsetof(struct index_entry, key) + key_len ||
+		    data_len < sizeof(file_id) || entry_len < trailer ||
+		    data_off > entry_len - trailer ||
+		    data_len > entry_len - trailer - data_off)
+			return -EIO;
+		memcpy(&file_id, (const u8 *)ie + data_off, sizeof(file_id));
+	} else {
+		return -EINVAL;
+	}
+
+	return (le64_to_cpu(file_id) & MFT_REF_MASK_CPU) == mft_no ?
+		-EUCLEAN : 0;
+}
+
 /*
- * ntfs_index_add_filename - add filename to directory index
- * @ni:		ntfs inode describing directory to which index add filename
- * @fn:		FILE_NAME attribute to add
- * @mref:	reference of the inode which @fn describes
+ * Check every reachable system-index entry before retiring an orphan.  The
+ * indexed attribute may already have been reclaimed, so its original key
+ * cannot be used for a lookup.
  */
+int ntfs_index_check_unlinked(struct ntfs_index_context *icx, u64 mft_no,
+		enum ntfs_system_index index)
+{
+	struct {
+		struct index_entry *next;
+		struct index_block *block;
+	} frames[MAX_PARENT_VCN] = {};
+	DEFINE_XARRAY(visited);
+	struct ntfs_volume *vol;
+	struct ntfs_attr_search_ctx *ctx;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	struct index_root *ir;
+	struct index_entry *ie;
+	struct index_block *block;
+	ptrdiff_t record_off;
+	u32 record_used, record_allocated, attr_len, value_off, value_len;
+	u64 pos;
+	s64 vcn;
+	unsigned int depth = 0, i;
+	int err = -EIO;
+
+	if (!icx || !icx->idx_ni ||
+	    (index != NTFS_SYSTEM_INDEX_REPARSE &&
+	     index != NTFS_SYSTEM_INDEX_OBJECT_ID))
+		return -EINVAL;
+	vol = icx->idx_ni->vol;
+	ir = ntfs_ir_lookup(icx->idx_ni, icx->name, icx->name_len, &icx->actx);
+	if (!ir)
+		return -EIO;
+	icx->is_in_root = true;
+	ctx = icx->actx;
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	if (!attr || !mrec || attr->type != AT_INDEX_ROOT || attr->non_resident)
+		goto out;
+	record_off = (u8 *)attr - (u8 *)mrec;
+	record_used = le32_to_cpu(mrec->bytes_in_use);
+	record_allocated = le32_to_cpu(mrec->bytes_allocated);
+	attr_len = le32_to_cpu(attr->length);
+	if (record_off < 0 || record_used > record_allocated ||
+	    record_allocated > vol->mft_record_size ||
+	    record_off > record_used || attr_len > record_used - record_off ||
+	    attr_len < offsetof(struct attr_record, data.resident) +
+			sizeof(attr->data.resident))
+		goto out;
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	if (value_off < offsetof(struct attr_record, data.resident) +
+			sizeof(attr->data.resident) ||
+	    value_off > attr_len || value_len > attr_len - value_off ||
+	    value_len < sizeof(*ir) ||
+	    ir != (struct index_root *)((u8 *)attr + value_off) ||
+	    ir->type || ir->collation_rule != COLLATION_NTOFS_ULONGS)
+		goto out;
+	if (ntfs_index_root_inconsistent(vol, attr, ir, icx->idx_ni->mft_no) ||
+	    ntfs_index_entries_inconsistent(vol, &ir->index,
+			le32_to_cpu(ir->index_block_size),
+			ir->collation_rule, icx->idx_ni->mft_no) ||
+	    ntfs_index_entries_validate(&ir->index,
+			(ir->index.flags & NODE_MASK) == INDEX_NODE))
+		goto out;
+
+	icx->block_size = le32_to_cpu(ir->index_block_size);
+	if (icx->block_size < NTFS_BLOCK_SIZE || icx->block_size > PAGE_SIZE ||
+	    !is_power_of_2(icx->block_size))
+		goto out;
+	icx->vcn_size_bits = vol->cluster_size <= icx->block_size ?
+		vol->cluster_size_bits : vol->sector_size_bits;
+	if (icx->vcn_size_bits >= 63)
+		goto out;
+	icx->cr = ir->collation_rule;
+	frames[0].next = ntfs_ie_get_first(&ir->index);
+	while (frames[0].next || depth) {
+		ie = frames[depth].next;
+		if (!ie) {
+			kvfree(frames[depth].block);
+			frames[depth].block = NULL;
+			depth--;
+			cond_resched();
+			continue;
+		}
+		frames[depth].next = (ie->flags & INDEX_ENTRY_END) ?
+			NULL : ntfs_ie_get_next(ie);
+		if (!(ie->flags & INDEX_ENTRY_END)) {
+			err = ntfs_index_entry_check_unlinked(ie, mft_no, index);
+			if (err)
+				goto out;
+		}
+		if (!(ie->flags & INDEX_ENTRY_NODE))
+			continue;
+		vcn = ntfs_ie_get_vcn(ie);
+		if (vcn < 0 || (u64)vcn > ULONG_MAX ||
+		    vcn > (S64_MAX >> icx->vcn_size_bits) ||
+		    depth + 1 >= ARRAY_SIZE(frames)) {
+			err = -EIO;
+			goto out;
+		}
+		if (!icx->ia_ni) {
+			icx->ia_ni = ntfs_ia_open(icx, icx->idx_ni);
+			if (!icx->ia_ni) {
+				err = -EIO;
+				goto out;
+			}
+		}
+		pos = (u64)vcn << icx->vcn_size_bits;
+		if (!IS_ALIGNED(pos, icx->block_size) ||
+		    icx->ia_ni->data_size < 0 ||
+		    pos > (u64)icx->ia_ni->data_size ||
+		    icx->block_size > (u64)icx->ia_ni->data_size - pos) {
+			err = -EIO;
+			goto out;
+		}
+		err = xa_insert(&visited, (unsigned long)vcn, xa_mk_value(1),
+				GFP_NOFS);
+		if (err) {
+			if (err == -EBUSY)
+				err = -EUCLEAN;
+			goto out;
+		}
+		block = kvzalloc(icx->block_size, GFP_NOFS);
+		if (!block) {
+			err = -ENOMEM;
+			goto out;
+		}
+		frames[++depth].block = block;
+		err = ntfs_ib_read(icx, vcn, block);
+		if (err)
+			goto out;
+		if (ntfs_index_entries_validate(&block->index,
+				(block->index.flags & NODE_MASK) == INDEX_NODE)) {
+			err = -EIO;
+			goto out;
+		}
+		frames[depth].next = ntfs_ie_get_first(&block->index);
+	}
+	err = 0;
+out:
+	for (i = 1; i < ARRAY_SIZE(frames); i++)
+		kvfree(frames[i].block);
+	xa_destroy(&visited);
+	return err;
+}
+
 int ntfs_index_add_filename(struct ntfs_inode *ni, struct file_name_attr *fn, u64 mref)
 {
 	struct index_entry *ie;
