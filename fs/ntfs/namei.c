@@ -82,7 +82,7 @@ static void ntfs_index_size_restore(struct ntfs_inode *ni,
 	i_size_write(VFS_I(ni), snapshot->i_size);
 }
 
-static __maybe_unused int ntfs_mft_snapshot_take(struct ntfs_mft_snapshot *snapshots,
+static int ntfs_mft_snapshot_take(struct ntfs_mft_snapshot *snapshots,
 		unsigned int *count, unsigned int capacity, struct ntfs_inode *ni,
 		bool restore_index_size)
 {
@@ -125,7 +125,7 @@ static __maybe_unused int ntfs_mft_snapshot_take(struct ntfs_mft_snapshot *snaps
 	return 0;
 }
 
-static __maybe_unused void ntfs_mft_snapshots_restore(struct ntfs_mft_snapshot *snapshots,
+static void ntfs_mft_snapshots_restore(struct ntfs_mft_snapshot *snapshots,
 		unsigned int count)
 {
 	unsigned int i;
@@ -143,7 +143,7 @@ static __maybe_unused void ntfs_mft_snapshots_restore(struct ntfs_mft_snapshot *
 	}
 }
 
-static __maybe_unused void ntfs_mft_snapshots_release(struct ntfs_mft_snapshot *snapshots,
+static void ntfs_mft_snapshots_release(struct ntfs_mft_snapshot *snapshots,
 		unsigned int count)
 {
 	unsigned int i;
@@ -256,7 +256,7 @@ static int ntfs_filename_log_credits(struct ntfs_volume *vol,
 	return per_entry;
 }
 
-static __maybe_unused int ntfs_filename_attrlist_extra_credits(struct ntfs_volume *vol,
+static int ntfs_filename_attrlist_extra_credits(struct ntfs_volume *vol,
 		unsigned int entries)
 {
 	unsigned int credits;
@@ -1671,6 +1671,13 @@ static void ntfs_cleanup_deleted_inode(struct ntfs_inode *ni)
 	}
 }
 
+static void ntfs_delete_metadata_post_commit(struct ntfs_inode *ni)
+{
+	NInoSetBeingDeleted(ni);
+	ntfs_delete_reparse_index(ni);
+	ntfs_delete_object_id_index(ni);
+}
+
 struct ntfs_deleted_attribute {
 	struct ntfs_deleted_attribute *next;
 	__le32 type;
@@ -1807,6 +1814,131 @@ out_unlock:
 	return first_err;
 }
 
+static void ntfs_delete_attr_inodes_post_commit(struct ntfs_inode *ni)
+{
+	ntfs_reclaim_deleted_attributes(ni, false);
+	ntfs_cleanup_deleted_inode(ni);
+}
+
+static int ntfs_has_system_index_entry(struct ntfs_inode *ni)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct mft_record *mrec;
+	int err;
+
+	if (ni->flags & FILE_ATTR_REPARSE_POINT)
+		return 1;
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	ctx = ntfs_attr_get_search_ctx(ni, mrec);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		goto out_unmap;
+	}
+	err = ntfs_attr_lookup(AT_OBJECT_ID, AT_UNNAMED, 0, CASE_SENSITIVE,
+			0, NULL, 0, ctx);
+	ntfs_attr_put_search_ctx(ctx);
+	if (!err)
+		err = 1;
+	else if (err == -ENOENT)
+		err = 0;
+out_unmap:
+	unmap_mft_record(ni);
+	return err;
+}
+
+static int ntfs_prepare_system_index_removals(struct ntfs_inode *ni,
+		struct ntfs_system_index_ctx *reparse,
+		struct ntfs_system_index_ctx *object_id)
+{
+	int err;
+
+	err = ntfs_prepare_reparse_index_remove(ni, reparse);
+	if (err)
+		return err;
+	return ntfs_prepare_object_id_index_remove(ni, object_id);
+}
+
+static int ntfs_system_index_remove_log_credits(struct ntfs_inode *ni)
+{
+	int credits;
+	int extra_credits;
+
+	credits = ntfs_reparse_index_remove_log_credits(ni);
+	if (credits < 0)
+		return credits;
+	extra_credits = ntfs_object_id_index_remove_log_credits(ni);
+	if (extra_credits < 0 || check_add_overflow(credits, extra_credits,
+			&credits))
+		return extra_credits < 0 ? extra_credits : -EOVERFLOW;
+	return credits;
+}
+
+static int ntfs_delete_transaction_credits(struct ntfs_inode *ni,
+		struct ntfs_inode *dir_ni)
+{
+	int credits;
+	int extra_credits;
+
+	credits = ntfs_filename_log_credits(ni->vol, NTFS_MAX_NAME_LEN, 2,
+					    true);
+	if (credits < 0)
+		return credits;
+	if (NInoAttrList(ni)) {
+		extra_credits = ntfs_filename_attrlist_extra_credits(ni->vol, 2);
+		if (extra_credits < 0 || check_add_overflow(credits,
+				extra_credits, &credits))
+			return extra_credits < 0 ? extra_credits : -EOVERFLOW;
+	}
+	if (NInoAttrList(dir_ni)) {
+		extra_credits = ntfs_index_attrlist_log_credits(ni->vol, 2);
+		if (extra_credits < 0 || check_add_overflow(credits,
+				extra_credits, &credits))
+			return extra_credits < 0 ? extra_credits : -EOVERFLOW;
+	}
+	extra_credits = ntfs_system_index_remove_log_credits(ni);
+	if (extra_credits < 0 || check_add_overflow(credits, extra_credits,
+			&credits))
+		return extra_credits < 0 ? extra_credits : -EOVERFLOW;
+	return credits;
+}
+
+/* A resident, single-record directory has no clusters to retire later. */
+static int ntfs_dir_can_retire_with_unlink(struct ntfs_inode *ni)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	int err;
+
+	if (!S_ISDIR(VFS_I(ni)->i_mode) || ni->nr_extents ||
+	    NInoAttrList(ni) || NInoIndexAllocPresent(ni) ||
+	    NInoRunlistDirty(ni) || ni->i_dealloc_clusters)
+		return 0;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+	while (!(err = ntfs_attrs_walk(ctx))) {
+		if (ctx->attr->non_resident)
+			break;
+		switch (ctx->attr->type) {
+		case AT_STANDARD_INFORMATION:
+		case AT_FILE_NAME:
+		case AT_SECURITY_DESCRIPTOR:
+		case AT_INDEX_ROOT:
+		case AT_EA_INFORMATION:
+		case AT_EA:
+			continue;
+		default:
+			break;
+		}
+		break;
+	}
+	ntfs_attr_put_search_ctx(ctx);
+	if (err == -ENOENT)
+		return 1;
+	return err < 0 ? err : 0;
+}
+
 /*
  * ntfs_delete - delete file or directory from ntfs volume
  * @log_handle: caller-owned transaction handle, or NULL
@@ -1822,24 +1954,49 @@ out_unlock:
  *
  * Return 0 on success and -errno on error.
  */
-static int ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
-		__le16 *name, u8 name_len, bool need_lock)
+static int ntfs_delete(struct ntfs_log_handle *log_handle,
+		struct ntfs_inode *ni, struct ntfs_inode *dir_ni, __le16 *name,
+		u8 name_len, bool need_lock, bool *link_count_zero_out)
 {
 	struct ntfs_attr_search_ctx *actx = NULL;
 	struct file_name_attr *fn = NULL;
+	struct mft_record *ni_before = NULL, *dir_before = NULL;
+	struct mft_record *dir_mrec = NULL;
+	struct ntfs_index_size_snapshot dir_size_before;
 	bool looking_for_dos_name = false, looking_for_win32_name = false;
 	bool case_sensitive_match = true;
 	bool link_count_zero = false;
 	int err = 0;
 	struct mft_record *ni_mrec;
 	struct super_block *sb;
+	bool own_transaction = false;
+	bool external_transaction = log_handle != NULL;
+	unsigned int nlink_before = 0;
+	u16 next_link_count;
 
 	ntfs_debug("Entering.\n");
+	if (link_count_zero_out)
+		*link_count_zero_out = false;
+	if (external_transaction && (need_lock || !link_count_zero_out))
+		return -EINVAL;
+	if (need_lock && ni->vol->journal) {
+		int credits = ntfs_delete_transaction_credits(ni, dir_ni);
+
+		if (credits < 0)
+			return credits;
+		log_handle = ntfs_log_begin(ni->vol, credits);
+		if (IS_ERR(log_handle))
+			return PTR_ERR(log_handle);
+		own_transaction = true;
+	}
 
 	if (need_lock == true) {
 		err = ntfs_lock_unlink_inodes(ni, NULL);
-		if (err)
+		if (err) {
+			if (own_transaction)
+				return ntfs_log_abort(log_handle) ?: err;
 			return err;
+		}
 		mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
 	}
 
@@ -1858,11 +2015,31 @@ static int ntfs_delete(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	actx = ntfs_attr_get_search_ctx(ni, NULL);
 	if (IS_ERR(actx)) {
 		ntfs_error(sb, "%s, Failed to get search context", __func__);
-		if (need_lock) {
-			mutex_unlock(&dir_ni->mrec_lock);
-			mutex_unlock(&ni->mrec_lock);
+		err = PTR_ERR(actx);
+		actx = NULL;
+		goto err_out;
+	}
+	if (own_transaction) {
+		ni_mrec = actx->base_mrec ? actx->base_mrec : actx->mrec;
+		ni_before = kmemdup(ni_mrec, ni->vol->mft_record_size, GFP_NOFS);
+		if (!ni_before) {
+			err = -ENOMEM;
+			goto err_out;
 		}
-		return PTR_ERR(actx);
+		dir_mrec = map_mft_record(dir_ni);
+		if (IS_ERR(dir_mrec)) {
+			err = PTR_ERR(dir_mrec);
+			dir_mrec = NULL;
+			goto err_out;
+		}
+		dir_before = kmemdup(dir_mrec, ni->vol->mft_record_size,
+				GFP_NOFS);
+		if (!dir_before) {
+			err = -ENOMEM;
+			goto err_out;
+		}
+		ntfs_index_size_snapshot(dir_ni, &dir_size_before);
+		nlink_before = VFS_I(ni)->i_nlink;
 	}
 search:
 	while ((err = ntfs_attr_lookup(AT_FILE_NAME, AT_UNNAMED, 0, CASE_SENSITIVE,
@@ -1934,25 +2111,49 @@ search:
 	if (err)
 		goto err_out;
 
-	err = ntfs_index_remove(dir_ni, fn, le32_to_cpu(actx->attr->data.resident.value_length));
-	if (err)
-		goto err_out;
-
-	err = ntfs_attr_record_rm(actx);
+	if (log_handle)
+		err = ntfs_index_remove_transacted(log_handle, dir_ni, fn,
+				le32_to_cpu(actx->attr->data.resident.value_length));
+	else
+		err = ntfs_index_remove(dir_ni, fn,
+				le32_to_cpu(actx->attr->data.resident.value_length));
 	if (err)
 		goto err_out;
 
 	ni_mrec = actx->base_mrec ? actx->base_mrec : actx->mrec;
-	ni_mrec->link_count = cpu_to_le16(le16_to_cpu(ni_mrec->link_count) - 1);
+	next_link_count = le16_to_cpu(ni_mrec->link_count) - 1;
+	if (log_handle)
+		err = ntfs_attr_record_rm_transacted(log_handle, actx);
+	else
+		err = ntfs_attr_record_rm(actx);
+	if (err)
+		goto err_out;
+
+	ni_mrec = actx->base_mrec ? actx->base_mrec : actx->mrec;
+	err = ntfs_mft_set_link_count(log_handle, ni, ni_mrec,
+			next_link_count);
+	if (err)
+		goto err_out;
 	if (!S_ISDIR(VFS_I(ni)->i_mode))
 		drop_nlink(VFS_I(ni));
 
-	mark_mft_record_dirty(ni);
 	if (looking_for_dos_name) {
 		looking_for_dos_name = false;
 		looking_for_win32_name = true;
 		ntfs_attr_reinit_search_ctx(actx);
 		goto search;
+	}
+	if (own_transaction) {
+		err = ntfs_log_commit(log_handle);
+		log_handle = NULL;
+		if (err)
+			goto err_out;
+		unmap_mft_record(dir_ni);
+		dir_mrec = NULL;
+		kfree(ni_before);
+		ni_before = NULL;
+		kfree(dir_before);
+		dir_before = NULL;
 	}
 
 	/*
@@ -1968,28 +2169,268 @@ search:
 	 * non-resident attributes and mark all MFT record as not in use.
 	 */
 	if (ni_mrec->link_count == 0) {
-		NInoSetBeingDeleted(ni);
-		ntfs_delete_reparse_index(ni);
-		ntfs_delete_object_id_index(ni);
 		link_count_zero = true;
+		if (!external_transaction)
+			NInoSetBeingDeleted(ni);
+		if (link_count_zero_out)
+			*link_count_zero_out = true;
 	}
 
 	ntfs_attr_put_search_ctx(actx);
 	if (need_lock == true) {
 		mutex_unlock(&dir_ni->mrec_lock);
 		mutex_unlock(&ni->mrec_lock);
-		if (link_count_zero)
-			ntfs_cleanup_deleted_inode(ni);
 	}
 
+	if (link_count_zero && !external_transaction) {
+		ntfs_delete_metadata_post_commit(ni);
+		if (need_lock)
+			ntfs_delete_attr_inodes_post_commit(ni);
+	}
 	ntfs_debug("Done.\n");
 	return 0;
 err_out:
-	ntfs_attr_put_search_ctx(actx);
+	if (ni_before && actx) {
+		ni_mrec = actx->base_mrec ? actx->base_mrec : actx->mrec;
+		memcpy(ni_mrec, ni_before, ni->vol->mft_record_size);
+		set_nlink(VFS_I(ni), nlink_before);
+		mark_mft_record_dirty(ni);
+	}
+	if (dir_before && dir_mrec) {
+		memcpy(dir_mrec, dir_before, ni->vol->mft_record_size);
+		ntfs_index_size_restore(dir_ni, &dir_size_before);
+		mark_mft_record_dirty(dir_ni);
+	}
+	if (own_transaction && log_handle) {
+		int abort_err = ntfs_log_abort(log_handle);
+
+		log_handle = NULL;
+		if (abort_err) {
+			ntfs_error(sb,
+				"Failed to abort unlink transaction (error %i).",
+				abort_err);
+			NVolSetErrors(ni->vol);
+			err = abort_err;
+		}
+	}
+	if (dir_mrec)
+		unmap_mft_record(dir_ni);
+	kfree(ni_before);
+	kfree(dir_before);
+	if (actx)
+		ntfs_attr_put_search_ctx(actx);
 	if (need_lock) {
 		mutex_unlock(&dir_ni->mrec_lock);
 		mutex_unlock(&ni->mrec_lock);
 	}
+	return err;
+}
+
+static int ntfs_delete_vfs(struct ntfs_inode *ni,
+		struct ntfs_inode *dir_ni, __le16 *name, u8 name_len)
+{
+	struct ntfs_log_handle *handle;
+	struct ntfs_mft_snapshot snapshots[2] = {};
+	struct inode *dirty_attr;
+	struct ntfs_system_index_ctx reparse = {}, object_id = {};
+	unsigned int snapshot_count = 0;
+	bool link_count_zero = false;
+	bool system_index_locked = false;
+	bool retire_now = false;
+	bool quarantined = false;
+	bool deletion_started = false;
+	bool writeback_locked = false;
+	bool retry = false;
+	bool had_reparse;
+	int abort_err;
+	int credits;
+	int err;
+
+	if (!ni->vol->journal)
+		return ntfs_delete(NULL, ni, dir_ni, name, name_len, true, NULL);
+retry:
+	retire_now = false;
+	mutex_lock(&ni->mrec_lock);
+	err = ntfs_has_system_index_entry(ni);
+	system_index_locked = err > 0;
+	if (!err) {
+		err = ntfs_dir_can_retire_with_unlink(ni);
+		if (err > 0) {
+			retire_now = true;
+			err = 0;
+		}
+	}
+	mutex_unlock(&ni->mrec_lock);
+	if (err < 0)
+		return err;
+	credits = ntfs_delete_transaction_credits(ni, dir_ni);
+	if (credits < 0)
+		return credits;
+	if (retire_now) {
+		int retire_credits = ntfs_mft_record_free_credits(ni->vol);
+
+		if (retire_credits < 0 ||
+		    check_add_overflow(credits, retire_credits, &credits))
+			return retire_credits < 0 ? retire_credits : -EOVERFLOW;
+	}
+	handle = ntfs_log_begin(ni->vol, credits);
+	if (IS_ERR(handle))
+		return PTR_ERR(handle);
+	if (system_index_locked) {
+		mutex_lock(&ni->vol->system_index_lock);
+		err = ntfs_prepare_system_index_removals(ni, &reparse,
+				&object_id);
+		if (err)
+			goto abort_unlocked;
+	}
+	if (retire_now) {
+		mutex_lock(&ni->mrec_writeback_lock);
+		writeback_locked = true;
+	}
+	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+	mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	/* Drop the transaction and metadata locks before attribute writeback. */
+	dirty_attr = find_inode_nowait(VFS_I(ni)->i_sb, ni->mft_no,
+				       ntfs_match_dirty_attr, NULL);
+	if (dirty_attr) {
+		retry = true;
+		err = -EAGAIN;
+		goto rollback;
+	}
+	if (!system_index_locked) {
+		err = ntfs_has_system_index_entry(ni);
+		if (err > 0) {
+			retry = true;
+			err = -EAGAIN;
+		}
+		if (err)
+			goto rollback;
+	}
+	if (retire_now) {
+		err = ntfs_dir_can_retire_with_unlink(ni);
+		if (!err) {
+			retry = true;
+			err = -EAGAIN;
+		}
+		if (err < 0)
+			goto rollback;
+		err = 0;
+	}
+	had_reparse = ni->flags & FILE_ATTR_REPARSE_POINT;
+	err = ntfs_mft_snapshot_take(snapshots, &snapshot_count,
+			ARRAY_SIZE(snapshots), ni, false);
+	if (!err)
+		err = ntfs_mft_snapshot_take(snapshots, &snapshot_count,
+				ARRAY_SIZE(snapshots), dir_ni, true);
+	if (!err && retire_now) {
+		err = xa_insert(&ni->vol->retired_mft_records, ni->mft_no,
+				xa_mk_value(1), GFP_NOFS);
+		if (!err)
+			quarantined = true;
+	}
+	if (!err)
+		err = ntfs_delete(handle, ni, dir_ni, name, name_len, false,
+				&link_count_zero);
+	if (!err && retire_now && !link_count_zero) {
+		xa_erase(&ni->vol->retired_mft_records, ni->mft_no);
+		quarantined = false;
+		retire_now = false;
+	}
+	if (!err && retire_now) {
+		NInoSetBeingDeleted(ni);
+		deletion_started = true;
+		err = ntfs_mft_record_retire_transacted(handle, ni);
+	}
+	if (!err && link_count_zero && system_index_locked) {
+		err = ntfs_delete_reparse_index_transacted(handle, ni, &reparse);
+		if (!err)
+			err = ntfs_delete_object_id_index_transacted(handle, ni,
+					&object_id);
+	}
+	if (err)
+		goto rollback;
+	err = ntfs_log_commit(handle);
+	handle = NULL;
+	if (err)
+		goto rollback;
+	if (retire_now)
+		NInoSetRetired(ni);
+	ntfs_mft_snapshots_release(snapshots, snapshot_count);
+	snapshot_count = 0;
+	if (link_count_zero) {
+		NInoSetBeingDeleted(ni);
+		if (had_reparse) {
+			ni->flags &= ~FILE_ATTR_REPARSE_POINT;
+			NInoSetFileNameDirty(ni);
+			mark_mft_record_dirty(ni);
+		}
+	}
+	mutex_unlock(&dir_ni->mrec_lock);
+	mutex_unlock(&ni->mrec_lock);
+	if (writeback_locked)
+		mutex_unlock(&ni->mrec_writeback_lock);
+	if (system_index_locked)
+		mutex_unlock(&ni->vol->system_index_lock);
+	ntfs_system_index_ctx_put(&object_id);
+	ntfs_system_index_ctx_put(&reparse);
+	if (link_count_zero) {
+		if (retire_now)
+			ntfs_cleanup_deleted_inode(ni);
+		else
+			ntfs_delete_attr_inodes_post_commit(ni);
+	}
+	return 0;
+
+rollback:
+	if (deletion_started)
+		NInoClearBeingDeleted(ni);
+	if (snapshot_count && !deletion_started)
+		ntfs_mft_snapshots_restore(snapshots, snapshot_count);
+	if (handle) {
+		abort_err = ntfs_log_abort(handle);
+		if (abort_err) {
+			err = abort_err;
+			retry = false;
+		}
+	}
+	/* Retirement's home undo contains the already unlinked MFT image. */
+	if (snapshot_count && deletion_started)
+		ntfs_mft_snapshots_restore(snapshots, snapshot_count);
+	if (quarantined)
+		xa_erase(&ni->vol->retired_mft_records, ni->mft_no);
+	ntfs_mft_snapshots_release(snapshots, snapshot_count);
+	mutex_unlock(&dir_ni->mrec_lock);
+	mutex_unlock(&ni->mrec_lock);
+	if (writeback_locked) {
+		mutex_unlock(&ni->mrec_writeback_lock);
+		writeback_locked = false;
+	}
+	if (system_index_locked)
+		mutex_unlock(&ni->vol->system_index_lock);
+	ntfs_system_index_ctx_put(&object_id);
+	ntfs_system_index_ctx_put(&reparse);
+	if (dirty_attr) {
+		if (retry)
+			err = filemap_write_and_wait(dirty_attr->i_mapping);
+		iput(dirty_attr);
+		if (err)
+			return err;
+	}
+	if (retry) {
+		retry = false;
+		snapshot_count = 0;
+		link_count_zero = false;
+		goto retry;
+	}
+	return err;
+
+abort_unlocked:
+	abort_err = ntfs_log_abort(handle);
+	if (abort_err)
+		err = abort_err;
+	mutex_unlock(&ni->vol->system_index_lock);
+	ntfs_system_index_ctx_put(&object_id);
+	ntfs_system_index_ctx_put(&reparse);
 	return err;
 }
 
@@ -2027,7 +2468,7 @@ static int ntfs_unlink(struct inode *dir, struct dentry *dentry)
 
 	ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
 
-	err = ntfs_delete(ni, NTFS_I(dir), uname, uname_len, true);
+	err = ntfs_delete_vfs(ni, NTFS_I(dir), uname, uname_len);
 	if (err)
 		goto out;
 
@@ -2120,7 +2561,7 @@ static int ntfs_rmdir(struct inode *dir, struct dentry *dentry)
 
 	ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
 
-	err = ntfs_delete(ni, NTFS_I(dir), uname, uname_len, true);
+	err = ntfs_delete_vfs(ni, NTFS_I(dir), uname, uname_len);
 	if (err)
 		goto out;
 
@@ -2377,7 +2818,8 @@ static int ntfs_rename(const struct mnt_idmap *idmap, struct inode *old_dir,
 				goto err_out;
 		}
 
-		err = ntfs_delete(new_ni, new_dir_ni, uname_new, new_name_len, false);
+		err = ntfs_delete(NULL, new_ni, new_dir_ni, uname_new, new_name_len,
+				false, NULL);
 		if (err)
 			goto err_out;
 	}
@@ -2387,13 +2829,15 @@ static int ntfs_rename(const struct mnt_idmap *idmap, struct inode *old_dir,
 	if (err)
 		goto err_out;
 
-	err = ntfs_delete(old_ni, old_dir_ni, uname_old, old_name_len, false);
+	err = ntfs_delete(NULL, old_ni, old_dir_ni, uname_old, old_name_len,
+				false, NULL);
 	if (err) {
 		int err2;
 
 		ntfs_error(sb, "Failed to delete old ntfs inode(%llu) in old dir, err : %d\n",
 				old_ni->mft_no, err);
-		err2 = ntfs_delete(old_ni, new_dir_ni, uname_new, new_name_len, false);
+		err2 = ntfs_delete(NULL, old_ni, new_dir_ni, uname_new, new_name_len,
+				false, NULL);
 		if (err2)
 			ntfs_error(sb, "Failed to delete old ntfs inode in new dir, err : %d\n",
 					err2);
