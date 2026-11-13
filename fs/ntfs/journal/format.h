@@ -504,6 +504,79 @@ struct ntfs_lcn_range {
 	__le64 len;
 } __packed;
 
+struct ntfs_open_attr_entry_disk32 {
+	__le32 next;
+	__le32 ptr;
+	__le64 mref;
+	__le64 open_record_lsn;
+	u8 is_dirty_pages;
+	u8 is_attr_name;
+	u8 reserved0[2];
+	__le32 type;
+	u8 name_len;
+	u8 reserved1[3];
+	__le32 attribute_name;
+	__le32 bytes_per_index;
+} __packed;
+
+static_assert(sizeof(struct ntfs_open_attr_entry_disk32) == 0x2c);
+
+struct ntfs_dirty_page_entry32 {
+	__le32 next;
+	__le32 target_attr;
+	__le32 transfer_len;
+	__le32 lcns_follow;
+	__le32 reserved;
+	__le32 vcn_low;
+	__le32 vcn_high;
+	__le32 oldest_lsn_low;
+	__le32 oldest_lsn_high;
+	__le32 page_lcns[];
+} __packed;
+
+static_assert(sizeof(struct ntfs_dirty_page_entry32) == 0x24);
+
+/*
+ * struct ntfs_file_name_dup_info - Logged $FILE_NAME duplicate-info subset
+ *
+ * Matches the timestamp, size, and attribute portion of a FILE_NAME attribute
+ * that certain rename/index update records need to copy into directory entries.
+ *
+ * @creation_time:        File creation timestamp.
+ * @last_data_change_time:
+ *                        Last data modification timestamp.
+ * @last_mft_change_time: Last metadata change timestamp.
+ * @last_access_time:     Last access timestamp.
+ * @allocated_size:       Allocated size copied into the directory entry.
+ * @data_size:            Logical data size copied into the directory entry.
+ * @file_attributes:      FILE_ATTR_* bitmask copied into the directory entry.
+ * @type.ea.packed_ea_size:
+ *                        Packed EA size when the duplicate-info represents EA
+ *                        metadata.
+ * @type.ea.reserved:     Reserved padding in the EA view.
+ * @type.rp.reparse_point_tag:
+ *                        Reparse point tag when the duplicate-info describes a
+ *                        reparse point entry.
+ */
+struct ntfs_file_name_dup_info {
+	__le64 creation_time;
+	__le64 last_data_change_time;
+	__le64 last_mft_change_time;
+	__le64 last_access_time;
+	__le64 allocated_size;
+	__le64 data_size;
+	__le32 file_attributes;
+	union {
+		struct {
+			__le16 packed_ea_size;
+			__le16 reserved;
+		} __packed ea;
+		struct {
+			__le32 reparse_point_tag;
+		} __packed rp;
+	} __packed type;
+} __packed;
+
 static_assert(sizeof(struct ntfs_lfs_record_hdr) == 0x30);
 static_assert(sizeof(struct ntfs_log_rec_hdr) == 0x20);
 static_assert(sizeof(struct ntfs_record_page_hdr) == 0x28);

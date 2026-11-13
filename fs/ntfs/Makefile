@@ -8,7 +8,7 @@ ntfs-y := aops.o attrib.o collate.o dir.o file.o index.o inode.o \
 	  iomap.o debug.o sysctl.o object_id.o bdev-io.o named_stream.o
 
 ntfs-y += $(addprefix journal/, logfile.o writer.o transaction.o \
-				checkpoint.o encode.o stats.o)
+				checkpoint.o encode.o replay.o apply.o stats.o)
 
 ntfs-$(CONFIG_NTFS_FS_WOF_COMPRESSION) += wof.o \
 	lib/decompress_common.o lib/lzx_decompress.o lib/xpress_decompress.o
