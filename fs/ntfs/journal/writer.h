@@ -17,6 +17,10 @@
 #include "format.h"
 #include "stats.h"
 
+#define ntfs_log_kvmemdup kvmemdup
+
+#define NTFS_LOG_DEFERRED_FLUSH_MS	100
+
 struct ntfs_log_open_attr {
 	struct list_head list;
 	struct hlist_node hash_node;
@@ -307,5 +311,40 @@ struct ntfs_log {
 	bool checkpoint_collecting;
 	unsigned long commit_interval;
 };
+
+static inline bool ntfs_log_lsn_before_eq(const struct ntfs_logfile_layout *layout,
+		u64 first_lsn, u64 second_lsn)
+{
+	u64 sequence_mask;
+	u64 first_sequence;
+	u64 second_sequence;
+	u64 sequence_delta;
+
+	first_sequence = first_lsn >> layout->file_data_bits;
+	second_sequence = second_lsn >> layout->file_data_bits;
+	if (first_sequence == second_sequence)
+		return first_lsn <= second_lsn;
+	sequence_mask = (1ULL << layout->seq_num_bits) - 1;
+	sequence_delta = (second_sequence - first_sequence) & sequence_mask;
+	return sequence_delta && sequence_delta <= sequence_mask / 2;
+}
+
+/* Writer and durability tracking. */
+void ntfs_log_abort_writer(struct ntfs_log *log, int err);
+int ntfs_log_flush(struct ntfs_volume *vol);
+int ntfs_log_wait_lsn_pinned(struct ntfs_log *log, u64 required_lsn);
+void ntfs_log_handle_touch_mft(struct ntfs_log_handle *handle,
+		u64 mft_no);
+void ntfs_log_note_mft_commit(struct ntfs_log *log, u64 mft_no,
+		u64 lsn);
+void ntfs_log_publish_mft_commit(struct ntfs_log_handle *handle);
+int ntfs_log_track_inode(struct ntfs_log_handle *handle, struct inode *vi,
+		u64 required_lsn);
+int ntfs_log_reserve_pages(struct ntfs_log *log, u32 nr_pages,
+		u64 *record_lsn, u64 *next_lsn);
+int ntfs_log_seal_pending_page(struct ntfs_log *log);
+void ntfs_log_aggregate_reset(struct ntfs_log *log);
+int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
+		bool allow_delay, bool *flushed);
 
 #endif /* _LINUX_NTFS_JOURNAL_WRITER_H */
