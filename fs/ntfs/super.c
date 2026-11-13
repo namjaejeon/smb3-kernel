@@ -3125,6 +3125,12 @@ static int __init init_ntfs_fs(void)
 		goto sysctl_err_out;
 	}
 
+	err = ntfs_log_replay_stats_init();
+	if (err) {
+		pr_crit("Failed to initialize LogFile replay statistics!\n");
+		goto replay_stats_err_out;
+	}
+
 	err = register_filesystem(&ntfs_fs_type);
 	if (!err) {
 		ntfs_debug("NTFS driver registered successfully.");
@@ -3132,6 +3138,8 @@ static int __init init_ntfs_fs(void)
 	}
 	pr_crit("Failed to register NTFS filesystem driver!\n");
 
+	ntfs_log_replay_stats_exit();
+replay_stats_err_out:
 	/* Unregister the ntfs sysctls. */
 	ntfs_sysctl(0);
 sysctl_err_out:
@@ -3158,6 +3166,7 @@ static void __exit exit_ntfs_fs(void)
 	ntfs_debug("Unregistering NTFS driver.");
 
 	unregister_filesystem(&ntfs_fs_type);
+	ntfs_log_replay_stats_exit();
 
 	/*
 	 * Make sure all delayed rcu free inodes are flushed before we
