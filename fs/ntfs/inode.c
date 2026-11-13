@@ -181,7 +181,7 @@ static int ntfs_init_locked_inode(struct inode *vi, void *data)
 	return 0;
 }
 
-static int ntfs_read_locked_inode(struct inode *vi);
+static int ntfs_read_locked_inode(struct inode *vi, bool orphan);
 static int ntfs_read_locked_attr_inode(struct inode *base_vi, struct inode *vi);
 static int ntfs_read_locked_index_inode(struct inode *base_vi,
 		struct inode *vi);
@@ -222,7 +222,7 @@ struct inode *ntfs_iget(struct super_block *sb, u64 mft_no)
 
 	/* If this is a freshly allocated inode, need to read it now. */
 	if (inode_state_read_once(vi) & I_NEW) {
-		err = ntfs_read_locked_inode(vi);
+		err = ntfs_read_locked_inode(vi, false);
 		if (err) {
 			remove_inode_hash(vi);
 			discard_new_inode(vi);
@@ -846,7 +846,7 @@ static bool ntfs_sparse_compression_unit_invalid(struct inode *vi,
  *
  * Return 0 on success and -errno on error.
  */
-static int ntfs_read_locked_inode(struct inode *vi)
+static int ntfs_read_locked_inode(struct inode *vi, bool orphan)
 {
 	struct ntfs_volume *vol = NTFS_SB(vi->i_sb);
 	struct ntfs_inode *ni = NTFS_I(vi);
@@ -885,6 +885,13 @@ static int ntfs_read_locked_inode(struct inode *vi)
 	if (vi->i_ino != FILE_MFT)
 		ntfs_init_big_inode(vi);
 
+	/* Replay may instantiate an inode before its EA updates are complete. */
+	if (NVolReplaying(vol)) {
+		spin_lock(&vi->i_lock);
+		inode_state_set(vi, I_DONTCACHE);
+		spin_unlock(&vi->i_lock);
+	}
+
 	m = map_mft_record(ni);
 	if (IS_ERR(m)) {
 		err = PTR_ERR(m);
@@ -913,10 +920,18 @@ static int ntfs_read_locked_inode(struct inode *vi)
 	vi->i_generation = ni->seq_no = le16_to_cpu(m->sequence_number);
 
 	if (le16_to_cpu(m->link_count) < 1) {
-		ntfs_error(vi->i_sb, "Inode link count is 0!");
-		goto unm_err_out;
+		if (!orphan) {
+			ntfs_error(vi->i_sb, "Inode link count is 0!");
+			goto unm_err_out;
+		}
+	} else {
+		if (orphan) {
+			err = -ESTALE;
+			vol_err = false;
+			goto unm_err_out;
+		}
+		set_nlink(vi, le16_to_cpu(m->link_count));
 	}
-	set_nlink(vi, le16_to_cpu(m->link_count));
 
 	/* If read-only, no one gets write permissions. */
 	if (IS_RDONLY(vi))
@@ -1043,13 +1058,30 @@ static int ntfs_read_locked_inode(struct inode *vi)
 		}
 	}
 skip_attr_list_load:
+	if (orphan) {
+		/*
+		 * Recovery only needs the attribute list and raw records.  In
+		 * particular, the unnamed DATA attribute may already be gone.
+		 * Keep the unhashed VFS inode linked until initialization and
+		 * retirement complete so a failed load cannot invoke deletion.
+		 */
+		vi->i_mode |= (m->flags & MFT_RECORD_IS_DIRECTORY) ?
+			S_IFDIR : S_IFREG;
+		ni->type = AT_DATA;
+		ni->data_size = 0;
+		ntfs_attr_put_search_ctx(ctx);
+		unmap_mft_record(ni);
+		return 0;
+	}
 	err = ntfs_attr_lookup(AT_EA_INFORMATION, NULL, 0, 0, 0, NULL, 0, ctx);
 	if (!err) {
 		NInoSetHasEA(ni);
 		ntfs_ea_get_wsl_inode(vi, &dev, flags, &has_lxmod);
-		err = ntfs_ea_get_linuxflags(vi);
-		if (err)
-			goto unm_err_out;
+		if (!NVolReplaying(vol)) {
+			err = ntfs_ea_get_linuxflags(vi);
+			if (err)
+				goto unm_err_out;
+		}
 	} else if (err != -ENOENT) {
 		goto unm_err_out;
 	}
@@ -1113,8 +1145,20 @@ view_index_meta:
 		err = ntfs_attr_lookup(AT_INDEX_ROOT, name, name_len, CASE_SENSITIVE,
 				0, NULL, 0, ctx);
 		if (unlikely(err)) {
-			if (err == -ENOENT)
-				ntfs_error(vi->i_sb, "$INDEX_ROOT attribute is missing.");
+			if (err == -ENOENT) {
+				/*
+				 * During $LogFile replay a directory record can be
+				 * momentarily inconsistent -- its $INDEX_ROOT was
+				 * just deleted and the replacement has not been
+				 * re-created yet.  ntfs_iget() tolerates this (see
+				 * the NVolReplaying() handling there), so do not
+				 * shout about an expected transient state.
+				 */
+				if (NVolReplaying(vol))
+					ntfs_debug("$INDEX_ROOT attribute is missing during replay.");
+				else
+					ntfs_error(vi->i_sb, "$INDEX_ROOT attribute is missing.");
+			}
 			goto unm_err_out;
 		}
 		a = ctx->attr;
@@ -1222,6 +1266,7 @@ view_index_meta:
 		ni->name_len = name_len;
 		vi->i_size = ni->initialized_size = ni->data_size =
 			le32_to_cpu(a->data.resident.value_length);
+		ni->zeroed_size = ni->data_size;
 		ni->allocated_size = (ni->data_size + 7) & ~7;
 		/* We are done with the mft record, so we release it. */
 		ntfs_attr_put_search_ctx(ctx);
@@ -1367,10 +1412,12 @@ view_index_meta:
 				goto unm_err_out;
 			vi->i_size = ni->data_size = le64_to_cpu(a->data.non_resident.data_size);
 			ni->initialized_size = le64_to_cpu(a->data.non_resident.initialized_size);
+			ni->zeroed_size = ni->initialized_size;
 			ni->allocated_size = le64_to_cpu(a->data.non_resident.allocated_size);
 		} else { /* Resident attribute. */
 			vi->i_size = ni->data_size = ni->initialized_size = le32_to_cpu(
 					a->data.resident.value_length);
+			ni->zeroed_size = ni->data_size;
 			ni->allocated_size = le32_to_cpu(a->length) -
 					le16_to_cpu(
 					a->data.resident.value_offset);
@@ -1436,7 +1483,8 @@ unm_err_out:
 		unmap_mft_record(ni);
 err_out:
 	if (err != -EOPNOTSUPP && err != -ENOMEM &&
-	    err != -EINTR && err != -ERESTARTSYS && vol_err == true) {
+	    err != -EINTR && err != -ERESTARTSYS && vol_err == true &&
+	    !NVolReplaying(vol)) {
 		ntfs_error(vol->sb,
 			"Failed with error code %i.  Marking corrupt inode 0x%llx as bad.  Run chkdsk.",
 			err, ni->mft_no);
@@ -1605,6 +1653,7 @@ static int ntfs_read_locked_attr_inode(struct inode *base_vi, struct inode *vi)
 		}
 		vi->i_size = ni->initialized_size = ni->data_size = le32_to_cpu(
 				a->data.resident.value_length);
+		ni->zeroed_size = ni->data_size;
 		ni->allocated_size = le32_to_cpu(a->length) -
 				le16_to_cpu(a->data.resident.value_offset);
 		if (vi->i_size > ni->allocated_size) {
@@ -1662,6 +1711,7 @@ static int ntfs_read_locked_attr_inode(struct inode *base_vi, struct inode *vi)
 			goto unm_err_out;
 		vi->i_size = ni->data_size = le64_to_cpu(a->data.non_resident.data_size);
 		ni->initialized_size = le64_to_cpu(a->data.non_resident.initialized_size);
+		ni->zeroed_size = ni->initialized_size;
 		ni->allocated_size = le64_to_cpu(a->data.non_resident.allocated_size);
 	}
 	vi->i_mapping->a_ops = &ntfs_aops;
@@ -1783,8 +1833,14 @@ static int ntfs_read_locked_index_inode(struct inode *base_vi, struct inode *vi)
 	err = ntfs_attr_lookup(AT_INDEX_ROOT, ni->name, ni->name_len,
 			CASE_SENSITIVE, 0, NULL, 0, ctx);
 	if (unlikely(err)) {
-		if (err == -ENOENT)
-			ntfs_error(vi->i_sb, "$INDEX_ROOT attribute is missing.");
+		if (err == -ENOENT) {
+			/* Expected transient state during replay. See the
+			 * matching handling in ntfs_read_locked_inode(). */
+			if (NVolReplaying(vol))
+				ntfs_debug("$INDEX_ROOT attribute is missing during replay.");
+			else
+				ntfs_error(vi->i_sb, "$INDEX_ROOT attribute is missing.");
+		}
 		goto unm_err_out;
 	}
 	a = ctx->attr;
@@ -1900,6 +1956,7 @@ static int ntfs_read_locked_index_inode(struct inode *base_vi, struct inode *vi)
 		goto unm_err_out;
 	vi->i_size = ni->data_size = le64_to_cpu(a->data.non_resident.data_size);
 	ni->initialized_size = le64_to_cpu(a->data.non_resident.initialized_size);
+	ni->zeroed_size = ni->initialized_size;
 	ni->allocated_size = le64_to_cpu(a->data.non_resident.allocated_size);
 	/*
 	 * We are done with the mft record, so we release it.  Otherwise
@@ -2361,6 +2418,7 @@ int ntfs_read_inode_mount(struct inode *vi)
 			/* Fill in the inode size. */
 			vi->i_size = le64_to_cpu(a->data.non_resident.data_size);
 			ni->initialized_size = le64_to_cpu(a->data.non_resident.initialized_size);
+			ni->zeroed_size = ni->initialized_size;
 			ni->allocated_size = le64_to_cpu(a->data.non_resident.allocated_size);
 			/*
 			 * Records between allocated_size and data_size are not
@@ -2400,7 +2458,7 @@ int ntfs_read_inode_mount(struct inode *vi)
 			 * ntfs_read_inode() on extents of $MFT/$DATA. But lets
 			 * hope this never happens...
 			 */
-			err = ntfs_read_locked_inode(vi);
+			err = ntfs_read_locked_inode(vi, false);
 			if (err) {
 				ntfs_error(sb, "ntfs_read_inode() of $MFT failed.\n");
 				NVolClearMftBootstrap(vol);
