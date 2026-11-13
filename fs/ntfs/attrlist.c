@@ -9,10 +9,526 @@
  * Copyright (c) 2025 LG Electronics Co., Ltd.
  */
 
+#include <linux/version.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/vmalloc.h>
+
 #include "mft.h"
 #include "attrib.h"
 #include "attrlist.h"
 #include "lcnalloc.h"
+#include "journal.h"
+
+#define ntfs_attrlist_kvmemdup kvmemdup
+
+struct ntfs_attrlist_home_undo {
+	struct ntfs_inode *ni;
+	u8 *attr_list;
+	u8 *mrec;
+	u32 attr_list_size;
+	bool has_attr_list;
+	bool attr_list_dirty;
+	bool attr_list_nonresident;
+	bool mft_dirty;
+};
+
+struct ntfs_attrlist_stream_home_undo {
+	struct inode *vi;
+	bool vi_held;
+	u8 *value;
+	struct runlist_element *runlist;
+	size_t runlist_count;
+	int runlist_hint;
+	u32 value_size;
+	s64 allocated_size;
+	s64 data_size;
+	s64 initialized_size;
+	s64 zeroed_size;
+	loff_t i_size;
+	blkcnt_t vi_i_blocks;
+};
+
+static int ntfs_attrlist_stream_validate_runlist(struct ntfs_volume *vol,
+		const struct runlist_element *runlist, size_t runlist_count,
+		int runlist_hint, s64 allocated_size);
+
+static __maybe_unused int ntfs_attrlist_stream_validate_sizes(struct inode *vi,
+		s64 allocated_size, u32 value_size)
+{
+	struct ntfs_inode *ni;
+	unsigned long flags;
+	bool invalid;
+
+	if (!vi || allocated_size <= 0 || allocated_size < value_size)
+		return -EIO;
+	ni = NTFS_I(vi);
+	read_lock_irqsave(&ni->size_lock, flags);
+	invalid = ni->allocated_size != allocated_size ||
+		ni->data_size != value_size ||
+		ni->initialized_size != value_size ||
+		ni->zeroed_size != value_size || i_size_read(vi) != value_size;
+	if (!invalid && (u64)vi->i_blocks != ((u64)allocated_size >> 9))
+		invalid = true;
+	read_unlock_irqrestore(&ni->size_lock, flags);
+	return invalid ? -EIO : 0;
+}
+
+static __maybe_unused int ntfs_attrlist_validate_allocated_runlist(
+		struct ntfs_volume *vol, const struct runlist_element *runlist,
+		s64 start_vcn, s64 cluster_count, size_t *runlist_count)
+{
+	s64 end_vcn;
+	s64 expected_vcn;
+	size_t i;
+
+	if (!vol || !runlist || !runlist_count || vol->nr_clusters <= 0 ||
+	    start_vcn < 0 ||
+	    cluster_count <= 0 || cluster_count > SIZE_MAX - 1 ||
+	    check_add_overflow(start_vcn, cluster_count, &end_vcn))
+		return -EIO;
+	expected_vcn = start_vcn;
+	for (i = 0; i <= (size_t)cluster_count; i++) {
+		const struct runlist_element *rl = &runlist[i];
+
+		if (!rl->length) {
+			if (!i || rl->vcn != end_vcn || rl->lcn != LCN_ENOENT ||
+			    expected_vcn != end_vcn)
+				return -EIO;
+			*runlist_count = i + 1;
+			return 0;
+		}
+		if (rl->vcn != expected_vcn || rl->lcn < 0 || rl->length < 0 ||
+		    rl->length > end_vcn - expected_vcn ||
+		    rl->lcn > vol->nr_clusters - rl->length)
+			return -EIO;
+		expected_vcn += rl->length;
+	}
+	return -EIO;
+}
+
+static int ntfs_attrlist_validate_value(const u8 *value, u32 value_size)
+{
+	const u8 *end;
+	const u8 *pos;
+
+	if (!value || !value_size || value_size > 256 * 1024)
+		return -EIO;
+	pos = value;
+	end = value + value_size;
+	while (pos < end) {
+		const struct attr_list_entry *ale;
+		u32 entry_len;
+		u32 name_bytes;
+		u32 remaining = end - pos;
+
+		if (remaining < sizeof(*ale))
+			return -EIO;
+		ale = (const struct attr_list_entry *)pos;
+		entry_len = le16_to_cpu(ale->length);
+		name_bytes = ale->name_length * sizeof(__le16);
+		if (entry_len < sizeof(*ale) || !IS_ALIGNED(entry_len, 8) ||
+		    entry_len > remaining || ale->name_offset > entry_len ||
+		    (ale->name_length && ale->name_offset <
+			    offsetof(struct attr_list_entry, name)) ||
+		    name_bytes > entry_len - ale->name_offset)
+			return -EIO;
+		pos += entry_len;
+	}
+	return pos == end ? 0 : -EIO;
+}
+
+static __maybe_unused void ntfs_attrlist_changed_range(const u8 *old_value,
+		const u8 *new_value, u32 bytes, u32 *start, u32 *end)
+{
+	u32 first = 0;
+	u32 last = bytes;
+
+	while (first < bytes && old_value[first] == new_value[first])
+		first++;
+	while (last > first && old_value[last - 1] == new_value[last - 1])
+		last--;
+	*start = first;
+	*end = last;
+}
+
+static int ntfs_attrlist_stream_home_restore(void *data)
+{
+	struct ntfs_attrlist_stream_home_undo *undo = data;
+	struct ntfs_inode *ni;
+	unsigned long flags;
+	s64 written;
+	int err;
+
+	if (!undo || !undo->vi || !undo->value || !undo->value_size ||
+	    undo->value_size > 256 * 1024)
+		return -EINVAL;
+	ni = NTFS_I(undo->vi);
+	if (!NInoNonResident(ni) ||
+	    undo->allocated_size > 256 * 1024 ||
+	    undo->allocated_size < (s64)undo->value_size ||
+	    undo->data_size != undo->value_size ||
+	    undo->initialized_size != undo->value_size ||
+	    undo->zeroed_size != undo->value_size ||
+	    undo->i_size != undo->value_size ||
+	    (u64)undo->vi_i_blocks != ((u64)undo->allocated_size >> 9))
+		return -EIO;
+	err = ntfs_attrlist_validate_value(undo->value, undo->value_size);
+	if (err)
+		return err;
+	err = ntfs_attrlist_stream_validate_runlist(ni->vol, undo->runlist,
+			undo->runlist_count, undo->runlist_hint,
+			undo->allocated_size);
+	if (err)
+		return err;
+	err = ntfs_cluster_free_from_rl_preflight(ni->vol, undo->runlist);
+	if (err)
+		return err;
+
+	down_write(&ni->runlist.lock);
+	kvfree(ni->runlist.rl);
+	ni->runlist.rl = undo->runlist;
+	undo->runlist = NULL;
+	ni->runlist.count = undo->runlist_count;
+	ni->runlist.rl_hint = undo->runlist_hint;
+	write_lock_irqsave(&ni->size_lock, flags);
+	ni->allocated_size = undo->allocated_size;
+	ni->data_size = undo->data_size;
+	ni->initialized_size = undo->initialized_size;
+	ni->zeroed_size = undo->zeroed_size;
+	i_size_write(undo->vi, undo->i_size);
+	undo->vi->i_blocks = undo->vi_i_blocks;
+	write_unlock_irqrestore(&ni->size_lock, flags);
+	up_write(&ni->runlist.lock);
+	truncate_inode_pages(undo->vi->i_mapping, undo->i_size);
+	written = ntfs_inode_attr_pwrite(undo->vi, 0, undo->value_size,
+			undo->value, true);
+	if (written == undo->value_size)
+		return 0;
+	return written < 0 ? written : -EIO;
+}
+
+static void ntfs_attrlist_stream_home_release(void *data)
+{
+	struct ntfs_attrlist_stream_home_undo *undo = data;
+
+	kvfree(undo->runlist);
+	ntfs_home_undo_iput(undo->vi, undo->vi_held);
+	kvfree(undo->value);
+	kfree(undo);
+}
+
+static int ntfs_attrlist_stream_validate_runlist(struct ntfs_volume *vol,
+		const struct runlist_element *runlist, size_t runlist_count,
+		int runlist_hint, s64 allocated_size)
+{
+	u64 clusters;
+	u64 expected_vcn = 0;
+	size_t i;
+
+	if (!vol || !runlist || runlist_count < 2 ||
+	    runlist_count > INT_MAX || runlist_hint < -1 ||
+	    runlist_hint >= (int)runlist_count - 1 || allocated_size <= 0 ||
+	    !IS_ALIGNED(allocated_size, vol->cluster_size) ||
+	    vol->nr_clusters <= 0)
+		return -EIO;
+	clusters = allocated_size >> vol->cluster_size_bits;
+	for (i = 0; i < runlist_count; i++) {
+		const struct runlist_element *rl = &runlist[i];
+		s64 end_lcn;
+		u64 next_vcn;
+
+		if (!rl->length) {
+			if (i + 1 != runlist_count || rl->vcn != clusters ||
+			    rl->lcn != LCN_ENOENT || expected_vcn != clusters)
+				return -EIO;
+			return 0;
+		}
+		if (rl->vcn < 0 || rl->lcn < 0 || rl->length < 0 ||
+		    (u64)rl->vcn != expected_vcn ||
+		    check_add_overflow(rl->lcn, rl->length, &end_lcn) ||
+		    end_lcn > vol->nr_clusters ||
+		    check_add_overflow(expected_vcn, (u64)rl->length,
+			    &next_vcn) || next_vcn > clusters)
+			return -EIO;
+		expected_vcn = next_vcn;
+	}
+	return -EIO;
+}
+
+static int ntfs_attrlist_stream_register_home_undo(
+		struct ntfs_log_handle *handle, struct inode *vi,
+		const u8 *value, u32 value_size)
+{
+	struct ntfs_attrlist_stream_home_undo *undo;
+	struct ntfs_inode *base_ni;
+	struct ntfs_inode *ni;
+	unsigned long flags;
+	size_t bytes;
+	int err;
+
+	if (!handle || !vi || !value || !value_size || value_size > 256 * 1024)
+		return -EINVAL;
+	err = ntfs_attrlist_validate_value(value, value_size);
+	if (err)
+		return err;
+	undo = kzalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	undo->value = ntfs_attrlist_kvmemdup(value, value_size, GFP_NOFS);
+	if (!undo->value) {
+		kfree(undo);
+		return -ENOMEM;
+	}
+	ni = NTFS_I(vi);
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni) {
+		kvfree(undo->value);
+		kfree(undo);
+		return -EINVAL;
+	}
+	down_read(&ni->runlist.lock);
+	if ((ni->runlist.count && !ni->runlist.rl) ||
+	    (ni->runlist.count && check_mul_overflow(ni->runlist.count,
+			    sizeof(*ni->runlist.rl), &bytes))) {
+		up_read(&ni->runlist.lock);
+		kvfree(undo->value);
+		kfree(undo);
+		return -EOVERFLOW;
+	}
+	if (ni->runlist.count) {
+		undo->runlist = ntfs_attrlist_kvmemdup(ni->runlist.rl, bytes,
+				GFP_NOFS);
+		if (!undo->runlist) {
+			up_read(&ni->runlist.lock);
+			kvfree(undo->value);
+			kfree(undo);
+			return -ENOMEM;
+		}
+	}
+	undo->value_size = value_size;
+	undo->runlist_count = ni->runlist.count;
+	undo->runlist_hint = ni->runlist.rl_hint;
+	read_lock_irqsave(&ni->size_lock, flags);
+	undo->allocated_size = ni->allocated_size;
+	undo->data_size = ni->data_size;
+	undo->initialized_size = ni->initialized_size;
+	undo->zeroed_size = ni->zeroed_size;
+	undo->i_size = i_size_read(vi);
+	undo->vi_i_blocks = vi->i_blocks;
+	read_unlock_irqrestore(&ni->size_lock, flags);
+	if (!NInoNonResident(ni) ||
+	    undo->allocated_size > 256 * 1024 ||
+	    undo->allocated_size < (s64)value_size ||
+	    undo->data_size != value_size ||
+	    undo->initialized_size != value_size ||
+	    undo->zeroed_size != value_size || undo->i_size != value_size) {
+		up_read(&ni->runlist.lock);
+		kvfree(undo->runlist);
+		kvfree(undo->value);
+		kfree(undo);
+		return -EIO;
+	}
+	err = ntfs_attrlist_stream_validate_runlist(ni->vol, undo->runlist,
+			undo->runlist_count, undo->runlist_hint,
+			undo->allocated_size);
+	if (!err && (u64)undo->vi_i_blocks !=
+			((u64)undo->allocated_size >> 9))
+		err = -EIO;
+	if (!err)
+		err = ntfs_cluster_free_from_rl_preflight(ni->vol,
+				undo->runlist);
+	if (err) {
+		up_read(&ni->runlist.lock);
+		kvfree(undo->runlist);
+		kvfree(undo->value);
+		kfree(undo);
+		return err;
+	}
+	up_read(&ni->runlist.lock);
+	undo->vi_held = ntfs_home_undo_igrab(vi);
+	undo->vi = vi;
+	err = ntfs_log_register_home_undo(handle,
+			ntfs_attrlist_stream_home_restore,
+			ntfs_attrlist_stream_home_release, undo);
+	if (err)
+		ntfs_attrlist_stream_home_release(undo);
+	return err;
+}
+
+static int ntfs_attrlist_home_restore(void *data)
+{
+	struct ntfs_attrlist_home_undo *undo = data;
+	struct ntfs_inode *ni = undo->ni;
+	struct mft_record *mrec;
+	int err;
+
+	kvfree(ni->attr_list);
+	ni->attr_list = undo->attr_list;
+	undo->attr_list = NULL;
+	ni->attr_list_size = undo->attr_list_size;
+	if (undo->has_attr_list)
+		NInoSetAttrList(ni);
+	else
+		NInoClearAttrList(ni);
+	if (undo->attr_list_dirty)
+		NInoSetAttrListDirty(ni);
+	else
+		NInoClearAttrListDirty(ni);
+	if (undo->attr_list_nonresident)
+		NInoSetAttrListNonResident(ni);
+	else
+		NInoClearAttrListNonResident(ni);
+
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	memcpy(mrec, undo->mrec, ni->vol->mft_record_size);
+	err = ntfs_prepare_mft_record_write(ni);
+	if (err)
+		goto out_unmap;
+	NInoSetDirty(ni);
+	err = write_mft_record(ni, mrec, 1);
+	if (!err && undo->mft_dirty)
+		NInoSetDirty(ni);
+out_unmap:
+	unmap_mft_record(ni);
+	return err;
+}
+
+static void ntfs_attrlist_home_release(void *data)
+{
+	struct ntfs_attrlist_home_undo *undo = data;
+
+	kvfree(undo->attr_list);
+	kfree(undo->mrec);
+	kfree(undo);
+}
+
+static int ntfs_attrlist_register_home_undo(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni)
+{
+	struct ntfs_attrlist_home_undo *undo;
+	struct mft_record *mrec;
+	int err;
+
+	if (!handle || !ni || (ni->attr_list_size && !ni->attr_list))
+		return -EINVAL;
+	undo = kzalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	if (ni->attr_list_size) {
+		undo->attr_list = ntfs_attrlist_kvmemdup(ni->attr_list,
+				ni->attr_list_size, GFP_NOFS);
+		if (!undo->attr_list) {
+			kfree(undo);
+			return -ENOMEM;
+		}
+	}
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec)) {
+		err = PTR_ERR(mrec);
+		goto out_release;
+	}
+	undo->mrec = kmemdup(mrec, ni->vol->mft_record_size, GFP_NOFS);
+	unmap_mft_record(ni);
+	if (!undo->mrec) {
+		err = -ENOMEM;
+		goto out_release;
+	}
+	undo->ni = ni;
+	undo->attr_list_size = ni->attr_list_size;
+	undo->has_attr_list = NInoAttrList(ni);
+	undo->attr_list_dirty = NInoAttrListDirty(ni);
+	undo->attr_list_nonresident = NInoAttrListNonResident(ni);
+	undo->mft_dirty = NInoDirty(ni);
+	err = ntfs_log_register_home_undo(handle, ntfs_attrlist_home_restore,
+			ntfs_attrlist_home_release, undo);
+	if (!err)
+		return 0;
+out_release:
+	ntfs_attrlist_home_release(undo);
+	return err;
+}
+
+static __maybe_unused int ntfs_attrlist_build(struct ntfs_inode *ni, u8 **list_out,
+		u32 *size_out)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct attr_list_entry *ale;
+	struct mft_record *mrec;
+	u8 *list = NULL;
+	u32 list_size = 0;
+	int err;
+
+	if (!ni || !list_out || !size_out || NInoAttrList(ni) || ni->nr_extents)
+		return -EINVAL;
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	ctx = ntfs_attr_get_search_ctx(ni, mrec);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		goto out_unmap;
+	}
+	while (!(err = ntfs_attr_lookup(AT_UNUSED, NULL, 0, 0, 0, NULL, 0,
+			ctx))) {
+		u32 entry_size = ALIGN(sizeof(*ale) +
+				ctx->attr->name_length * sizeof(__le16), 8);
+
+		if (ctx->attr->type == AT_ATTRIBUTE_LIST ||
+		    check_add_overflow(list_size, entry_size, &list_size) ||
+		    list_size > 256 * 1024) {
+			err = -E2BIG;
+			goto out_ctx;
+		}
+	}
+	if (err != -ENOENT)
+		goto out_ctx;
+	if (!list_size) {
+		err = -EIO;
+		goto out_ctx;
+	}
+	list = kvzalloc(list_size, GFP_NOFS);
+	if (!list) {
+		err = -ENOMEM;
+		goto out_ctx;
+	}
+	ntfs_attr_reinit_search_ctx(ctx);
+	ale = (struct attr_list_entry *)list;
+	while (!(err = ntfs_attr_lookup(AT_UNUSED, NULL, 0, 0, 0, NULL, 0,
+			ctx))) {
+		u16 entry_size = ALIGN(sizeof(*ale) +
+				ctx->attr->name_length * sizeof(__le16), 8);
+
+		ale->type = ctx->attr->type;
+		ale->length = cpu_to_le16(entry_size);
+		ale->name_length = ctx->attr->name_length;
+		ale->name_offset = offsetof(struct attr_list_entry, name);
+		ale->lowest_vcn = ctx->attr->non_resident ?
+			ctx->attr->data.non_resident.lowest_vcn : 0;
+		ale->mft_reference = MK_LE_MREF(ni->mft_no,
+				le16_to_cpu(mrec->sequence_number));
+		ale->instance = ctx->attr->instance;
+		if (ale->name_length)
+			memcpy(ale->name, (u8 *)ctx->attr +
+					le16_to_cpu(ctx->attr->name_offset),
+					ale->name_length * sizeof(__le16));
+		ale = (struct attr_list_entry *)((u8 *)ale + entry_size);
+	}
+	if (err != -ENOENT) {
+		kvfree(list);
+		goto out_ctx;
+	}
+	*list_out = list;
+	*size_out = list_size;
+	err = 0;
+out_ctx:
+	ntfs_attr_put_search_ctx(ctx);
+out_unmap:
+	unmap_mft_record(ni);
+	return err;
+}
 
 /*
  * ntfs_attrlist_need - check whether inode need attribute list
@@ -214,6 +730,284 @@ out_free_data:
 	return err;
 }
 
+int ntfs_attrlist_remove_resident_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *base_ni)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	u8 *old_list;
+	u64 operation_lsn;
+	u32 attr_len;
+	u32 attrs_off;
+	u32 used;
+	u32 value_len;
+	u16 record_off;
+	u16 value_off;
+	ptrdiff_t record_pos;
+	int err;
+
+	if (!handle || !base_ni || !NInoAttrList(base_ni) ||
+	    NInoAttrListNonResident(base_ni) || !base_ni->attr_list ||
+	    !base_ni->attr_list_size)
+		return -EOPNOTSUPP;
+	err = ntfs_attrlist_need(base_ni);
+	if (err)
+		return err > 0 ? -EOPNOTSUPP : err;
+	mrec = map_mft_record(base_ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	ctx = ntfs_attr_get_search_ctx(base_ni, mrec);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		goto out_unmap;
+	}
+	err = ntfs_attr_lookup(AT_ATTRIBUTE_LIST, NULL, 0, CASE_SENSITIVE,
+			0, NULL, 0, ctx);
+	if (err)
+		goto out_ctx;
+	attr = ctx->attr;
+	if (!attr) {
+		err = -EIO;
+		goto out_ctx;
+	}
+	attr_len = le32_to_cpu(attr->length);
+	attrs_off = le16_to_cpu(mrec->attrs_offset);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	if (attr->non_resident || record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || attr_len > U16_MAX ||
+	    value_off > attr_len || value_len != base_ni->attr_list_size ||
+	    value_len > attr_len - value_off || record_pos > used ||
+	    attr_len > used - record_pos || attrs_off > used - attr_len ||
+	    used - attr_len - attrs_off == 8 ||
+	    memcmp((u8 *)attr + value_off, base_ni->attr_list, value_len)) {
+		err = -EIO;
+		goto out_ctx;
+	}
+	record_off = record_pos;
+	err = ntfs_attrlist_register_home_undo(handle, base_ni);
+	if (err)
+		goto out_ctx;
+	err = ntfs_log_mft_attribute_delete(handle, base_ni->mft_no,
+			record_off, attr, attr_len, &operation_lsn);
+	if (err)
+		goto out_ctx;
+	err = ntfs_attr_record_resize(mrec, attr, 0);
+	if (err)
+		goto out_ctx;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(base_ni);
+	old_list = base_ni->attr_list;
+	base_ni->attr_list = NULL;
+	base_ni->attr_list_size = 0;
+	NInoClearAttrList(base_ni);
+	NInoClearAttrListDirty(base_ni);
+	NInoClearAttrListNonResident(base_ni);
+	kvfree(old_list);
+	err = 0;
+out_ctx:
+	ntfs_attr_put_search_ctx(ctx);
+out_unmap:
+	unmap_mft_record(base_ni);
+	return err;
+}
+
+int ntfs_attrlist_remove_nonresident_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_inode *base_ni)
+{
+	struct ntfs_attr_search_ctx *ctx = NULL;
+	struct runlist_element *empty_rl = NULL;
+	struct runlist_element *free_rl = NULL;
+	struct runlist_element *old_rl;
+	struct ntfs_inode *attr_ni;
+	struct attr_record *attr;
+	struct inode *attr_vi;
+	struct mft_record *mrec;
+	u8 *old_list;
+	u64 operation_lsn;
+	u64 clusters;
+	loff_t vfs_size;
+	s64 allocated_size;
+	s64 data_size;
+	s64 initialized_size;
+	s64 zeroed_size;
+	u32 attr_len;
+	u32 attrs_off;
+	u32 mapping_off;
+	u32 used;
+	u16 record_off;
+	ptrdiff_t record_pos;
+	size_t free_bytes;
+	unsigned long flags;
+	int err;
+
+	if (!handle || !base_ni || !NInoAttrList(base_ni) ||
+	    !NInoAttrListNonResident(base_ni) || !base_ni->attr_list ||
+	    !base_ni->attr_list_size)
+		return -EOPNOTSUPP;
+	err = ntfs_attrlist_need(base_ni);
+	if (err)
+		return err > 0 ? -EOPNOTSUPP : err;
+	attr_vi = ntfs_attr_iget(VFS_I(base_ni), AT_ATTRIBUTE_LIST,
+			AT_UNNAMED, 0);
+	if (IS_ERR(attr_vi))
+		return PTR_ERR(attr_vi);
+	attr_ni = NTFS_I(attr_vi);
+	read_lock_irqsave(&attr_ni->size_lock, flags);
+	allocated_size = attr_ni->allocated_size;
+	data_size = attr_ni->data_size;
+	initialized_size = attr_ni->initialized_size;
+	zeroed_size = attr_ni->zeroed_size;
+	vfs_size = i_size_read(attr_vi);
+	read_unlock_irqrestore(&attr_ni->size_lock, flags);
+	if (!NInoNonResident(attr_ni) || NInoCompressed(attr_ni) ||
+	    NInoSparse(attr_ni) || NInoEncrypted(attr_ni) ||
+	    NInoRunlistDirty(attr_ni) || allocated_size <= 0 ||
+	    allocated_size > 256 * 1024 ||
+	    !IS_ALIGNED(allocated_size, attr_ni->vol->cluster_size) ||
+	    data_size != base_ni->attr_list_size ||
+	    initialized_size != base_ni->attr_list_size ||
+	    zeroed_size != base_ni->attr_list_size ||
+	    vfs_size != base_ni->attr_list_size) {
+		err = -EIO;
+		goto out_iput;
+	}
+	err = ntfs_attr_map_whole_runlist(attr_ni);
+	if (err)
+		goto out_iput;
+	clusters = allocated_size >> attr_ni->vol->cluster_size_bits;
+	down_read(&attr_ni->runlist.lock);
+	if ((u64)attr_vi->i_blocks != ((u64)allocated_size >> 9)) {
+		err = -EIO;
+		goto out_unlock;
+	}
+	err = ntfs_attrlist_stream_validate_runlist(attr_ni->vol,
+			attr_ni->runlist.rl, attr_ni->runlist.count,
+			attr_ni->runlist.rl_hint, allocated_size);
+	if (err)
+		goto out_unlock;
+	if (check_mul_overflow(attr_ni->runlist.count,
+			sizeof(*free_rl), &free_bytes)) {
+		err = -EOVERFLOW;
+		goto out_unlock;
+	}
+	free_rl = ntfs_attrlist_kvmemdup(attr_ni->runlist.rl, free_bytes,
+			GFP_NOFS);
+	if (!free_rl) {
+		err = -ENOMEM;
+		goto out_unlock;
+	}
+	up_read(&attr_ni->runlist.lock);
+	empty_rl = kvmalloc_obj(*empty_rl, GFP_NOFS);
+	if (!empty_rl) {
+		err = -ENOMEM;
+		goto out;
+	}
+	empty_rl->vcn = 0;
+	empty_rl->lcn = LCN_ENOENT;
+	empty_rl->length = 0;
+	ctx = ntfs_attr_get_search_ctx(base_ni, NULL);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		ctx = NULL;
+		goto out;
+	}
+	err = ntfs_attr_lookup(AT_ATTRIBUTE_LIST, NULL, 0, CASE_SENSITIVE,
+			0, NULL, 0, ctx);
+	if (err)
+		goto out;
+	attr = ctx->attr;
+	mrec = ctx->mrec;
+	if (!attr || !mrec || !attr->non_resident || attr->flags ||
+	    le64_to_cpu(attr->data.non_resident.lowest_vcn) ||
+	    le64_to_cpu(attr->data.non_resident.highest_vcn) != clusters - 1 ||
+	    le64_to_cpu(attr->data.non_resident.allocated_size) !=
+		    allocated_size ||
+	    le64_to_cpu(attr->data.non_resident.data_size) !=
+		    base_ni->attr_list_size ||
+	    le64_to_cpu(attr->data.non_resident.initialized_size) !=
+		    base_ni->attr_list_size) {
+		err = -EIO;
+		goto out;
+	}
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	attrs_off = le16_to_cpu(mrec->attrs_offset);
+	used = le32_to_cpu(mrec->bytes_in_use);
+	mapping_off = le16_to_cpu(
+			attr->data.non_resident.mapping_pairs_offset);
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || attr_len > U16_MAX ||
+	    !IS_ALIGNED(mapping_off, 8) ||
+	    mapping_off < offsetof(struct attr_record,
+		    data.non_resident.compressed_size) ||
+	    mapping_off >= attr_len ||
+	    record_pos > used || attr_len > used - record_pos ||
+	    attrs_off > used - attr_len || used - attr_len - attrs_off == 8) {
+		err = -EIO;
+		goto out;
+	}
+	record_off = record_pos;
+	err = ntfs_attrlist_stream_register_home_undo(handle, attr_vi,
+			base_ni->attr_list, base_ni->attr_list_size);
+	if (err)
+		goto out;
+	err = ntfs_attrlist_register_home_undo(handle, base_ni);
+	if (err)
+		goto out;
+	err = ntfs_log_mft_attribute_delete(handle, base_ni->mft_no,
+			record_off, attr, attr_len, &operation_lsn);
+	if (err)
+		goto out;
+	err = ntfs_attr_record_resize(mrec, attr, 0);
+	if (err)
+		goto out;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(base_ni);
+	old_list = base_ni->attr_list;
+	base_ni->attr_list = NULL;
+	base_ni->attr_list_size = 0;
+	NInoClearAttrList(base_ni);
+	NInoClearAttrListDirty(base_ni);
+	NInoClearAttrListNonResident(base_ni);
+	kvfree(old_list);
+	down_write(&attr_ni->runlist.lock);
+	old_rl = attr_ni->runlist.rl;
+	attr_ni->runlist.rl = empty_rl;
+	empty_rl = NULL;
+	attr_ni->runlist.count = 1;
+	attr_ni->runlist.rl_hint = -1;
+	write_lock_irqsave(&attr_ni->size_lock, flags);
+	attr_ni->allocated_size = 0;
+	attr_ni->data_size = 0;
+	attr_ni->initialized_size = 0;
+	attr_ni->zeroed_size = 0;
+	i_size_write(attr_vi, 0);
+	write_unlock_irqrestore(&attr_ni->size_lock, flags);
+	attr_vi->i_blocks = 0;
+	truncate_inode_pages(attr_vi->i_mapping, 0);
+	up_write(&attr_ni->runlist.lock);
+	kvfree(old_rl);
+	ntfs_attr_put_search_ctx(ctx);
+	ctx = NULL;
+	err = ntfs_cluster_free_from_rl_transacted(handle, attr_ni->vol,
+			free_rl);
+	goto out;
+out_unlock:
+	up_read(&attr_ni->runlist.lock);
+out:
+	if (ctx)
+		ntfs_attr_put_search_ctx(ctx);
+	kvfree(empty_rl);
+	kvfree(free_rl);
+out_iput:
+	iput(attr_vi);
+	return err;
+}
+
 int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 				struct ntfs_inode *locked_ni)
 {
@@ -331,6 +1125,193 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 int ntfs_attrlist_update(struct ntfs_inode *base_ni)
 {
 	return ntfs_attrlist_update_locked(base_ni, NULL);
+}
+
+int ntfs_attrlist_extent_log_credits(struct ntfs_volume *vol)
+{
+	int alloc_credits;
+	int attr_credits;
+	int credits;
+
+	if (!vol)
+		return -EINVAL;
+	if (vol->mft_record_size > U16_MAX)
+		return -E2BIG;
+	alloc_credits = ntfs_mft_record_alloc_credits(vol);
+	if (alloc_credits < 0)
+		return alloc_credits;
+	/* Attr-list create, attr-list resize, and new extent attribute create. */
+	attr_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, vol->mft_record_size);
+	if (attr_credits < 0)
+		return attr_credits;
+	if (check_mul_overflow(attr_credits, 3, &credits) ||
+	    check_add_overflow(credits, alloc_credits, &credits))
+		return -EOVERFLOW;
+	return credits;
+}
+
+/*
+ * Bound the number of attributes that can be moved out of one base record.
+ *
+ * A resident $ATTRIBUTE_LIST can require several moves when the base record
+ * is nearly full.  The old mapping-pairs based bound described the size of a
+ * single list entry and consequently returned one for normal (4 KiB cluster)
+ * volumes.  Use the physical capacity of the MFT record instead: no more
+ * than one minimum-sized resident attribute can be removed per iteration.
+ * This is deliberately an upper bound. The mover still stops when no
+ * eligible attribute remains.
+ */
+int ntfs_attrlist_base_move_limit(struct ntfs_volume *vol)
+{
+	u64 usa_bytes;
+	u64 attrs_offset;
+	u64 attr_bytes;
+	u64 max_moves;
+	u64 usa_count;
+	u32 min_attr_size;
+
+	if (!vol || !vol->mft_record_size)
+		return -EINVAL;
+	if (vol->mft_record_size > U16_MAX)
+		return -E2BIG;
+	/* Match ntfs_mft_record_layout() for the current volume format. */
+	if (vol->major_ver < 3 ||
+			(vol->major_ver == 3 && !vol->minor_ver))
+		attrs_offset = (sizeof(struct mft_record_old) + 1) & ~1U;
+	else
+		attrs_offset = (sizeof(struct mft_record) + 1) & ~1U;
+	usa_count = vol->mft_record_size >= NTFS_BLOCK_SIZE ?
+		vol->mft_record_size / NTFS_BLOCK_SIZE + 1 : 1;
+	if (check_mul_overflow(usa_count, (u64)sizeof(__le16), &usa_bytes) ||
+		check_add_overflow(attrs_offset, usa_bytes, &attrs_offset))
+		return -EOVERFLOW;
+	attrs_offset = ALIGN(attrs_offset, 8);
+	if (attrs_offset >= vol->mft_record_size ||
+			vol->mft_record_size - attrs_offset < 8)
+		return -E2BIG;
+	attr_bytes = vol->mft_record_size - attrs_offset - 8;
+	min_attr_size = ALIGN(offsetof(struct attr_record,
+			data.resident.reserved) +
+			sizeof(((struct attr_record *)NULL)->
+				data.resident.reserved), 8);
+	if (!min_attr_size)
+		return -EOVERFLOW;
+	max_moves = div_u64(attr_bytes, min_attr_size);
+	if (!max_moves || max_moves > INT_MAX)
+		return -EOVERFLOW;
+	return max_moves;
+}
+
+int ntfs_attrlist_shrink_log_credits(struct ntfs_volume *vol, u32 max_bytes)
+{
+	int resident_credits;
+	int size_credits;
+	int update_credits;
+	int credits;
+
+	if (!vol || !max_bytes || max_bytes > 256 * 1024)
+		return -EINVAL;
+	resident_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, vol->mft_record_size);
+	if (resident_credits < 0)
+		return resident_credits;
+	update_credits = ntfs_log_nonresident_value_prefix_credits(vol,
+			max_bytes);
+	if (update_credits < 0)
+		return update_credits;
+	size_credits = ntfs_log_mft_attribute_sizes_credits(vol, false);
+	if (size_credits < 0)
+		return size_credits;
+	if (check_add_overflow(update_credits, size_credits, &credits))
+		return -EOVERFLOW;
+	/* Shrinking retains the list's allocation and never relocates attributes. */
+	return max(resident_credits, credits);
+}
+
+int ntfs_attrlist_nonresident_log_credits(struct ntfs_volume *vol)
+{
+	u64 max_clusters;
+	int alloc_credits;
+	int attr_credits;
+	int conversion_credits;
+	int mapping_credits;
+	u32 max_entry_size;
+	int move_alloc_credits;
+	int move_credits;
+	int move_limit;
+	int move_list_credits;
+	int size_credits;
+	int tail_credits;
+	int update_credits;
+	int credits;
+
+	if (!vol)
+		return -EINVAL;
+	if (vol->mft_record_size <= offsetof(struct attr_record,
+			data.resident.reserved) + 1)
+		return -E2BIG;
+	conversion_credits = ntfs_attr_make_nonresident_log_credits(vol, 0,
+			vol->mft_record_size - offsetof(struct attr_record,
+				data.resident.reserved) - 1);
+	if (conversion_credits < 0)
+		return conversion_credits;
+	update_credits = ntfs_log_nonresident_value_update_credits(vol,
+			256 * 1024, true);
+	if (update_credits < 0)
+		return update_credits;
+	max_entry_size = ALIGN(sizeof(struct attr_list_entry) +
+			U8_MAX * sizeof(__le16), 8);
+	tail_credits = ntfs_log_nonresident_value_update_credits(vol,
+			max_entry_size, false);
+	if (tail_credits < 0)
+		return tail_credits;
+	size_credits = ntfs_log_mft_attribute_sizes_credits(vol, false);
+	if (size_credits < 0)
+		return size_credits;
+	if (!vol->cluster_size)
+		return -EINVAL;
+	max_clusters = DIV_ROUND_UP_ULL(max_entry_size, vol->cluster_size);
+	alloc_credits = ntfs_cluster_alloc_log_credits(max_clusters);
+	if (alloc_credits < 0)
+		return alloc_credits;
+	mapping_credits = ntfs_log_mft_mapping_pairs_credits(vol,
+			vol->mft_record_size, vol->mft_record_size);
+	if (mapping_credits < 0)
+		return mapping_credits;
+	/*
+	 * Physical list growth may move base-record attributes to newly allocated
+	 * extents: create + list reference rewrite + source delete for each move.
+	 */
+	move_limit = ntfs_attrlist_base_move_limit(vol);
+	if (move_limit < 0)
+		return move_limit;
+	move_alloc_credits = ntfs_mft_record_alloc_credits(vol);
+	if (move_alloc_credits < 0)
+		return move_alloc_credits;
+	attr_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, vol->mft_record_size);
+	if (attr_credits < 0)
+		return attr_credits;
+	if (check_add_overflow(update_credits, size_credits,
+			&move_list_credits))
+		return -EOVERFLOW;
+	move_list_credits = max(move_list_credits, attr_credits);
+	if (check_mul_overflow(attr_credits, 2, &move_credits) ||
+	    check_add_overflow(move_credits, move_alloc_credits,
+			&move_credits) ||
+	    check_add_overflow(move_credits, move_list_credits,
+			&move_credits) ||
+	    check_mul_overflow(move_credits, move_limit, &move_credits))
+		return -EOVERFLOW;
+	if (check_add_overflow(update_credits, tail_credits, &credits) ||
+	    check_add_overflow(credits, size_credits, &credits) ||
+	    check_add_overflow(credits, alloc_credits, &credits) ||
+	    check_add_overflow(credits, mapping_credits, &credits) ||
+	    check_add_overflow(credits, conversion_credits, &credits) ||
+	    check_add_overflow(credits, move_credits, &credits))
+		return -EOVERFLOW;
+	return credits;
 }
 
 /*
