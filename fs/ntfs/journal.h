@@ -30,6 +30,15 @@ bool ntfs_check_logfile(struct inode *log_vi,
 		struct restart_page_header **rp, u64 *restart_pos);
 bool ntfs_empty_logfile(struct inode *log_vi);
 
+/* The first small undo is copied into the handle and released with it. */
+#define NTFS_LOG_HOME_UNDO_BUFFER_BYTES	128
+
+enum ntfs_log_deferred_kind {
+	NTFS_LOG_DEFERRED_CLUSTERS,
+	NTFS_LOG_DEFERRED_MFT,
+	NTFS_LOG_DEFERRED_KINDS,
+};
+
 /* MFT records and attributes. */
 /* On-disk payload used by SetNewAttributeSizes redo/undo records. */
 struct ntfs_new_attribute_sizes {
