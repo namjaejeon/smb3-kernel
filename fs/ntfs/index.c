@@ -244,7 +244,7 @@ static void ntfs_index_inode_state_home_release(void *data)
 	kfree(undo);
 }
 
-static __maybe_unused int ntfs_index_inode_state_register_home_undo(
+static int ntfs_index_inode_state_register_home_undo(
 		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
 {
 	struct ntfs_index_inode_state_home_undo *undo;
@@ -314,7 +314,7 @@ static void ntfs_index_attr_size_home_release(void *data)
 	kfree(undo);
 }
 
-static __maybe_unused int ntfs_index_attr_size_register_home_undo(
+static int ntfs_index_attr_size_register_home_undo(
 		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
 {
 	struct ntfs_index_attr_size_home_undo *undo;
@@ -1691,6 +1691,254 @@ static __maybe_unused int ntfs_index_block_update_transacted(
 	return ntfs_ib_write(icx, new_ib);
 }
 
+int ntfs_index_block_allocation_log_credits(struct ntfs_volume *vol,
+		u32 block_size)
+{
+	int bitmap_credits;
+	int initialize_credits;
+	int credits;
+
+	bitmap_credits = ntfs_index_bitmap_log_credits(vol);
+	if (bitmap_credits < 0)
+		return bitmap_credits;
+	initialize_credits = ntfs_index_block_initialize_log_credits(vol,
+			block_size);
+	if (initialize_credits < 0)
+		return initialize_credits;
+	if (check_add_overflow(bitmap_credits, initialize_credits, &credits))
+		return -EOVERFLOW;
+	return credits;
+}
+
+int ntfs_index_root_reparent_log_credits(struct ntfs_volume *vol,
+		u32 block_size)
+{
+	int attrlist_credits;
+	int credits;
+	int operation_credits;
+
+	if (!vol)
+		return -EINVAL;
+	if (vol->mft_record_size > U16_MAX)
+		return -E2BIG;
+	/* Resize the resident $INDEX_ROOT value. */
+	credits = ntfs_log_mft_attribute_credits(vol, vol->mft_record_size,
+			vol->mft_record_size);
+	if (credits < 0)
+		return credits;
+	/* Create resident $BITMAP and empty nonresident $INDEX_ALLOCATION. */
+	operation_credits = ntfs_log_mft_attribute_credits(vol, 0,
+			vol->mft_record_size);
+	if (operation_credits < 0)
+		return operation_credits;
+	if (check_add_overflow(credits, operation_credits, &credits) ||
+	    check_add_overflow(credits, operation_credits, &credits))
+		return -EOVERFLOW;
+	/* The first resident attribute-list may need repeated extent moves. */
+	attrlist_credits = ntfs_attrlist_extent_log_credits(vol);
+	if (attrlist_credits < 0)
+		return attrlist_credits;
+	if (check_add_overflow(credits, attrlist_credits, &credits))
+		return -EOVERFLOW;
+	operation_credits = ntfs_index_allocation_extend_log_credits(vol, 0,
+			block_size);
+	if (operation_credits < 0)
+		return operation_credits;
+	if (check_add_overflow(credits, operation_credits, &credits))
+		return -EOVERFLOW;
+	operation_credits = ntfs_index_block_allocation_log_credits(vol,
+			block_size);
+	if (operation_credits < 0)
+		return operation_credits;
+	if (check_add_overflow(credits, operation_credits, &credits))
+		return -EOVERFLOW;
+	return credits;
+}
+
+int ntfs_index_leaf_split_log_credits(struct ntfs_volume *vol,
+		u32 block_size)
+{
+	int per_level;
+	int credits;
+	int operation_credits;
+
+	if (!vol)
+		return -EINVAL;
+	if (vol->mft_record_size > U16_MAX)
+		return -E2BIG;
+	/* Grow and rewrite the resident root parent. */
+	credits = ntfs_log_mft_attribute_credits(vol, vol->mft_record_size,
+			vol->mft_record_size);
+	if (credits < 0)
+		return credits;
+	per_level = ntfs_index_bitmap_log_credits(vol);
+	if (per_level < 0)
+		return per_level;
+	operation_credits = ntfs_index_allocation_extend_log_credits(vol, 0,
+			block_size);
+	if (operation_credits < 0)
+		return operation_credits;
+	if (check_add_overflow(per_level, operation_credits, &per_level))
+		return -EOVERFLOW;
+	operation_credits = ntfs_index_block_initialize_log_credits(vol,
+			block_size);
+	if (operation_credits < 0)
+		return operation_credits;
+	if (check_add_overflow(per_level, operation_credits, &per_level))
+		return -EOVERFLOW;
+	operation_credits = ntfs_log_index_allocation_update_credits(vol,
+			block_size);
+	if (operation_credits < 0)
+		return operation_credits;
+	if (check_add_overflow(per_level, operation_credits, &per_level))
+		return -EOVERFLOW;
+	/* Every allocation level may split before the median reaches the root. */
+	if (check_mul_overflow(per_level, MAX_PARENT_VCN, &per_level) ||
+	    check_add_overflow(credits, per_level, &credits))
+		return -EOVERFLOW;
+	return credits;
+}
+
+int ntfs_index_leaf_remove_log_credits(struct ntfs_volume *vol,
+		u32 block_size)
+{
+	int bitmap_credits;
+	int block_credits;
+	int credits;
+	int delete_credits;
+	int free_credits;
+	int recursive_credits;
+	int root_credits;
+	int terminal_credits;
+	int truncate_credits;
+
+	credits = ntfs_index_leaf_split_log_credits(vol, block_size);
+	if (credits < 0)
+		return credits;
+	bitmap_credits = ntfs_index_bitmap_log_credits(vol);
+	if (bitmap_credits < 0)
+		return bitmap_credits;
+	if (check_mul_overflow(bitmap_credits, MAX_RETIRED_INDEX_VCNS,
+			&bitmap_credits) ||
+	    check_add_overflow(credits, bitmap_credits, &credits))
+		return -EOVERFLOW;
+	block_credits = ntfs_log_index_allocation_update_credits(vol,
+			block_size);
+	if (block_credits < 0)
+		return block_credits;
+	/* Internal balancing may add a second full-block update per level. */
+	recursive_credits = block_credits;
+	if (check_mul_overflow(recursive_credits, MAX_PARENT_VCN,
+			&recursive_credits) ||
+	    check_add_overflow(credits, recursive_credits, &credits))
+		return -EOVERFLOW;
+	root_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, vol->mft_record_size);
+	if (root_credits < 0)
+		return root_credits;
+	terminal_credits = max(block_credits, root_credits);
+	if (check_add_overflow(credits, terminal_credits, &credits))
+		return -EOVERFLOW;
+	truncate_credits = ntfs_attr_update_mapping_pairs_log_credits(vol,
+			vol->mft_record_size, vol->mft_record_size, 0,
+			MAX_RETIRED_INDEX_VCNS);
+	if (truncate_credits < 0)
+		return truncate_credits;
+	if (check_add_overflow(credits, truncate_credits, &credits))
+		return -EOVERFLOW;
+	free_credits = ntfs_cluster_free_log_credits(
+			MAX_RETIRED_INDEX_VCNS);
+	if (free_credits < 0)
+		return free_credits;
+	if (check_add_overflow(credits, free_credits, &credits))
+		return -EOVERFLOW;
+	delete_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, 0);
+	if (delete_credits < 0)
+		return delete_credits;
+	/* Empty $INDEX_ALLOCATION and $BITMAP may both be removed. */
+	if (check_mul_overflow(delete_credits, 2, &delete_credits) ||
+	    check_add_overflow(credits, delete_credits, &credits))
+		return -EOVERFLOW;
+	return credits;
+}
+
+int ntfs_index_node_remove_log_credits(struct ntfs_volume *vol,
+		u32 block_size)
+{
+	int credits;
+	int split_credits;
+
+	credits = ntfs_index_leaf_remove_log_credits(vol, block_size);
+	if (credits < 0)
+		return credits;
+	/* The replacement block and the retirement reinsertion may both split. */
+	split_credits = ntfs_index_leaf_split_log_credits(vol, block_size);
+	if (split_credits < 0)
+		return split_credits;
+	if (check_add_overflow(credits, split_credits, &credits))
+		return -EOVERFLOW;
+	return credits;
+}
+
+int ntfs_index_attrlist_log_credits(struct ntfs_volume *vol,
+		unsigned int entries)
+{
+	unsigned int credits;
+	int extent_credits;
+	int list_credits;
+	int remove_credits;
+
+	if (!vol || !entries)
+		return -EINVAL;
+	extent_credits = ntfs_attrlist_extent_log_credits(vol);
+	if (extent_credits < 0)
+		return extent_credits;
+	list_credits = ntfs_attrlist_nonresident_log_credits(vol);
+	if (list_credits < 0)
+		return list_credits;
+	if (check_mul_overflow(max(extent_credits, list_credits), 2,
+			&list_credits))
+		return -EOVERFLOW;
+	remove_credits = ntfs_attr_rm_empty_log_credits(vol, true, true);
+	if (remove_credits < 0)
+		return remove_credits;
+	if (check_mul_overflow(remove_credits, 2, &remove_credits))
+		return -EOVERFLOW;
+	if (check_mul_overflow((unsigned int)max(list_credits,
+			remove_credits), entries, &credits) || credits > INT_MAX)
+		return -EOVERFLOW;
+	return credits;
+}
+
+int ntfs_index_block_allocate_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx, u8 node_type,
+		struct index_block **block_out)
+{
+	struct index_block *ib;
+	s64 vcn;
+	int err;
+
+	if (!handle || !icx || !block_out)
+		return -EINVAL;
+	*block_out = NULL;
+	vcn = ntfs_index_bitmap_get_free_transacted(handle, icx);
+	if (vcn < 0)
+		return vcn;
+	ib = ntfs_ib_alloc(vcn, icx->block_size, node_type);
+	if (!ib)
+		return -ENOMEM;
+	err = ntfs_index_block_initialize_transacted(handle, icx, ib);
+	if (err) {
+		kvfree(ib);
+		return err;
+	}
+	/* ntfs_ib_write() leaves its caller-owned buffer MST-protected. */
+	post_write_mst_fixup((struct ntfs_record *)ib);
+	*block_out = ib;
+	return 0;
+}
+
 /*
  *  Find the median by going through all the entries
  */
@@ -1735,6 +1983,292 @@ static s64 ntfs_ibm_pos_to_vcn(struct ntfs_index_context *icx, s64 pos)
 	return ntfs_ib_pos_to_vcn(icx, pos * icx->block_size);
 }
 
+static struct address_space *ntfs_index_bdev_mapping(struct super_block *sb)
+{
+	return sb->s_bdev->bd_mapping;
+}
+
+static void ntfs_index_bitmap_invalidate(struct inode *vi, s64 byte_pos)
+{
+	loff_t start = byte_pos & PAGE_MASK;
+
+	truncate_inode_pages_range(vi->i_mapping, start,
+			start + PAGE_SIZE - 1);
+}
+
+static int ntfs_index_bitmap_prepare_raw_write(struct inode *vi,
+		s64 byte_pos, u64 dev_off, u32 bytes)
+{
+	struct address_space *mapping;
+	u64 dev_end;
+	pgoff_t first;
+	pgoff_t last;
+	int err;
+
+	if (!vi || byte_pos < 0 || !bytes ||
+	    check_add_overflow(dev_off, (u64)bytes - 1, &dev_end) ||
+	    dev_end > LLONG_MAX)
+		return -EINVAL;
+	/* Keep any older bitmap changes held by its attribute page cache. */
+	err = filemap_write_and_wait_range(vi->i_mapping, byte_pos,
+			byte_pos + bytes - 1);
+	if (err)
+		return err;
+	/* Refresh the raw-device page so a sub-page write cannot copy stale data. */
+	mapping = ntfs_index_bdev_mapping(vi->i_sb);
+	err = filemap_write_and_wait_range(mapping, dev_off, dev_end);
+	if (err)
+		return err;
+	first = dev_off >> PAGE_SHIFT;
+	last = dev_end >> PAGE_SHIFT;
+	return invalidate_inode_pages2_range(mapping, first, last);
+}
+
+static int ntfs_index_bdev_write_ordered(struct inode *vi, const u8 *buffer,
+		u64 dev_off, u32 bytes, bool wait_log)
+{
+	struct ntfs_volume *vol;
+	struct address_space *mapping;
+	u64 dev_end;
+	u64 started;
+	int err;
+
+	if (!vi || !buffer || !bytes ||
+	    check_add_overflow(dev_off, (u64)bytes - 1, &dev_end) ||
+	    dev_end > LLONG_MAX)
+		return -EINVAL;
+	vol = NTFS_I(vi)->vol;
+	if (!vol)
+		return -EINVAL;
+	if (wait_log) {
+		err = ntfs_log_wait_inode(vi);
+		if (err)
+			return err;
+	}
+	mapping = ntfs_index_bdev_mapping(vol->sb);
+	err = ntfs_bdev_write(vol->sb, (u8 *)buffer, dev_off, bytes);
+	if (err)
+		return err;
+	err = filemap_write_and_wait_range(mapping, dev_off, dev_end);
+	if (err)
+		return err;
+	started = ktime_get_ns();
+	err = blkdev_issue_flush(vol->sb->s_bdev);
+	ntfs_log_account_metadata_home_flush(ktime_get_ns() - started);
+	return err;
+}
+
+static int ntfs_index_bitmap_resolve_dev_off(struct ntfs_inode *ni,
+		s64 byte_pos, u32 bytes, u64 *dev_off)
+{
+	struct runlist_element *rl;
+	u64 cluster_off;
+	u64 lcn;
+	s64 vcn;
+	int err;
+
+	if (!ni || byte_pos < 0 || !bytes || !dev_off ||
+	    byte_pos > ni->allocated_size ||
+	    bytes > ni->allocated_size - byte_pos)
+		return -EINVAL;
+	err = ntfs_attr_map_whole_runlist(ni);
+	if (err)
+		return err;
+	vcn = byte_pos >> ni->vol->cluster_size_bits;
+	cluster_off = byte_pos & ni->vol->cluster_size_mask;
+	if (bytes > ni->vol->cluster_size - cluster_off)
+		return -EOPNOTSUPP;
+
+	down_write(&ni->runlist.lock);
+	rl = ntfs_attr_find_vcn_nolock(ni, vcn, NULL);
+	if (IS_ERR(rl)) {
+		err = PTR_ERR(rl);
+		goto out;
+	}
+	if (rl->lcn < 0 || vcn < rl->vcn || vcn >= rl->vcn + rl->length ||
+	    check_add_overflow((u64)rl->lcn, (u64)(vcn - rl->vcn), &lcn) ||
+	    check_shl_overflow(lcn, ni->vol->cluster_size_bits, dev_off) ||
+	    check_add_overflow(*dev_off, cluster_off, dev_off)) {
+		err = -EIO;
+		goto out;
+	}
+	err = 0;
+out:
+	up_write(&ni->runlist.lock);
+	return err;
+}
+
+static int ntfs_index_bitmap_byte_home_restore(void *data)
+{
+	struct ntfs_index_bitmap_byte_home_undo *undo = data;
+	int err;
+
+	err = ntfs_index_bitmap_prepare_raw_write(undo->vi, undo->byte_pos,
+			undo->dev_off, sizeof(undo->old_byte));
+	if (err)
+		return err;
+	err = ntfs_index_bdev_write_ordered(undo->vi, &undo->old_byte,
+			undo->dev_off, sizeof(undo->old_byte), false);
+	if (!err)
+		ntfs_index_bitmap_invalidate(undo->vi, undo->byte_pos);
+	return err;
+}
+
+static void ntfs_index_bitmap_byte_home_release(void *data)
+{
+	struct ntfs_index_bitmap_byte_home_undo *undo = data;
+
+	iput(undo->vi);
+	kfree(undo);
+}
+
+static int ntfs_index_bitmap_byte_register_home_undo(
+		struct ntfs_log_handle *handle, struct inode *vi, s64 byte_pos,
+		u64 dev_off, u8 old_byte)
+{
+	struct ntfs_index_bitmap_byte_home_undo *undo;
+	int err;
+
+	if (!handle || !vi || byte_pos < 0)
+		return -EINVAL;
+	undo = kmalloc_obj(*undo, GFP_NOFS);
+	if (!undo)
+		return -ENOMEM;
+	ihold(vi);
+	undo->vi = vi;
+	undo->dev_off = dev_off;
+	undo->byte_pos = byte_pos;
+	undo->old_byte = old_byte;
+	err = ntfs_log_register_home_undo(handle,
+			ntfs_index_bitmap_byte_home_restore,
+			ntfs_index_bitmap_byte_home_release, undo);
+	if (err)
+		ntfs_index_bitmap_byte_home_release(undo);
+	return err;
+}
+
+/*
+ * Write newly allocated attribute storage before publishing its mapping pairs.
+ * A device-cache flush after waiting for the block-device page cache provides
+ * the ordered-data boundary required by the following MFT log operations.
+ */
+static int ntfs_index_runlist_write_ordered(struct ntfs_volume *vol,
+		const struct runlist_element *rl, const u8 *buffer, u64 bytes)
+{
+	struct address_space *mapping;
+	u64 done = 0;
+	u64 started;
+	int err;
+
+	if (!vol || !rl || !buffer || !bytes ||
+	    !IS_ALIGNED(bytes, vol->cluster_size))
+		return -EINVAL;
+	mapping = ntfs_index_bdev_mapping(vol->sb);
+	for (; rl->length; rl++) {
+		u64 dev_off;
+		u64 dev_end;
+		u64 run_bytes;
+
+		if (rl->lcn < 0 || rl->length <= 0 ||
+		    check_shl_overflow((u64)rl->length,
+			    vol->cluster_size_bits, &run_bytes) ||
+		    run_bytes > bytes - done ||
+		    check_shl_overflow((u64)rl->lcn,
+			    vol->cluster_size_bits, &dev_off) ||
+		    check_add_overflow(dev_off, run_bytes - 1, &dev_end) ||
+		    dev_end > LLONG_MAX || run_bytes > SIZE_MAX)
+			return -EIO;
+		err = ntfs_bdev_write(vol->sb, (u8 *)buffer + done,
+				dev_off, run_bytes);
+		if (err)
+			return err;
+		err = filemap_write_and_wait_range(mapping, dev_off, dev_end);
+		if (err)
+			return err;
+		done += run_bytes;
+	}
+	if (done != bytes)
+		return -EIO;
+	started = ktime_get_ns();
+	err = blkdev_issue_flush(vol->sb->s_bdev);
+	ntfs_log_account_metadata_home_flush(ktime_get_ns() - started);
+	return err;
+}
+
+int ntfs_index_bitmap_log_credits(struct ntfs_volume *vol)
+{
+	int allocation_credits;
+	int bitmap_credits;
+	int conversion_credits;
+	int create_credits;
+	int delete_credits;
+	int mapping_credits;
+	int nonresident_credits;
+	int physical_credits;
+	int resident_credits;
+	int size_credits;
+	u64 clusters;
+
+	if (!vol)
+		return -EINVAL;
+	if (vol->mft_record_size > U16_MAX)
+		return -E2BIG;
+	/* A set may grow the resident bitmap and log its complete old/new value. */
+	resident_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size,
+			vol->mft_record_size);
+	if (resident_credits < 0)
+		return resident_credits;
+	/*
+	 * If the MFT record cannot hold that growth, the old resident bitmap is
+	 * replaced by a nonresident attribute after allocating enough clusters
+	 * for the largest resident value that can reach this path.
+	 */
+	clusters = DIV_ROUND_UP_ULL(vol->mft_record_size, vol->cluster_size);
+	if (!clusters || clusters > S64_MAX)
+		return -EOVERFLOW;
+	allocation_credits = ntfs_cluster_alloc_log_credits(clusters);
+	if (allocation_credits < 0)
+		return allocation_credits;
+	delete_credits = ntfs_log_mft_attribute_credits(vol,
+			vol->mft_record_size, 0);
+	if (delete_credits < 0)
+		return delete_credits;
+	create_credits = ntfs_log_mft_attribute_credits(vol, 0,
+			vol->mft_record_size);
+	if (create_credits < 0)
+		return create_credits;
+	if (check_add_overflow(allocation_credits, delete_credits,
+			&conversion_credits) ||
+	    check_add_overflow(conversion_credits, create_credits,
+			&conversion_credits))
+		return -EOVERFLOW;
+	bitmap_credits = ntfs_log_bitmap_update_credits(0, 1);
+	if (bitmap_credits < 0)
+		return bitmap_credits;
+	nonresident_credits = bitmap_credits;
+	size_credits = ntfs_log_mft_attribute_sizes_credits(vol, false);
+	if (size_credits < 0)
+		return size_credits;
+	if (check_add_overflow(nonresident_credits, size_credits,
+			&nonresident_credits))
+		return -EOVERFLOW;
+	allocation_credits = ntfs_cluster_alloc_log_credits(1);
+	if (allocation_credits < 0)
+		return allocation_credits;
+	mapping_credits = ntfs_attr_update_mapping_pairs_log_credits(vol,
+			vol->mft_record_size, vol->mft_record_size, 1, 0);
+	if (mapping_credits < 0)
+		return mapping_credits;
+	if (check_add_overflow(allocation_credits, bitmap_credits,
+			&physical_credits) ||
+	    check_add_overflow(physical_credits, mapping_credits,
+			&physical_credits))
+		return -EOVERFLOW;
+	return max(max3(resident_credits, conversion_credits,
+			nonresident_credits), physical_credits);
+}
+
 static int ntfs_ibm_add(struct ntfs_index_context *icx)
 {
 	u8 bmp[8];
@@ -1758,6 +2292,992 @@ static int ntfs_ibm_add(struct ntfs_index_context *icx)
 	}
 
 	return 0;
+}
+
+static int ntfs_ibm_make_nonresident_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		struct ntfs_attr_search_ctx *actx, u32 bpos, u8 mask,
+		u32 new_value_len)
+{
+	struct ntfs_inode *base_ni = icx->idx_ni;
+	struct ntfs_volume *vol = base_ni->vol;
+	struct mft_record *mrec = actx->mrec;
+	struct attr_record *attr = actx->attr;
+	struct attr_record *new_attr = NULL;
+	struct attr_record *old_attr = NULL;
+	struct runlist_element *allocated_rl = NULL;
+	struct runlist_element *cursor;
+	struct ntfs_inode *bmp_ni;
+	struct inode *bmp_vi = NULL;
+	u8 *storage = NULL;
+	u64 allocated_size;
+	u64 operation_lsn;
+	u64 cluster_count;
+	u32 attr_len;
+	u32 mrec_allocated;
+	u32 mrec_used;
+	u32 name_bytes;
+	u32 name_ofs;
+	u32 mp_ofs;
+	u32 new_attr_len;
+	u32 value_len;
+	u16 name_old_ofs;
+	u16 value_off;
+	ptrdiff_t record_off;
+	size_t runlist_count;
+	unsigned long flags;
+	int mp_size;
+	int err;
+
+	if (!handle || !icx || !actx || !mrec || !attr ||
+	    attr->non_resident || attr->type != AT_BITMAP ||
+	    !new_value_len || bpos >= new_value_len)
+		return -EINVAL;
+	record_off = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	name_old_ofs = le16_to_cpu(attr->name_offset);
+	name_bytes = attr->name_length * sizeof(__le16);
+	mrec_used = le32_to_cpu(mrec->bytes_in_use);
+	mrec_allocated = le32_to_cpu(mrec->bytes_allocated);
+	if (record_off < 0 || record_off > U16_MAX ||
+	    !IS_ALIGNED(record_off, 8) || attr_len > U16_MAX ||
+	    value_off > attr_len || value_len > attr_len - value_off ||
+	    new_value_len <= value_len || new_value_len > U16_MAX ||
+	    new_value_len > vol->mft_record_size ||
+	    name_old_ofs > attr_len || name_bytes > attr_len - name_old_ofs ||
+	    mrec_used > mrec_allocated || record_off > mrec_used ||
+	    attr_len > mrec_used - record_off ||
+	    attr->flags & (ATTR_COMPRESSION_MASK | ATTR_IS_SPARSE |
+		    ATTR_IS_ENCRYPTED))
+		return -EIO;
+
+	cluster_count = DIV_ROUND_UP_ULL(new_value_len, vol->cluster_size);
+	if (!cluster_count || cluster_count > S64_MAX ||
+	    check_shl_overflow(cluster_count, vol->cluster_size_bits,
+		    &allocated_size) || allocated_size > SIZE_MAX)
+		return -EOVERFLOW;
+	allocated_rl = ntfs_cluster_alloc_transacted(handle, vol, 0,
+			cluster_count, -1, DATA_ZONE, true, false, false);
+	if (IS_ERR(allocated_rl)) {
+		err = PTR_ERR(allocated_rl);
+		allocated_rl = NULL;
+		return err;
+	}
+
+	mp_size = ntfs_get_size_for_mapping_pairs(vol, allocated_rl, 0, -1,
+			-1);
+	if (mp_size < 0) {
+		err = mp_size;
+		goto out;
+	}
+	name_ofs = ALIGN(offsetof(struct attr_record,
+			data.non_resident.compressed_size), 8);
+	if (check_add_overflow(name_ofs, name_bytes, &mp_ofs)) {
+		err = -EOVERFLOW;
+		goto out;
+	}
+	mp_ofs = ALIGN(mp_ofs, 8);
+	if (check_add_overflow(mp_ofs, (u32)mp_size, &new_attr_len)) {
+		err = -EOVERFLOW;
+		goto out;
+	}
+	new_attr_len = ALIGN(new_attr_len, 8);
+	if (new_attr_len > U16_MAX || new_attr_len > mrec_allocated ||
+	    new_attr_len > mrec_allocated - (mrec_used - attr_len)) {
+		err = -ENOSPC;
+		goto out;
+	}
+
+	old_attr = ntfs_index_kvmemdup(attr, attr_len, GFP_NOFS);
+	new_attr = kvzalloc(new_attr_len, GFP_NOFS);
+	storage = kvzalloc(allocated_size, GFP_NOFS);
+	if (!old_attr || !new_attr || !storage) {
+		err = -ENOMEM;
+		goto out;
+	}
+	memcpy(storage, (u8 *)attr + value_off, value_len);
+	storage[bpos] |= mask;
+	new_attr->type = attr->type;
+	new_attr->length = cpu_to_le32(new_attr_len);
+	new_attr->non_resident = 1;
+	new_attr->name_length = attr->name_length;
+	new_attr->name_offset = cpu_to_le16(name_ofs);
+	new_attr->flags = attr->flags;
+	new_attr->instance = attr->instance;
+	new_attr->data.non_resident.lowest_vcn = 0;
+	new_attr->data.non_resident.highest_vcn =
+			cpu_to_le64(cluster_count - 1);
+	new_attr->data.non_resident.mapping_pairs_offset = cpu_to_le16(mp_ofs);
+	new_attr->data.non_resident.compression_unit = 0;
+	new_attr->data.non_resident.allocated_size =
+			cpu_to_le64(allocated_size);
+	new_attr->data.non_resident.data_size = cpu_to_le64(new_value_len);
+	new_attr->data.non_resident.initialized_size =
+			cpu_to_le64(new_value_len);
+	if (name_bytes)
+		memcpy((u8 *)new_attr + name_ofs,
+				(u8 *)attr + name_old_ofs, name_bytes);
+	err = ntfs_mapping_pairs_build(vol, (s8 *)new_attr + mp_ofs,
+			new_attr_len - mp_ofs, allocated_rl, 0, -1,
+			NULL, NULL, NULL);
+	if (err)
+		goto out;
+
+	/* The newly allocated contents must be durable before the new mapping. */
+	err = ntfs_index_runlist_write_ordered(vol, allocated_rl, storage,
+			allocated_size);
+	if (err)
+		goto out;
+
+	bmp_vi = ntfs_attr_iget(VFS_I(base_ni), AT_BITMAP, icx->name,
+			icx->name_len);
+	if (IS_ERR(bmp_vi)) {
+		err = PTR_ERR(bmp_vi);
+		bmp_vi = NULL;
+		goto out;
+	}
+	bmp_ni = NTFS_I(bmp_vi);
+	if (NInoNonResident(bmp_ni) || NInoCompressed(bmp_ni) ||
+	    NInoSparse(bmp_ni) || NInoEncrypted(bmp_ni) ||
+	    bmp_ni->data_size != value_len ||
+	    bmp_ni->initialized_size != value_len) {
+		err = -EIO;
+		goto out;
+	}
+	err = ntfs_index_allocation_register_home_undo(handle, bmp_ni);
+	if (err)
+		goto out;
+	err = ntfs_index_inode_state_register_home_undo(handle, bmp_ni);
+	if (err)
+		goto out;
+	err = ntfs_attr_mft_register_home_undo(handle, actx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+
+	err = ntfs_log_mft_attribute_delete(handle, actx->ntfs_ino->mft_no,
+			record_off, old_attr, attr_len, NULL);
+	if (err)
+		goto out;
+	err = ntfs_log_mft_attribute_create(handle, actx->ntfs_ino->mft_no,
+			record_off, new_attr, new_attr_len, &operation_lsn);
+	if (err)
+		goto out;
+	err = ntfs_attr_record_resize(mrec, attr, new_attr_len);
+	if (WARN_ON_ONCE(err)) {
+		err = -EIO;
+		goto out;
+	}
+	memcpy(attr, new_attr, new_attr_len);
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(actx->ntfs_ino);
+
+	/* No operation below this point can fail. */
+	down_write(&bmp_ni->runlist.lock);
+	kvfree(bmp_ni->runlist.rl);
+	bmp_ni->runlist.rl = allocated_rl;
+	allocated_rl = NULL;
+	for (cursor = bmp_ni->runlist.rl, runlist_count = 1;
+	     cursor->length; cursor++)
+		runlist_count++;
+	bmp_ni->runlist.count = runlist_count;
+	bmp_ni->runlist.rl_hint = -1;
+	write_lock_irqsave(&bmp_ni->size_lock, flags);
+	bmp_ni->allocated_size = allocated_size;
+	bmp_ni->data_size = new_value_len;
+	bmp_ni->initialized_size = new_value_len;
+	bmp_ni->zeroed_size = new_value_len;
+	i_size_write(bmp_vi, new_value_len);
+	bmp_vi->i_blocks = allocated_size >> 9;
+	write_unlock_irqrestore(&bmp_ni->size_lock, flags);
+	truncate_inode_pages(bmp_vi->i_mapping, 0);
+	NInoSetNonResident(bmp_ni);
+	NInoSetFullyMapped(bmp_ni);
+	up_write(&bmp_ni->runlist.lock);
+	err = 0;
+out:
+	if (bmp_vi)
+		iput(bmp_vi);
+	if (allocated_rl)
+		kvfree(allocated_rl);
+	kvfree(storage);
+	kvfree(new_attr);
+	kvfree(old_attr);
+	return err;
+}
+
+static int ntfs_ibm_grow_nonresident_transacted(
+		struct ntfs_log_handle *handle, struct inode *bmp_vi,
+		u64 bit_pos, u32 bpos, u8 mask, u64 new_size)
+{
+	struct ntfs_inode *bmp_ni = NTFS_I(bmp_vi);
+	struct ntfs_volume *vol = bmp_ni->vol;
+	struct runlist_element *allocated_rl = NULL;
+	struct runlist_element *merged_rl;
+	struct runlist_element *rl;
+	u8 *storage = NULL;
+	u64 allocated_size;
+	u64 dev_off;
+	u64 new_clusters;
+	u64 old_clusters;
+	s64 lcn_hint = -1;
+	size_t new_rl_count;
+	int err;
+
+	if (!handle || !bmp_vi || !NInoNonResident(bmp_ni) ||
+	    NInoCompressed(bmp_ni) || NInoSparse(bmp_ni) ||
+	    NInoEncrypted(bmp_ni) || new_size <= bmp_ni->allocated_size ||
+	    bmp_ni->data_size != bmp_ni->initialized_size ||
+	    bmp_ni->data_size != bmp_ni->allocated_size ||
+	    bpos < bmp_ni->data_size || bpos >= new_size)
+		return -EINVAL;
+	allocated_size = bmp_ni->allocated_size;
+	old_clusters = allocated_size >> vol->cluster_size_bits;
+	new_clusters = DIV_ROUND_UP_ULL(new_size, vol->cluster_size);
+	/* An index bitmap grows by one aligned 8-byte unit at a time. */
+	if (!old_clusters || new_clusters != old_clusters + 1 ||
+	    bpos - allocated_size >= vol->cluster_size)
+		return -EOPNOTSUPP;
+	storage = kvzalloc(vol->cluster_size, GFP_NOFS);
+	if (!storage)
+		return -ENOMEM;
+	storage[bpos - allocated_size] |= mask;
+
+	err = ntfs_attr_map_whole_runlist(bmp_ni);
+	if (err)
+		goto out;
+	down_read(&bmp_ni->runlist.lock);
+	for (rl = bmp_ni->runlist.rl; rl && rl->length; rl++) {
+		if (rl->lcn < 0 || check_add_overflow(rl->lcn, rl->length,
+				&lcn_hint)) {
+			err = -EIO;
+			break;
+		}
+	}
+	up_read(&bmp_ni->runlist.lock);
+	if (err || lcn_hint < 0)
+		goto out;
+
+	allocated_rl = ntfs_cluster_alloc_transacted(handle, vol,
+			old_clusters, 1, lcn_hint, DATA_ZONE, true, false, false);
+	if (IS_ERR(allocated_rl)) {
+		err = PTR_ERR(allocated_rl);
+		allocated_rl = NULL;
+		goto out;
+	}
+	if (allocated_rl->vcn != old_clusters || allocated_rl->lcn < 0 ||
+	    allocated_rl->length != 1 || allocated_rl[1].length ||
+	    allocated_rl[1].vcn != old_clusters + 1 ||
+	    allocated_rl[1].lcn != LCN_ENOENT ||
+	    check_shl_overflow((u64)allocated_rl->lcn,
+			vol->cluster_size_bits, &dev_off)) {
+		err = -EIO;
+		goto out;
+	}
+	err = ntfs_index_bitmap_prepare_raw_write(bmp_vi, allocated_size,
+			dev_off, vol->cluster_size);
+	if (err)
+		goto out;
+	err = ntfs_index_runlist_write_ordered(vol, allocated_rl, storage,
+			vol->cluster_size);
+	if (err)
+		goto out;
+	err = ntfs_index_allocation_register_home_undo(handle, bmp_ni);
+	if (err)
+		goto out;
+
+	down_write(&bmp_ni->runlist.lock);
+	merged_rl = ntfs_runlists_merge(&bmp_ni->runlist, allocated_rl, 0,
+			&new_rl_count);
+	if (IS_ERR(merged_rl)) {
+		err = PTR_ERR(merged_rl);
+		up_write(&bmp_ni->runlist.lock);
+		goto out;
+	}
+	allocated_rl = NULL;
+	bmp_ni->runlist.rl = merged_rl;
+	bmp_ni->runlist.count = new_rl_count;
+	bmp_ni->runlist.rl_hint = -1;
+	bmp_ni->allocated_size = ntfs_cluster_to_bytes(vol, new_clusters);
+	bmp_ni->data_size = new_size;
+	bmp_ni->initialized_size = new_size;
+	bmp_ni->zeroed_size = new_size;
+	i_size_write(bmp_vi, new_size);
+	bmp_vi->i_blocks = bmp_ni->allocated_size >> 9;
+	up_write(&bmp_ni->runlist.lock);
+	ntfs_index_bitmap_invalidate(bmp_vi, allocated_size);
+
+	err = ntfs_log_bitmap_update(handle, bmp_vi, bit_pos, 1, true);
+	if (err)
+		goto out;
+	down_write(&bmp_ni->runlist.lock);
+	err = ntfs_attr_update_mapping_pairs_transacted(handle, bmp_ni);
+	up_write(&bmp_ni->runlist.lock);
+out:
+	if (allocated_rl)
+		kvfree(allocated_rl);
+	kvfree(storage);
+	return err;
+}
+
+static int ntfs_ibm_modify_nonresident_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		struct ntfs_attr_search_ctx *actx, u64 bit_pos, u32 bpos,
+		u8 mask, bool set)
+{
+	struct ntfs_new_attribute_sizes old_sizes = { };
+	struct ntfs_new_attribute_sizes new_sizes = { };
+	struct attr_record *attr = actx->attr;
+	struct mft_record *mrec = actx->mrec;
+	struct ntfs_inode *bmp_ni;
+	struct inode *bmp_vi = NULL;
+	u8 new_bytes[8] = { };
+	u64 allocated_size;
+	u64 data_size;
+	u64 initialized_size;
+	u64 operation_lsn;
+	u64 dev_off;
+	u64 new_size;
+	ptrdiff_t record_pos;
+	u32 attr_len;
+	u32 mrec_allocated;
+	u32 mrec_used;
+	u16 mapping_off;
+	u16 record_off;
+	u8 old_byte;
+	u8 new_byte;
+	int err;
+
+	if (!handle || !icx || !actx || !attr || !mrec ||
+	    !attr->non_resident || attr->type != AT_BITMAP)
+		return -EINVAL;
+	record_pos = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	mapping_off =
+			le16_to_cpu(attr->data.non_resident.mapping_pairs_offset);
+	mrec_used = le32_to_cpu(mrec->bytes_in_use);
+	mrec_allocated = le32_to_cpu(mrec->bytes_allocated);
+	allocated_size = le64_to_cpu(attr->data.non_resident.allocated_size);
+	data_size = le64_to_cpu(attr->data.non_resident.data_size);
+	initialized_size =
+			le64_to_cpu(attr->data.non_resident.initialized_size);
+	if (record_pos < 0 || record_pos > U16_MAX ||
+	    !IS_ALIGNED(record_pos, 8) || attr_len > U16_MAX ||
+	    attr_len < offsetof(struct attr_record,
+		    data.non_resident.compressed_size) ||
+	    !IS_ALIGNED(mapping_off, 8) ||
+	    mapping_off < offsetof(struct attr_record,
+		    data.non_resident.compressed_size) ||
+	    mapping_off >= attr_len || mrec_used > mrec_allocated ||
+	    record_pos > mrec_used || attr_len > mrec_used - record_pos ||
+	    le64_to_cpu(attr->data.non_resident.lowest_vcn) ||
+	    attr->flags & (ATTR_COMPRESSION_MASK | ATTR_IS_SPARSE |
+		    ATTR_IS_ENCRYPTED) ||
+	    !data_size || !IS_ALIGNED(data_size, 8) ||
+	    initialized_size != data_size || data_size > allocated_size ||
+	    !IS_ALIGNED(allocated_size, icx->idx_ni->vol->cluster_size))
+		return -EIO;
+	record_off = record_pos;
+
+	bmp_vi = ntfs_attr_iget(VFS_I(icx->idx_ni), AT_BITMAP, icx->name,
+			icx->name_len);
+	if (IS_ERR(bmp_vi))
+		return PTR_ERR(bmp_vi);
+	bmp_ni = NTFS_I(bmp_vi);
+	if (!NInoNonResident(bmp_ni) || NInoCompressed(bmp_ni) ||
+	    NInoSparse(bmp_ni) || NInoEncrypted(bmp_ni) ||
+	    bmp_ni->allocated_size != allocated_size ||
+	    bmp_ni->data_size != data_size ||
+	    bmp_ni->initialized_size != initialized_size ||
+	    i_size_read(bmp_vi) != data_size) {
+		err = -EIO;
+		goto out;
+	}
+
+	if (bpos < data_size) {
+		if (ntfs_inode_attr_pread(bmp_vi, bpos, 1, &old_byte) != 1) {
+			err = -EIO;
+			goto out;
+		}
+		new_byte = set ? old_byte | mask : old_byte & ~mask;
+		if (new_byte == old_byte) {
+			err = 0;
+			goto out;
+		}
+		err = ntfs_index_bitmap_resolve_dev_off(bmp_ni, bpos, 1,
+				&dev_off);
+		if (err)
+			goto out;
+		err = ntfs_index_bitmap_prepare_raw_write(bmp_vi, bpos, dev_off,
+				1);
+		if (err)
+			goto out;
+		err = ntfs_index_bitmap_byte_register_home_undo(handle, bmp_vi,
+				bpos, dev_off, old_byte);
+		if (err)
+			goto out;
+		err = ntfs_log_bitmap_update(handle, bmp_vi, bit_pos, 1, set);
+		if (err)
+			goto out;
+		err = ntfs_index_bdev_write_ordered(bmp_vi, &new_byte,
+				dev_off, sizeof(new_byte), true);
+		if (err)
+			goto out;
+		ntfs_index_bitmap_invalidate(bmp_vi, bpos);
+		err = 0;
+		goto out;
+	}
+
+	if (!set || check_add_overflow((u64)bpos, 1ULL, &new_size)) {
+		err = !set ? -EIO : -EOVERFLOW;
+		goto out;
+	}
+	new_size = ALIGN(new_size, 8);
+	if (new_size != data_size + sizeof(new_bytes)) {
+		err = -EOPNOTSUPP;
+		goto out;
+	}
+	if (new_size > allocated_size) {
+		err = ntfs_ibm_grow_nonresident_transacted(handle, bmp_vi,
+				bit_pos, bpos, mask, new_size);
+		goto out;
+	}
+	new_bytes[bpos - data_size] |= mask;
+	err = ntfs_index_bitmap_resolve_dev_off(bmp_ni, data_size,
+			sizeof(new_bytes), &dev_off);
+	if (err)
+		goto out;
+	err = ntfs_index_bitmap_prepare_raw_write(bmp_vi, data_size, dev_off,
+			sizeof(new_bytes));
+	if (err)
+		goto out;
+	err = ntfs_index_attr_size_register_home_undo(handle, bmp_ni);
+	if (err)
+		goto out;
+	err = ntfs_attr_mft_register_home_undo(handle, actx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+	/* New initialized bytes are ordered before the MFT size publication. */
+	err = ntfs_index_bdev_write_ordered(bmp_vi, new_bytes, dev_off,
+			sizeof(new_bytes), true);
+	if (err)
+		goto out;
+	ntfs_index_bitmap_invalidate(bmp_vi, data_size);
+	err = ntfs_log_bitmap_update(handle, bmp_vi, bit_pos, 1, true);
+	if (err)
+		goto out;
+
+	old_sizes.alloc_size = attr->data.non_resident.allocated_size;
+	old_sizes.valid_size = attr->data.non_resident.initialized_size;
+	old_sizes.data_size = attr->data.non_resident.data_size;
+	new_sizes.alloc_size = old_sizes.alloc_size;
+	new_sizes.valid_size = cpu_to_le64(new_size);
+	new_sizes.data_size = cpu_to_le64(new_size);
+	err = ntfs_log_mft_attribute_sizes_update(handle,
+			actx->ntfs_ino->mft_no, record_off, &old_sizes, &new_sizes,
+			false, &operation_lsn);
+	if (err)
+		goto out;
+	attr->data.non_resident.initialized_size = new_sizes.valid_size;
+	attr->data.non_resident.data_size = new_sizes.data_size;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(actx->ntfs_ino);
+	bmp_ni->data_size = new_size;
+	bmp_ni->initialized_size = new_size;
+	bmp_ni->zeroed_size = new_size;
+	i_size_write(bmp_vi, new_size);
+	err = 0;
+out:
+	iput(bmp_vi);
+	return err;
+}
+
+static int ntfs_ibm_modify_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		s64 vcn, bool set)
+{
+	struct ntfs_attr_search_ctx *actx;
+	struct ntfs_inode *bmp_ni;
+	struct attr_record *attr;
+	struct mft_record *mrec;
+	struct inode *bmp_vi = NULL;
+	u64 operation_lsn;
+	u64 pos;
+	u32 attr_len;
+	u32 mrec_allocated;
+	u32 mrec_used;
+	u32 new_attr_len;
+	u32 new_mrec_used;
+	u32 new_value_len;
+	u32 value_len;
+	u32 bpos;
+	u16 value_off;
+	ptrdiff_t record_off;
+	u32 attr_off;
+	u8 *new_value = NULL;
+	u8 *value;
+	u8 old_byte;
+	u8 new_byte;
+	u8 mask;
+	int err;
+
+	if (!handle || !icx || !icx->idx_ni || vcn < 0)
+		return -EINVAL;
+	pos = ntfs_ibm_vcn_to_pos(icx, vcn);
+	if (pos > U32_MAX * 8ULL)
+		return -E2BIG;
+	bpos = pos >> 3;
+	mask = 1U << (pos & 7);
+
+	actx = ntfs_attr_get_search_ctx(icx->idx_ni, NULL);
+	if (IS_ERR(actx))
+		return PTR_ERR(actx);
+	err = ntfs_attr_lookup(AT_BITMAP, icx->name, icx->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, actx);
+	if (err)
+		goto out;
+
+	attr = actx->attr;
+	mrec = actx->mrec;
+	if (!mrec || !attr || attr->type != AT_BITMAP) {
+		err = -EIO;
+		goto out;
+	}
+	if (attr->non_resident) {
+		err = ntfs_ibm_modify_nonresident_transacted(handle, icx, actx,
+				pos, bpos, mask, set);
+		goto out;
+	}
+	record_off = (u8 *)attr - (u8 *)mrec;
+	attr_len = le32_to_cpu(attr->length);
+	mrec_used = le32_to_cpu(mrec->bytes_in_use);
+	mrec_allocated = le32_to_cpu(mrec->bytes_allocated);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	if (record_off < 0 || record_off > U16_MAX ||
+	    !IS_ALIGNED(record_off, 8) || value_off > attr_len ||
+	    !value_len || !IS_ALIGNED(value_len, 8) || value_len > U16_MAX ||
+	    value_len > attr_len - value_off || mrec_used > mrec_allocated ||
+	    record_off > mrec_used || attr_len > mrec_used - record_off) {
+		err = -EIO;
+		goto out;
+	}
+
+	value = (u8 *)attr + value_off;
+	if (bpos >= value_len) {
+		if (!set || check_add_overflow(bpos, 1U, &new_value_len) ||
+		    check_add_overflow(new_value_len, 7U, &new_value_len)) {
+			err = !set ? -EIO : -EOVERFLOW;
+			goto out;
+		}
+		new_value_len = ALIGN_DOWN(new_value_len, 8);
+		if (new_value_len > U16_MAX ||
+		    check_add_overflow((u32)value_off, new_value_len,
+			    &new_attr_len)) {
+			err = -E2BIG;
+			goto out;
+		}
+		new_attr_len = ALIGN(new_attr_len, 8);
+		if (new_attr_len < attr_len ||
+		    check_add_overflow(mrec_used, new_attr_len - attr_len,
+			    &new_mrec_used)) {
+			err = -EOVERFLOW;
+			goto out;
+		}
+		if (new_mrec_used > mrec_allocated) {
+			err = ntfs_ibm_make_nonresident_transacted(handle, icx,
+					actx, bpos, mask, new_value_len);
+			goto out;
+		}
+		new_value = kvzalloc(new_value_len, GFP_NOFS);
+		if (!new_value) {
+			err = -ENOMEM;
+			goto out;
+		}
+		memcpy(new_value, value, value_len);
+		new_value[bpos] |= mask;
+
+		bmp_vi = ntfs_attr_iget(VFS_I(icx->idx_ni), AT_BITMAP,
+				icx->name, icx->name_len);
+		if (IS_ERR(bmp_vi)) {
+			err = PTR_ERR(bmp_vi);
+			bmp_vi = NULL;
+			goto out;
+		}
+		bmp_ni = NTFS_I(bmp_vi);
+		if (NInoNonResident(bmp_ni) || NInoCompressed(bmp_ni) ||
+		    NInoSparse(bmp_ni) || NInoEncrypted(bmp_ni) ||
+		    bmp_ni->data_size != value_len ||
+		    bmp_ni->initialized_size != value_len) {
+			err = -EIO;
+			goto out;
+		}
+		err = ntfs_index_attr_size_register_home_undo(handle,
+				bmp_ni);
+		if (err)
+			goto out;
+		err = ntfs_attr_mft_register_home_undo(handle,
+				actx->ntfs_ino, mrec);
+		if (err)
+			goto out;
+		err = ntfs_log_mft_resident_update(handle,
+				actx->ntfs_ino->mft_no, record_off, value_off,
+				value, value_len, new_value, new_value_len,
+				&operation_lsn);
+		if (err)
+			goto out;
+		err = ntfs_resident_attr_value_resize(mrec, attr,
+				new_value_len);
+		if (WARN_ON_ONCE(err)) {
+			err = -EIO;
+			goto out;
+		}
+		memcpy((u8 *)attr + value_off, new_value, new_value_len);
+		bmp_ni->allocated_size = ALIGN(new_value_len, 8);
+		bmp_ni->data_size = new_value_len;
+		bmp_ni->initialized_size = new_value_len;
+		bmp_ni->zeroed_size = new_value_len;
+		i_size_write(bmp_vi, new_value_len);
+		mrec->lsn = cpu_to_le64(operation_lsn);
+		mark_mft_record_dirty(actx->ntfs_ino);
+		err = 0;
+		goto out;
+	}
+	if (check_add_overflow((u32)value_off, bpos, &attr_off) ||
+	    attr_off > U16_MAX) {
+		err = -EIO;
+		goto out;
+	}
+	old_byte = value[bpos];
+	new_byte = set ? old_byte | mask : old_byte & ~mask;
+	if (new_byte == old_byte) {
+		err = 0;
+		goto out;
+	}
+	err = ntfs_attr_mft_register_home_undo(handle, actx->ntfs_ino, mrec);
+	if (err)
+		goto out;
+	err = ntfs_log_mft_resident_update(handle, actx->ntfs_ino->mft_no,
+			record_off, attr_off, &old_byte, sizeof(old_byte),
+			&new_byte, sizeof(new_byte), &operation_lsn);
+	if (err)
+		goto out;
+
+	value[bpos] = new_byte;
+	mrec->lsn = cpu_to_le64(operation_lsn);
+	mark_mft_record_dirty(actx->ntfs_ino);
+out:
+	if (bmp_vi)
+		iput(bmp_vi);
+	kvfree(new_value);
+	ntfs_attr_put_search_ctx(actx);
+	return err;
+}
+
+int ntfs_index_bitmap_modify_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx, s64 vcn, bool set)
+{
+	return ntfs_ibm_modify_transacted(handle, icx, vcn, set);
+}
+
+static int ntfs_index_tail_runlist(struct ntfs_inode *ni, s64 start_vcn,
+		s64 end_vcn, struct runlist_element **tail_out)
+{
+	struct runlist_element *rl;
+	struct runlist_element *tail;
+	s64 copied = 0;
+	s64 expected;
+	s64 from;
+	s64 lcn;
+	s64 run_end;
+	s64 run_off;
+	size_t i;
+	size_t nr = 0;
+	bool terminated = false;
+
+	if (!ni || !tail_out || start_vcn < 0 || end_vcn <= start_vcn ||
+	    !ni->runlist.rl || !ni->runlist.count)
+		return -EINVAL;
+	tail = kvmalloc_array(ni->runlist.count, sizeof(*tail), GFP_NOFS);
+	if (!tail)
+		return -ENOMEM;
+	rl = ni->runlist.rl;
+	for (i = 0; i < ni->runlist.count; i++) {
+		if (!rl[i].length) {
+			terminated = true;
+			break;
+		}
+		if (rl[i].length < 0 ||
+		    check_add_overflow(rl[i].vcn, rl[i].length, &run_end)) {
+			kvfree(tail);
+			return -EIO;
+		}
+		if (run_end <= start_vcn)
+			continue;
+		if (rl[i].vcn >= end_vcn)
+			break;
+		if (rl[i].lcn < 0) {
+			kvfree(tail);
+			return -EOPNOTSUPP;
+		}
+		from = max(rl[i].vcn, start_vcn);
+		run_end = min(run_end, end_vcn);
+		run_off = from - rl[i].vcn;
+		if (check_add_overflow(start_vcn, copied, &expected) ||
+		    from != expected || run_end <= from ||
+		    check_add_overflow(rl[i].lcn, run_off, &lcn) ||
+		    check_add_overflow(copied, run_end - from, &copied)) {
+			kvfree(tail);
+			return -EIO;
+		}
+		tail[nr].vcn = from;
+		tail[nr].lcn = lcn;
+		tail[nr].length = run_end - from;
+		nr++;
+	}
+	if (!terminated || !nr || copied != end_vcn - start_vcn ||
+	    nr >= ni->runlist.count) {
+		kvfree(tail);
+		return -EIO;
+	}
+	tail[nr].vcn = end_vcn;
+	tail[nr].lcn = LCN_ENOENT;
+	tail[nr].length = 0;
+	*tail_out = tail;
+	return 0;
+}
+
+static __maybe_unused int ntfs_index_allocation_truncate_tail_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx)
+{
+	struct ntfs_attr_search_ctx *actx;
+	struct ntfs_inode *base_ni;
+	struct ntfs_inode *ni;
+	struct attr_record *attr;
+	struct runlist_element *tail = NULL;
+	u8 *bitmap;
+	u64 block_count;
+	u64 new_size_u64;
+	u64 old_clusters;
+	u64 required_clusters;
+	u64 target_clusters;
+	s64 new_size;
+	u32 attr_len;
+	u32 byte;
+	u32 value_len;
+	u16 value_off;
+	int bit;
+	int err;
+
+	if (!handle || !icx || !icx->idx_ni)
+		return -EINVAL;
+	if (!icx->ia_ni)
+		return 0;
+	ni = icx->ia_ni;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni || !NInoNonResident(ni) ||
+	    NInoCompressed(ni) || NInoSparse(ni) || NInoEncrypted(ni))
+		return 0;
+
+	actx = ntfs_attr_get_search_ctx(icx->idx_ni, NULL);
+	if (IS_ERR(actx))
+		return PTR_ERR(actx);
+	err = ntfs_attr_lookup(AT_BITMAP, icx->name, icx->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, actx);
+	if (err)
+		goto out_ctx;
+	attr = actx->attr;
+	if (!attr || attr->non_resident || attr->type != AT_BITMAP) {
+		err = 0;
+		goto out_ctx;
+	}
+	attr_len = le32_to_cpu(attr->length);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	if (value_off > attr_len || value_len > attr_len - value_off) {
+		err = -EIO;
+		goto out_ctx;
+	}
+	bitmap = (u8 *)attr + value_off;
+	block_count = 0;
+	for (byte = value_len; byte; byte--) {
+		if (!bitmap[byte - 1])
+			continue;
+		bit = fls(bitmap[byte - 1]) - 1;
+		block_count = (u64)(byte - 1) * 8 + bit + 1;
+		break;
+	}
+	if (check_mul_overflow(block_count, (u64)icx->block_size,
+			&new_size_u64) || new_size_u64 > S64_MAX) {
+		err = -EOVERFLOW;
+		goto out_ctx;
+	}
+	new_size = new_size_u64;
+	err = 0;
+out_ctx:
+	ntfs_attr_put_search_ctx(actx);
+	if (err)
+		return err;
+	if (ni->allocated_size < 0 || ni->data_size < 0 ||
+	    ni->initialized_size < 0 || ni->zeroed_size < 0 ||
+	    ni->data_size != ni->initialized_size ||
+	    !IS_ALIGNED(ni->data_size, icx->block_size) ||
+	    !IS_ALIGNED(ni->allocated_size, ni->vol->cluster_size) ||
+	    ni->data_size > ni->allocated_size || new_size > ni->data_size)
+		return -EIO;
+	old_clusters = ni->allocated_size >> ni->vol->cluster_size_bits;
+	required_clusters = DIV_ROUND_UP_ULL(new_size,
+			ni->vol->cluster_size);
+	if (required_clusters > old_clusters)
+		return -EIO;
+	target_clusters = old_clusters > MAX_RETIRED_INDEX_VCNS ?
+		old_clusters - MAX_RETIRED_INDEX_VCNS : 0;
+	target_clusters = max(target_clusters, required_clusters);
+	if (new_size == ni->data_size && target_clusters == old_clusters)
+		return 0;
+
+	err = ntfs_index_allocation_register_home_undo(handle, ni);
+	if (err)
+		return err;
+	err = ntfs_attr_map_whole_runlist(ni);
+	if (err)
+		return err;
+	down_write(&ni->runlist.lock);
+	if (target_clusters < old_clusters) {
+		err = ntfs_index_tail_runlist(ni, target_clusters, old_clusters,
+				&tail);
+		if (err)
+			goto out_unlock;
+		err = ntfs_rl_truncate_nolock(ni->vol, &ni->runlist,
+				target_clusters);
+		if (err)
+			goto out_unlock;
+		ni->runlist.rl_hint = -1;
+		ni->allocated_size = ntfs_cluster_to_bytes(ni->vol,
+				target_clusters);
+		VFS_I(base_ni)->i_blocks = ni->allocated_size >> 9;
+	}
+	ni->data_size = new_size;
+	ni->initialized_size = new_size;
+	ni->zeroed_size = min(ni->zeroed_size, new_size);
+	i_size_write(VFS_I(ni), new_size);
+	err = ntfs_attr_update_mapping_pairs_transacted(handle, ni);
+out_unlock:
+	up_write(&ni->runlist.lock);
+	if (!err && tail)
+		err = ntfs_cluster_free_from_rl_transacted(handle, ni->vol, tail);
+	kvfree(tail);
+	return err;
+}
+
+static __maybe_unused int ntfs_index_empty_allocation_remove_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx)
+{
+	struct ntfs_attr_search_ctx *actx;
+	struct ntfs_inode *bmp_ni;
+	struct attr_record *attr;
+	struct inode *bmp_vi;
+	u8 *bitmap;
+	u32 attr_len;
+	u32 byte;
+	u32 value_len;
+	u16 value_off;
+	bool empty = true;
+	int err;
+
+	if (!handle || !icx || !icx->idx_ni)
+		return -EINVAL;
+	if (!icx->ia_ni || !icx->ir || icx->ib_dirty ||
+	    NInoIndexAllocPresent(icx->idx_ni) ||
+	    (icx->ir->index.flags & NODE_MASK) != SMALL_INDEX)
+		return 0;
+	if (ntfs_index_entries_validate(&icx->ir->index, false))
+		return -EIO;
+	if (!NInoNonResident(icx->ia_ni) ||
+	    icx->ia_ni->allocated_size || icx->ia_ni->data_size ||
+	    icx->ia_ni->initialized_size || icx->ia_ni->zeroed_size ||
+	    i_size_read(VFS_I(icx->ia_ni)))
+		return 0;
+
+	actx = ntfs_attr_get_search_ctx(icx->idx_ni, NULL);
+	if (IS_ERR(actx))
+		return PTR_ERR(actx);
+	err = ntfs_attr_lookup(AT_BITMAP, icx->name, icx->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, actx);
+	if (err) {
+		if (err == -ENOENT)
+			err = -EIO;
+		goto out_ctx;
+	}
+	attr = actx->attr;
+	if (!attr || attr->non_resident || attr->type != AT_BITMAP) {
+		err = -EIO;
+		goto out_ctx;
+	}
+	attr_len = le32_to_cpu(attr->length);
+	value_off = le16_to_cpu(attr->data.resident.value_offset);
+	value_len = le32_to_cpu(attr->data.resident.value_length);
+	if (!value_len || !IS_ALIGNED(value_len, 8) || value_off > attr_len ||
+	    value_len > attr_len - value_off) {
+		err = -EIO;
+		goto out_ctx;
+	}
+	bitmap = (u8 *)attr + value_off;
+	for (byte = 0; byte < value_len; byte++) {
+		if (bitmap[byte]) {
+			empty = false;
+			break;
+		}
+	}
+	err = 0;
+out_ctx:
+	ntfs_attr_put_search_ctx(actx);
+	if (err || !empty)
+		return err;
+
+	bmp_vi = ntfs_attr_iget(VFS_I(icx->idx_ni), AT_BITMAP, icx->name,
+			icx->name_len);
+	if (IS_ERR(bmp_vi))
+		return PTR_ERR(bmp_vi);
+	bmp_ni = NTFS_I(bmp_vi);
+	if (NInoNonResident(bmp_ni) || bmp_ni->data_size != value_len ||
+	    bmp_ni->initialized_size != value_len) {
+		err = -EIO;
+		goto out_bmp;
+	}
+
+	err = ntfs_index_inode_state_register_home_undo(handle, icx->ia_ni);
+	if (err)
+		goto out_bmp;
+	err = ntfs_index_inode_state_register_home_undo(handle, bmp_ni);
+	if (err)
+		goto out_bmp;
+	actx = ntfs_attr_get_search_ctx(icx->idx_ni, NULL);
+	if (IS_ERR(actx)) {
+		err = PTR_ERR(actx);
+		goto out_bmp;
+	}
+	err = ntfs_attr_lookup(AT_BITMAP, icx->name, icx->name_len,
+			CASE_SENSITIVE, 0, NULL, 0, actx);
+	if (!err)
+		err = ntfs_attr_record_rm_transacted(handle, actx);
+	ntfs_attr_put_search_ctx(actx);
+	if (err)
+		goto out_bmp;
+	err = ntfs_attr_rm_empty_transacted(handle, icx->ia_ni);
+	if (err)
+		goto out_bmp;
+
+	NInoClearIndexAllocPresent(icx->ia_ni);
+	icx->ia_ni->type = AT_UNUSED;
+	VFS_I(icx->ia_ni)->i_blocks = 0;
+	clear_nlink(VFS_I(icx->ia_ni));
+	bmp_ni->type = AT_UNUSED;
+	clear_nlink(bmp_vi);
+out_bmp:
+	iput(bmp_vi);
+	return err;
 }
 
 static int ntfs_ibm_modify(struct ntfs_index_context *icx, s64 vcn, int set)
@@ -1825,7 +3345,8 @@ static int ntfs_ibm_clear(struct ntfs_index_context *icx, s64 vcn)
 	return ntfs_ibm_modify(icx, vcn, 0);
 }
 
-static s64 ntfs_ibm_get_free(struct ntfs_index_context *icx)
+static s64 ntfs_ibm_get_free_core(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx)
 {
 	u8 *bm;
 	int bit;
@@ -1855,13 +3376,31 @@ static s64 ntfs_ibm_get_free(struct ntfs_index_context *icx)
 out:
 	ntfs_debug("allocated vcn: %lld\n", vcn);
 
-	ret = ntfs_ibm_set(icx, vcn);
+	if (handle) {
+		ret = ntfs_ibm_modify_transacted(handle, icx, vcn,
+				true);
+	} else {
+		ret = ntfs_ibm_set(icx, vcn);
+	}
 
 	kvfree(bm);
 	if (ret)
 		return ret;
 
 	return vcn;
+}
+
+static s64 ntfs_ibm_get_free(struct ntfs_index_context *icx)
+{
+	return ntfs_ibm_get_free_core(NULL, icx);
+}
+
+s64 ntfs_index_bitmap_get_free_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_index_context *icx)
+{
+	if (!handle)
+		return -EINVAL;
+	return ntfs_ibm_get_free_core(handle, icx);
 }
 
 static struct index_block *ntfs_ir_to_ib(struct index_root *ir, s64 ib_vcn)
