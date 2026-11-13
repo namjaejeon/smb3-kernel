@@ -381,6 +381,21 @@ int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 /* Transaction reservations and logging. */
 int ntfs_log_grow_reservation(struct ntfs_log_handle *handle, u32 grow,
 		u32 *growth_headroom);
+void ntfs_log_free_home_undo_entry(struct ntfs_log_home_undo *entry);
+void ntfs_log_deferred_work(struct work_struct *work);
+bool ntfs_log_same_overwrite_target(
+		const struct ntfs_log_operation_desc *first,
+		const struct ntfs_log_operation_desc *next);
+u32 ntfs_log_aggregate_unit_hash(
+		const struct ntfs_log_operation_desc *operation);
+bool ntfs_log_same_aggregate_unit(
+		const struct ntfs_log_operation_desc *first,
+		const struct ntfs_log_operation_desc *next);
+struct ntfs_log_rec_hdr *ntfs_log_aggregate_record_header(
+		struct ntfs_log *log, void *page, u32 record_off,
+		const struct ntfs_log_aggregate_record *record);
+int ntfs_log_write_operation(struct ntfs_log_handle *handle,
+		const struct ntfs_log_operation_desc *operation, u64 *lsn_out);
 
 /* Checkpoint state and work items. */
 struct ntfs_log_open_attr *ntfs_log_open_attr_by_slot(

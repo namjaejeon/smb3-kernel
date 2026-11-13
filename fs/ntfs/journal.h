@@ -73,11 +73,31 @@ void ntfs_log_end_inode_writeback(struct ntfs_log *log, bool home_deferred);
 /* The first small undo is copied into the handle and released with it. */
 #define NTFS_LOG_HOME_UNDO_BUFFER_BYTES	128
 
+int ntfs_log_register_home_undo(struct ntfs_log_handle *handle,
+		int (*restore)(void *data), void (*release)(void *data),
+		void *data);
+int ntfs_log_register_home_undo_buffer(struct ntfs_log_handle *handle,
+		int (*restore)(void *data), void (*release)(void *data),
+		const void *data, size_t bytes);
+int ntfs_log_register_home_undo_with_commit(struct ntfs_log_handle *handle,
+		int (*restore)(void *data), int (*commit)(void *data),
+		void (*release)(void *data), void *data);
+int ntfs_log_register_home_undo_with_abort(struct ntfs_log_handle *handle,
+		int (*restore)(void *data), int (*abort)(void *data),
+		void (*release)(void *data), void *data);
+
 enum ntfs_log_deferred_kind {
 	NTFS_LOG_DEFERRED_CLUSTERS,
 	NTFS_LOG_DEFERRED_MFT,
 	NTFS_LOG_DEFERRED_KINDS,
 };
+int ntfs_log_register_deferred_free(struct ntfs_log_handle *handle,
+		int (*restore)(void *data), int (*commit)(void *data),
+		int (*revoke)(struct ntfs_log_handle *handle, void *data),
+		void (*release)(void *data), void *data,
+		enum ntfs_log_deferred_kind kind, u64 units, size_t bytes);
+int ntfs_log_revoke_clusters(struct ntfs_log_handle *handle, s64 lcn,
+		s64 count);
 /*
  * Wait for durable deferred frees under allocation pressure.  The caller
  * must not hold the corresponding bitmap lock.
