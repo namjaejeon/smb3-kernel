@@ -5939,6 +5939,8 @@ int ntfs_non_resident_attr_collapse_range(struct ntfs_inode *ni, s64 start_vcn, 
 		ntfs_attr_make_resident(ni, ctx);
 	mark_mft_record_dirty(ctx->ntfs_ino);
 
+	ntfs_attr_put_search_ctx(ctx);
+	ctx = NULL;
 	ret = ntfs_cluster_free_from_rl(vol, punch_rl);
 	if (ret)
 		ntfs_error(vol->sb, "Freeing of clusters failed");
