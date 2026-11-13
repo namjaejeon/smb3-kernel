@@ -1266,6 +1266,7 @@ static int ntfs_log_pack_record(struct ntfs_log *log,
 	__le16 *usa;
 	int err;
 
+
 	if (!page || !IS_ALIGNED(record_off, 8) ||
 	    record_off < log->layout.data_off)
 		return -EINVAL;
@@ -2012,6 +2013,7 @@ int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 	u64 phase_started;
 	int err = 0;
 
+
 	mutex_lock(&log->flush_lock);
 	ntfs_log_recording_account(NTFS_LOG_RECORDING_FLUSH_LOCK_WAIT_NS,
 			ktime_get_ns() - started);
@@ -2347,6 +2349,7 @@ int ntfs_log_start(struct ntfs_volume *vol,
 	u64 log_size;
 	u32 i;
 	int err;
+
 
 	if (!vol || !vol->logfile_ino)
 		return -EINVAL;

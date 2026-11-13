@@ -259,4 +259,32 @@ int ntfs_log_mft_attribute_sizes_locked(struct ntfs_log_handle *handle,
 					const struct ntfs_new_attribute_sizes *new_sizes,
 					bool has_compressed_size, u64 *lsn_out);
 
+/* Index roots and allocation blocks. */
+int ntfs_log_index_root_credits(struct ntfs_volume *vol, u16 entry_len);
+int ntfs_log_index_root_add(struct ntfs_log_handle *handle, u64 mft_no,
+		u16 record_off, u16 attr_off, const struct index_entry *entry,
+		u16 entry_len, u64 *lsn_out);
+int ntfs_log_index_root_delete(struct ntfs_log_handle *handle, u64 mft_no,
+		u16 record_off, u16 attr_off, const struct index_entry *entry,
+		u16 entry_len, u64 *lsn_out);
+int ntfs_log_index_allocation_credits(struct ntfs_volume *vol,
+		u32 bytes_per_index, u16 entry_len);
+int ntfs_log_index_allocation_add(struct ntfs_log_handle *handle,
+		struct inode *vi, u32 bytes_per_index, u64 byte_pos, u16 attr_off,
+		const struct index_entry *entry, u16 entry_len, u64 *lsn_out);
+int ntfs_log_index_allocation_delete(struct ntfs_log_handle *handle,
+		struct inode *vi, u32 bytes_per_index, u64 byte_pos, u16 attr_off,
+		const struct index_entry *entry, u16 entry_len, u64 *lsn_out);
+int ntfs_log_index_allocation_initialize_credits(struct ntfs_volume *vol,
+		u32 bytes_per_index);
+int ntfs_log_index_allocation_initialize(struct ntfs_log_handle *handle,
+		struct inode *vi, u32 bytes_per_index, u64 byte_pos,
+		const struct index_block *block, u64 *lsn_out);
+int ntfs_log_index_allocation_update_credits(struct ntfs_volume *vol,
+		u32 bytes_per_index);
+int ntfs_log_index_allocation_update(struct ntfs_log_handle *handle,
+		struct inode *vi, u32 bytes_per_index, u64 byte_pos,
+		const struct index_block *old_block,
+		const struct index_block *new_block, u64 *lsn_out);
+
 #endif /* _LINUX_NTFS_JOURNAL_H */
