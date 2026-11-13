@@ -2376,16 +2376,27 @@ undo_err_out:
 	mark_mft_record_dirty(ctx->ntfs_ino);
 rl_err_out:
 	up_write(&ni->runlist.lock);
-	if (rl) {
+	if (ctx) {
+		ntfs_attr_put_search_ctx(ctx);
+		ctx = NULL;
+	}
+	if (m) {
+		unmap_mft_record(base_ni);
+		m = NULL;
+	}
+folio_err_out:
+	if (folio) {
+		folio_unlock(folio);
+		folio_put(folio);
+	}
+	if (!IS_ERR_OR_NULL(rl)) {
 		if (ntfs_cluster_free_from_rl(vol, rl) < 0) {
 			ntfs_error(vol->sb,
 				"Failed to release allocated cluster(s) in error code path.  Run chkdsk to recover the lost cluster(s).");
 			NVolSetErrors(vol);
 		}
 		kvfree(rl);
-folio_err_out:
-		folio_unlock(folio);
-		folio_put(folio);
+		rl = NULL;
 	}
 err_out:
 	if (ctx)
