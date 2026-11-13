@@ -127,6 +127,9 @@ static inline struct mft_record *map_mft_record_folio(struct ntfs_inode *ni)
 	ofs = NTFS_MFT_NR_TO_POFS(vol, ni->mft_no);
 
 	i_size = i_size_read(mft_vi);
+	/* Growth formats the new records before logging the final MFT EOF. */
+	if (NVolReplaying(vol))
+		i_size = max_t(loff_t, i_size, NTFS_I(mft_vi)->allocated_size);
 	/* The maximum valid index into the page cache for $MFT's data. */
 	end_index = i_size >> PAGE_SHIFT;
 
@@ -158,8 +161,17 @@ static inline struct mft_record *map_mft_record_folio(struct ntfs_inode *ni)
 		memcpy(ni->mrec, addr + ofs, vol->mft_record_size);
 		post_read_mst_fixup((struct ntfs_record *)ni->mrec, vol->mft_record_size);
 
-		/* Catch multi sector transfer fixup errors. */
-		if (!ntfs_mft_record_check(vol, (struct mft_record *)ni->mrec, ni->mft_no)) {
+		/*
+		 * Catch multi sector transfer fixup errors.  During $LogFile
+		 * replay accept the record even if it is not (yet) a valid FILE
+		 * record: InitializeFileRecordSegment redo maps a freshly
+		 * allocated, still-zeroed record in order to write its initial
+		 * contents.  Redo ops that need a valid record re-check the
+		 * magic themselves (see ntfs_redo_apply_mft_record() and
+		 * ntfs_is_file_record() in the locate helpers).
+		 */
+		if (NVolReplaying(vol) ||
+		    !ntfs_mft_record_check(vol, (struct mft_record *)ni->mrec, ni->mft_no)) {
 			kunmap_local(addr);
 			ni->folio = folio;
 			ni->folio_ofs = ofs;
@@ -594,6 +606,62 @@ out_unlock:
 	return err;
 }
 
+/* Restore the mirror from the primary MFT after journal replay. */
+int ntfs_resync_mft_mirror(struct ntfs_volume *vol)
+{
+	struct address_space *mapping = vol->mft_ino->i_mapping;
+	u64 bytes = (u64)vol->mftmirr_size * vol->mft_record_size;
+	u64 pos;
+	int err;
+
+	err = filemap_write_and_wait(mapping);
+	if (err)
+		return err;
+	if (mapping_tagged(mapping, PAGECACHE_TAG_DIRTY))
+		return -EIO;
+
+	for (pos = 0; pos < bytes; pos += PAGE_SIZE) {
+		struct ntfs_mft_io_unit unit = {
+			.len = min_t(u64, bytes - pos, PAGE_SIZE),
+		};
+		struct folio *folio;
+
+		folio = ntfs_read_metadata_folio(mapping, pos >> PAGE_SHIFT);
+		if (IS_ERR(folio))
+			return PTR_ERR(folio);
+		folio_lock(folio);
+		folio_wait_writeback(folio);
+		unit.folio_ofs = offset_in_folio(folio, pos);
+		err = ntfs_sync_mft_mirror_unit(vol, folio, pos, &unit);
+		folio_unlock(folio);
+		folio_put(folio);
+		if (err)
+			return err;
+	}
+	return blkdev_issue_flush(vol->sb->s_bdev);
+}
+
+int ntfs_prepare_mft_record_write(struct ntfs_inode *ni)
+{
+	struct ntfs_inode *mft_ni = NTFS_I(ni->vol->mft_ino);
+	int err;
+
+	if (likely(ni->mft_lcn_count &&
+		   ni->mft_lcn[0] != LCN_RL_NOT_MAPPED))
+		return 0;
+
+	down_read(&mft_ni->runlist.lock);
+	err = ntfs_get_block_mft_record(mft_ni, ni);
+	up_read(&mft_ni->runlist.lock);
+	if (err)
+		return err;
+
+	if (WARN_ON_ONCE(!ni->mft_lcn_count))
+		return -EIO;
+
+	return 0;
+}
+
 static int ntfs_sync_mft_mirror_record(struct ntfs_volume *vol,
 				       struct folio *source, const u64 mft_no)
 {
@@ -682,6 +750,34 @@ static int ntfs_mft_copy_protected_record(const struct ntfs_inode *ni,
 	usa_ofs = le16_to_cpu(dest->usa_ofs);
 	memcpy((u8 *)m + usa_ofs, (u8 *)dest + usa_ofs, sizeof(__le16));
 	return 0;
+}
+
+/**
+ * ntfs_stage_mft_record - copy a mapped record to the $MFT page cache
+ * @ni: inode whose MFT record is locked by the caller
+ * @m: mapped MFT record
+ *
+ * Writeback checks the staged record's LSN before submitting it. In-flight
+ * writes use private snapshots. Keep the inode dirty so failed retirement
+ * can still write the record synchronously.
+ *
+ * Return: 0 on success or a negative error.
+ */
+int ntfs_stage_mft_record(struct ntfs_inode *ni, struct mft_record *m)
+{
+	struct folio *folio = ni->folio;
+	void *addr;
+	int err;
+
+	lockdep_assert_held(&ni->mrec_lock);
+	folio_lock(folio);
+	addr = kmap_local_folio(folio, 0);
+	err = ntfs_mft_copy_protected_record(ni, m, addr);
+	kunmap_local(addr);
+	if (!err)
+		folio_mark_dirty(folio);
+	folio_unlock(folio);
+	return err;
 }
 
 /*
