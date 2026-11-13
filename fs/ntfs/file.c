@@ -25,8 +25,14 @@
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <uapi/linux/ntfs.h>
+#include <linux/rmap.h>
+#include <linux/sizes.h>
+#include <linux/version.h>
+#include <linux/workqueue.h>
 
 #include "lcnalloc.h"
+#include "attrib.h"
+#include "journal.h"
 #include "ntfs.h"
 #include "reparse.h"
 #include "ea.h"
@@ -145,6 +151,97 @@ int ntfs_file_release(struct inode *vi, struct file *filp)
 		return ntfs_trim_prealloc(vi);
 
 	return 0;
+}
+
+/*
+ * Journaled WB_SYNC_ALL writeback defers with -EAGAIN when it cannot reserve
+ * log space or its metadata WAL is not yet durable.  A single checkpoint may
+ * not be enough while other transactions keep consuming the log, so keep
+ * reclaiming while checkpoints make progress.  After a checkpoint without
+ * progress, make one final attempt and report ENOSPC if it is still deferred.
+ */
+static int ntfs_write_and_wait_reclaim(struct file *filp,
+		struct address_space *mapping, loff_t start, loff_t end)
+{
+	struct ntfs_volume *vol = NTFS_I(mapping->host)->vol;
+	bool progress = true;
+	int err;
+
+	for (;;) {
+		err = filp ? file_write_and_wait_range(filp, start, end) :
+			filemap_write_and_wait_range(mapping, start, end);
+		if (err != -EAGAIN || !vol->journal)
+			return err;
+		if (!progress)
+			return -ENOSPC;
+		err = ntfs_log_reclaim_for_fsync(vol, &progress);
+		if (err)
+			return err;
+		cond_resched();
+	}
+}
+
+int ntfs_fsync_write_and_wait_range(struct file *filp, loff_t start,
+		loff_t end)
+{
+	return ntfs_write_and_wait_reclaim(filp, filp->f_mapping, start, end);
+}
+
+static int ntfs_sync_pending_empty_eof(struct ntfs_inode *ni)
+{
+	struct ntfs_log_handle *handle;
+	struct runlist_element *rl;
+	s64 last_vcn;
+	int abort_err;
+	int credits;
+	int err = 0;
+
+	if (!NInoPendingEmptyEof(ni))
+		return 0;
+	credits = ntfs_attr_logical_grow_log_credits(ni->vol,
+			NInoSparse(ni) || NInoCompressed(ni));
+	if (credits < 0)
+		return credits;
+	handle = ntfs_log_begin_bounded(ni->vol, credits);
+	if (IS_ERR(handle))
+		return PTR_ERR(handle);
+
+	mutex_lock(&ni->mrec_lock);
+	if (!NInoPendingEmptyEof(ni))
+		goto finish;
+	if (NInoEmptyBufferedWrite(ni)) {
+		err = -EAGAIN;
+		goto finish;
+	}
+	if (!ni->data_size) {
+		err = -EIO;
+		goto finish;
+	}
+	last_vcn = ntfs_bytes_to_cluster(ni->vol, ni->data_size - 1);
+	/* A concurrent write may have reserved more delayed data after writeback. */
+	down_read(&ni->runlist.lock);
+	rl = ni->runlist.rl;
+	if (!rl)
+		err = -EIO;
+	for (; !err && rl->length && rl->vcn <= last_vcn; rl++) {
+		if (rl->lcn == LCN_DELALLOC)
+			err = -EAGAIN;
+		else if (rl->lcn < LCN_HOLE)
+			err = -EIO;
+	}
+	up_read(&ni->runlist.lock);
+	if (!err)
+		err = ntfs_attr_publish_pending_empty_eof(handle, ni);
+finish:
+	if (err) {
+		abort_err = ntfs_log_abort(handle);
+		if (abort_err)
+			err = abort_err;
+	} else {
+		err = ntfs_log_commit(handle);
+	}
+	mutex_unlock(&ni->mrec_lock);
+	return err;
 }
 
 /*
@@ -274,6 +371,26 @@ struct ntfs_fsync_attr {
 	struct inode *inode;
 };
 
+static int ntfs_fsync_write_inode(struct inode *vi)
+{
+	struct ntfs_volume *vol = NTFS_I(vi)->vol;
+	bool progress = true;
+	int err;
+
+	for (;;) {
+		err = __ntfs_write_inode(vi, 0);
+		if (err != -EAGAIN)
+			return err;
+		/* The last attempt can use space freed by another transaction. */
+		if (!progress)
+			return -ENOSPC;
+		err = ntfs_log_reclaim_for_fsync(vol, &progress);
+		if (err)
+			return err;
+		cond_resched();
+	}
+}
+
 /*
  * ntfs_file_fsync - sync a file to disk
  * @filp:	file to be synced
@@ -284,6 +401,13 @@ struct ntfs_fsync_attr {
  * Data integrity sync of a file to disk.  Used for fsync, fdatasync, and msync
  * system calls.  This function is inspired by fs/buffer.c::file_fsync().
  *
+ * With a journal, publish the inode metadata, then make the WAL and file
+ * data durable.  fdatasync of a non-resident attribute skips timestamp-only
+ * metadata and the log flush when its committed MFT changes are durable.
+ * Recovery covers the parent indices and allocation bitmaps without writing
+ * their home inodes here.
+ *
+ * Without a journal:
  * If @datasync is false, write the mft record and all associated extent mft
  * records as well as the $DATA attribute and then sync the block device.
  *
@@ -306,15 +430,29 @@ int ntfs_file_fsync(struct file *filp, loff_t start, loff_t end,
 	struct ntfs_fsync_attr *attr, *next;
 	LIST_HEAD(attrs);
 	bool non_resident, stream;
+	bool sync_empty;
 
 	ntfs_debug("Entering for inode 0x%llx.", ni->mft_no);
 
 	if (NVolShutdown(vol))
 		return -EIO;
 
-	err = file_write_and_wait_range(filp, start, end);
+	/* A range sync must also resolve the mapping that protects deferred EOF. */
+	sync_empty = NInoPendingEmptyEof(ni);
+	err = ntfs_fsync_write_and_wait_range(filp, sync_empty ? 0 : start,
+			sync_empty ? LLONG_MAX : end);
 	if (err)
 		return err;
+	if (NInoPendingEmptyEof(ni)) {
+		if (!sync_empty) {
+			err = ntfs_fsync_write_and_wait_range(filp, 0, LLONG_MAX);
+			if (err)
+				return err;
+		}
+		err = ntfs_sync_pending_empty_eof(ni);
+		if (err)
+			return err;
+	}
 
 	stream = ntfs_inode_is_named_stream(ni);
 	non_resident = NInoNonResident(ni);
@@ -323,9 +461,14 @@ int ntfs_file_fsync(struct file *filp, loff_t start, loff_t end,
 		vi = VFS_I(ni);
 	}
 
-	if (!datasync || !non_resident)
+	if (!vol->journal && (!datasync || !non_resident))
 		ret = __ntfs_write_inode(vi, 1);
-	write_inode_now(vi, !datasync);
+	/*
+	 * Never enter inode writeback under mrec_lock or lcnbmp_lock: an active
+	 * transaction can need either lock while a checkpoint blocks new readers.
+	 */
+	if (!vol->journal)
+		write_inode_now(vi, !datasync);
 
 	ctx = ntfs_attr_get_search_ctx(ni, NULL);
 	if (IS_ERR(ctx))
@@ -337,6 +480,8 @@ int ntfs_file_fsync(struct file *filp, loff_t start, loff_t end,
 			struct file_name_attr *fn = (struct file_name_attr *)((u8 *)ctx->attr +
 					le16_to_cpu(ctx->attr->data.resident.value_offset));
 
+			if (vol->journal)
+				continue;
 			if (MREF_LE(fn->parent_directory) == ni->mft_no)
 				continue;
 
@@ -391,7 +536,8 @@ int ntfs_file_fsync(struct file *filp, loff_t start, loff_t end,
 	list_for_each_entry_safe(attr, next, &attrs, list) {
 		struct inode *attr_vi = attr->inode;
 
-		err = filemap_write_and_wait(attr_vi->i_mapping);
+		err = ntfs_write_and_wait_reclaim(NULL, attr_vi->i_mapping, 0,
+				LLONG_MAX);
 		if (err && !ret)
 			ret = err;
 		if (ntfs_inode_is_named_stream(NTFS_I(attr_vi))) {
@@ -404,10 +550,27 @@ int ntfs_file_fsync(struct file *filp, loff_t start, loff_t end,
 		kfree(attr);
 	}
 
-	/* Attribute writeback may have updated the base mapping pairs. */
-	err = write_inode_now(vi, 1);
+	if (vol->journal) {
+		/*
+		 * fdatasync needs no timestamps.  If every committed change to
+		 * the MFT records is already durable, only the data I/O
+		 * completed above still needs a device cache flush.
+		 */
+		if (datasync && non_resident && !ret &&
+		    ntfs_inode_file_attributes_synced(vi)) {
+			if (ntfs_log_inode_metadata_durable(vi))
+				return ntfs_log_datasync_flush(vol);
+			goto out;
+		}
+		/* Log inode changes after attribute writeback and defer home I/O. */
+		err = ntfs_fsync_write_inode(vi);
+	} else {
+		err = write_inode_now(vi, 1);
+	}
 	if (err && !ret)
 		ret = err;
+	if (vol->journal)
+		goto out;
 
 	write_inode_now(vol->mftbmp_ino, 1);
 	down_write(&vol->lcnbmp_lock);
@@ -423,14 +586,15 @@ int ntfs_file_fsync(struct file *filp, loff_t start, loff_t end,
 	err = sync_blockdev(vi->i_sb->s_bdev);
 	if (unlikely(err && !ret))
 		ret = err;
-	if (!ret)
-		ret = blkdev_issue_flush(vi->i_sb->s_bdev);
+out:
 	if (likely(!ret))
 		ntfs_debug("Done.");
 	else
 		ntfs_warning(vi->i_sb,
 				"Failed to f%ssync inode 0x%llx.  Error %u.",
 				datasync ? "data" : "", ni->mft_no, -ret);
+	if (!ret)
+		ret = ntfs_log_fsync(vol);
 	return ret;
 }
 
@@ -1084,6 +1248,11 @@ static void ntfs_write_rollback(struct kiocb *iocb, ssize_t written,
 	filemap_invalidate_unlock(vi->i_mapping);
 }
 
+struct ntfs_ordered_append_undo {
+	struct inode *vi;
+	loff_t old_size;
+};
+
 ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 {
 	struct file *file = iocb->ki_filp;
@@ -1287,7 +1456,6 @@ int ntfs_file_mmap_prepare(struct vm_area_desc *desc)
 				return err;
 		}
 	}
-
 
 	file_accessed(file);
 	desc->vm_ops = &ntfs_file_vm_ops;
