@@ -1046,6 +1046,142 @@ static void ntfs_cleanup_deleted_inode(struct ntfs_inode *ni)
 	}
 }
 
+struct ntfs_deleted_attribute {
+	struct ntfs_deleted_attribute *next;
+	__le32 type;
+	u8 name_len;
+	__le16 name[];
+};
+
+int ntfs_reclaim_deleted_attributes(struct ntfs_inode *ni, bool recovery)
+{
+	struct ntfs_deleted_attribute *attributes = NULL;
+	struct ntfs_deleted_attribute **attributes_tail = &attributes;
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_deleted_attribute *entry;
+	struct ntfs_deleted_attribute *next;
+	struct inode *attr_vi;
+	struct ntfs_attr na;
+	struct attr_record *attr;
+	__le16 *name;
+	size_t name_bytes;
+	u32 attr_len;
+	u16 name_off;
+	int err;
+	int first_err = 0;
+	bool enumeration_error = false;
+
+	if (!ni->vol->journal || !NInoBeingDeleted(ni))
+		return 0;
+	mutex_lock(&ni->mrec_lock);
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		ctx = NULL;
+		goto out_unlock;
+	}
+	while (!(err = ntfs_attrs_walk(ctx))) {
+		attr = ctx->attr;
+		if (!attr->non_resident ||
+		    !ntfs_deleted_attribute_reclaimable(attr->type,
+			    attr->name_length, recovery) ||
+		    le64_to_cpu(attr->data.non_resident.lowest_vcn))
+			continue;
+		attr_len = le32_to_cpu(attr->length);
+		name_off = le16_to_cpu(attr->name_offset);
+		name_bytes = attr->name_length * sizeof(__le16);
+		if (name_off > attr_len || name_bytes > attr_len - name_off) {
+			err = -EIO;
+			break;
+		}
+		entry = kmalloc(struct_size(entry, name, attr->name_length),
+				GFP_NOFS);
+		if (!entry) {
+			err = -ENOMEM;
+			break;
+		}
+		entry->next = NULL;
+		entry->type = attr->type;
+		entry->name_len = attr->name_length;
+		memcpy(entry->name, (u8 *)attr + name_off, name_bytes);
+		*attributes_tail = entry;
+		attributes_tail = &entry->next;
+	}
+	ntfs_attr_put_search_ctx(ctx);
+out_unlock:
+	mutex_unlock(&ni->mrec_lock);
+	if (err != -ENOENT) {
+		first_err = err;
+		enumeration_error = true;
+	}
+
+	for (entry = attributes; entry; entry = next) {
+		next = entry->next;
+		name = entry->name_len ? entry->name : AT_UNNAMED;
+		na = (struct ntfs_attr) {
+			.mft_no = ni->mft_no,
+			.name = name,
+			.name_len = entry->name_len,
+			.type = entry->type,
+		};
+		attr_vi = ilookup5(ni->vol->sb, ni->mft_no, ntfs_test_inode,
+				&na);
+		if (!attr_vi) {
+			if (entry->type == AT_INDEX_ALLOCATION) {
+				mutex_lock(&ni->mrec_lock);
+				attr_vi = ntfs_index_iget(VFS_I(ni), name,
+						entry->name_len);
+				mutex_unlock(&ni->mrec_lock);
+			} else {
+				attr_vi = ntfs_attr_iget(VFS_I(ni), entry->type,
+						name, entry->name_len);
+			}
+		}
+		if (IS_ERR(attr_vi)) {
+			err = PTR_ERR(attr_vi);
+			if (err != -ENOENT && !first_err)
+				first_err = err;
+		} else {
+			struct ntfs_inode *attr_ni = NTFS_I(attr_vi);
+			bool stream_open = ntfs_inode_is_named_stream(attr_ni) &&
+					atomic_read(&attr_ni->stream_open_count) > 0;
+
+			if (recovery &&
+			    (stream_open || atomic_read(&attr_vi->i_count) != 1)) {
+				if (!first_err)
+					first_err = -EBUSY;
+			} else {
+				if (ntfs_inode_is_named_stream(attr_ni)) {
+					if (stream_open)
+						NInoSetStreamUnlinked(attr_ni);
+					remove_inode_hash(attr_vi);
+				}
+				clear_nlink(attr_vi);
+				if (!stream_open &&
+				    atomic_read(&attr_vi->i_count) == 1) {
+					err = ntfs_reclaim_deleted_attribute(
+							attr_vi);
+					if (err && !first_err)
+						first_err = err;
+				}
+			}
+			iput(attr_vi);
+		}
+		kfree(entry);
+	}
+	if (first_err) {
+		if (enumeration_error)
+			ntfs_warning(ni->vol->sb,
+				"Failed to enumerate deleted attributes (error %d).",
+				first_err);
+		else
+			ntfs_warning(ni->vol->sb,
+				"Failed to reclaim deleted attributes (error %d).",
+				first_err);
+	}
+	return first_err;
+}
+
 /*
  * ntfs_delete - delete file or directory from ntfs volume
  * @ni:         ntfs inode for object to delte
