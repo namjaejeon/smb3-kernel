@@ -14,6 +14,7 @@
 #include <linux/sched/mm.h>
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
+#include <linux/ktime.h>
 
 #include "sysctl.h"
 #include "journal.h"
@@ -2267,6 +2268,49 @@ static void ntfs_shutdown(struct super_block *sb)
 
 }
 
+/*
+ * Journal FILE_NAME updates that inode writeback has not consumed yet.
+ *
+ * A checkpoint retries writeback only a bounded number of times, so an inode
+ * may remain dirty after sync.  Once umount clears SB_ACTIVE, writing that
+ * inode cannot look up its parent directory anymore and would drop the
+ * pending update, leaving stale sizes in the parent index.
+ */
+static bool ntfs_sync_pending_filenames(struct super_block *sb, int *err)
+{
+	struct inode *vi, *toput = NULL;
+	bool found = false;
+	int ret;
+
+	spin_lock(&sb->s_inode_list_lock);
+	list_for_each_entry(vi, &sb->s_inodes, i_sb_list) {
+		struct ntfs_inode *ni = NTFS_I(vi);
+
+		spin_lock(&vi->i_lock);
+		if ((inode_state_read(vi) & (I_FREEING | I_WILL_FREE | I_NEW)) ||
+		    !vi->i_nlink || NInoAttr(ni) || !NInoFileNameDirty(ni)) {
+			spin_unlock(&vi->i_lock);
+			continue;
+		}
+		__iget(vi);
+		spin_unlock(&vi->i_lock);
+		spin_unlock(&sb->s_inode_list_lock);
+
+		found = true;
+		ret = __ntfs_write_inode(vi, 1);
+		if (ret && ret != -EAGAIN && ret != -ENOMEM && !*err)
+			*err = ret;
+		iput(toput);
+		toput = vi;
+
+		cond_resched();
+		spin_lock(&sb->s_inode_list_lock);
+	}
+	spin_unlock(&sb->s_inode_list_lock);
+	iput(toput);
+	return found;
+}
+
 static int ntfs_sync_fs(struct super_block *sb, int wait)
 {
 	struct ntfs_volume *vol = NTFS_SB(sb);
@@ -2294,14 +2338,29 @@ static int ntfs_sync_fs(struct super_block *sb, int wait)
 		ntfs_warning(sb, "Failed to sync dirty bit in volume information flags.  Run chkdsk.");
 		err = -EIO;
 	}
-	sync_inodes_sb(sb);
-	ret = sync_blockdev(sb->s_bdev);
-	if (ret && !err)
-		err = ret;
-
-	ret = blkdev_issue_flush(sb->s_bdev);
-	if (ret && !err)
-		err = ret;
+	if (vol->journal) {
+		ntfs_sync_pending_filenames(sb, &err);
+		ret = ntfs_log_checkpoint(vol, false);
+		/* Checkpoint writeback can defer a FILE_NAME update again. */
+		if (ntfs_sync_pending_filenames(sb, &err) &&
+		    (!ret || ret == -EAGAIN || ret == -ENOSPC))
+			ret = ntfs_log_checkpoint(vol, false);
+		/* Deferred writeback and insufficient checkpoint space are retryable. */
+		if (!err && (ret == -EAGAIN || ret == -ENOSPC))
+			return ret;
+		if (ret && !err)
+			err = ret;
+	} else {
+		sync_inodes_sb(sb);
+		ret = sync_blockdev(sb->s_bdev);
+		if (ret && !err)
+			err = ret;
+		ret = blkdev_issue_flush(sb->s_bdev);
+		if (ret && !err)
+			err = ret;
+	}
+	if (err)
+		NVolSetErrors(vol);
 	return err;
 }
 
@@ -2324,7 +2383,7 @@ static int ntfs_sync_fs(struct super_block *sb, int wait)
  * in use. This means we return an underestimate on errors which is better than
  * an overestimate.
  */
-s64 get_nr_free_clusters(struct ntfs_volume *vol)
+static s64 __get_nr_free_clusters(struct ntfs_volume *vol, bool strict)
 {
 	s64 nr_free = vol->nr_clusters;
 	u32 nr_used;
@@ -2359,7 +2418,7 @@ s64 get_nr_free_clusters(struct ntfs_volume *vol)
 		 * unmounting.  Count the unscanned pages as used, but let the
 		 * allocator still search them.
 		 */
-		if (NVolShutdown(vol) || NVolUnmounting(vol)) {
+		if (!strict && (NVolShutdown(vol) || NVolUnmounting(vol))) {
 			ntfs_debug("Aborting $Bitmap scan at index 0x%lx.", index);
 			for (; index < max_index; index++) {
 				nr_free -= PAGE_SIZE * 8;
@@ -2377,6 +2436,8 @@ s64 get_nr_free_clusters(struct ntfs_volume *vol)
 
 		/* Ignore pages which errored synchronously. */
 		if (IS_ERR(folio)) {
+			if (strict)
+				return PTR_ERR(folio);
 			ntfs_debug("Skipping page (index 0x%lx).", index);
 			nr_free -= PAGE_SIZE * 8;
 			vol->lcn_empty_bits_per_page[index] = 0;
@@ -2416,6 +2477,11 @@ s64 get_nr_free_clusters(struct ntfs_volume *vol)
 	wake_up_all(&vol->free_waitq);
 	ntfs_debug("Exiting.");
 	return nr_free;
+}
+
+s64 get_nr_free_clusters(struct ntfs_volume *vol)
+{
+	return __get_nr_free_clusters(vol, false);
 }
 
 /*
@@ -2561,12 +2627,26 @@ static unsigned long __get_nr_free_mft_records(struct ntfs_volume *vol,
 static int ntfs_statfs(struct dentry *dentry, struct kstatfs *sfs)
 {
 	struct super_block *sb = dentry->d_sb;
-	s64 size;
+	s64 size, free_clusters, free_mft_records;
 	struct ntfs_volume *vol = NTFS_SB(sb);
 	struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
 	unsigned long flags;
+	int err;
 
 	ntfs_debug("Entering.");
+	/* wait event */
+	if (!NVolFreeClusterKnown(vol))
+		wait_event(vol->free_waitq, NVolFreeClusterKnown(vol));
+
+	if (READ_ONCE(vol->journal)) {
+		err = ntfs_log_get_free_counts(vol, &free_clusters,
+				&free_mft_records);
+		if (err)
+			return err;
+	} else {
+		free_clusters = atomic64_read(&vol->free_clusters);
+		free_mft_records = atomic64_read(&vol->free_mft_records);
+	}
 	/* Type of filesystem. */
 	sfs->f_type   = NTFS_SB_MAGIC;
 	/* Optimal transfer block size. */
@@ -2581,18 +2661,13 @@ static int ntfs_statfs(struct dentry *dentry, struct kstatfs *sfs)
 	 */
 	sfs->f_blocks = vol->nr_clusters;
 
-	/* wait event */
-	if (!NVolFreeClusterKnown(vol))
-		wait_event(vol->free_waitq, NVolFreeClusterKnown(vol));
-
 	/* Free data blocks in filesystem in units of f_bsize. */
-	size = atomic64_read(&vol->free_clusters) -
-		atomic64_read(&vol->dirty_clusters);
+	size = free_clusters - atomic64_read(&vol->dirty_clusters);
 	if (size < 0LL)
 		size = 0LL;
 
-	/* Free blocks avail to non-superuser, same as above on NTFS. */
-	sfs->f_bavail = sfs->f_bfree = size;
+	sfs->f_bfree = size;
+	sfs->f_bavail = size;
 
 	/* Number of inodes in filesystem (at this point in time). */
 	read_lock_irqsave(&mft_ni->size_lock, flags);
@@ -2600,7 +2675,7 @@ static int ntfs_statfs(struct dentry *dentry, struct kstatfs *sfs)
 	read_unlock_irqrestore(&mft_ni->size_lock, flags);
 
 	/* Free inodes in fs (based on current total count). */
-	size = atomic64_read(&vol->free_mft_records);
+	size = free_mft_records;
 	if (unlikely(size < 0 || size > (s64)sfs->f_files))
 		ntfs_warning(vol->sb, "Invalid free MFT record count %lld.", size);
 	if (size < 0)
