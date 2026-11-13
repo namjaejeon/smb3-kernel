@@ -30,6 +30,8 @@ bool ntfs_check_logfile(struct inode *log_vi,
 		struct restart_page_header **rp, u64 *restart_pos);
 bool ntfs_empty_logfile(struct inode *log_vi);
 bool ntfs_is_logfile_clean(const struct restart_page_header *rp);
+int ntfs_replay_logfile(struct ntfs_volume *vol,
+		const struct restart_page_header *rp);
 int ntfs_log_start(struct ntfs_volume *vol,
 		const struct restart_page_header *rp);
 int ntfs_log_stop(struct ntfs_volume *vol, bool clean);

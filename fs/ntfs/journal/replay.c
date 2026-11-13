@@ -68,7 +68,7 @@ static bool ntfs_checkpoint_dump_ref_valid(__le64 lsn, __le32 len)
 	return !!le64_to_cpu(lsn) == !!le32_to_cpu(len);
 }
 
-static __maybe_unused bool ntfs_redo_undo_next_valid(const struct ntfs_logfile_layout *layout,
+static bool ntfs_redo_undo_next_valid(const struct ntfs_logfile_layout *layout,
 		u64 current_lsn, u64 next_lsn)
 {
 	return next_lsn && next_lsn < current_lsn &&
@@ -509,7 +509,7 @@ static void ntfs_redo_clear_dirty_pages(struct ntfs_redo_env *env)
 }
 
 /* Drop all reconstructed transaction-table entries at the end of a replay pass. */
-static __maybe_unused void ntfs_redo_clear_transactions(struct ntfs_redo_env *env)
+static void ntfs_redo_clear_transactions(struct ntfs_redo_env *env)
 {
 	struct ntfs_redo_transaction *entry;
 	struct ntfs_redo_transaction *next;
@@ -980,7 +980,7 @@ static int ntfs_redo_apply_dirty_page_dump(struct ntfs_redo_env *env,
 	return 0;
 }
 
-static __maybe_unused int ntfs_redo_load_dirty_page_table(struct ntfs_volume *vol,
+static int ntfs_redo_load_dirty_page_table(struct ntfs_volume *vol,
 		struct ntfs_redo_env *env)
 {
 	struct ntfs_lfs_record_hdr hdr;
@@ -1196,7 +1196,7 @@ static int ntfs_redo_apply_hotfix(struct ntfs_redo_env *env,
 }
 
 /* Write back the MFT records staged by ntfs_redo_commit_mft_record(). */
-static __maybe_unused int ntfs_redo_flush_mft(struct ntfs_volume *vol)
+static int ntfs_redo_flush_mft(struct ntfs_volume *vol)
 {
 	int err;
 
@@ -1208,7 +1208,7 @@ static __maybe_unused int ntfs_redo_flush_mft(struct ntfs_volume *vol)
 	return err;
 }
 
-static __maybe_unused int ntfs_redo_load_restart(struct ntfs_volume *vol,
+static int ntfs_redo_load_restart(struct ntfs_volume *vol,
 		const struct restart_page_header *rp,
 		struct ntfs_redo_env *env)
 {
@@ -1352,7 +1352,7 @@ out:
 }
 
 /* Load the checkpoint transaction table so redo can find undo chains later. */
-static __maybe_unused int ntfs_redo_load_transaction_table(struct ntfs_volume *vol,
+static int ntfs_redo_load_transaction_table(struct ntfs_volume *vol,
 		struct ntfs_redo_env *env)
 {
 	struct ntfs_lfs_record_hdr hdr;
@@ -1423,7 +1423,7 @@ out:
 }
 
 /* Rebuild the checkpoint OPEN_ATTR table and the separate attribute-name dump. */
-static __maybe_unused int ntfs_redo_bootstrap_open_attrs(struct ntfs_volume *vol,
+static int ntfs_redo_bootstrap_open_attrs(struct ntfs_volume *vol,
 		struct ntfs_redo_env *env)
 {
 	struct ntfs_lfs_record_hdr hdr;
@@ -1501,7 +1501,7 @@ out:
 }
 
 /* Walk log records in LSN order and hand each decoded record to the selected pass. */
-static __maybe_unused int ntfs_redo_walk_log(struct ntfs_volume *vol,
+static int ntfs_redo_walk_log(struct ntfs_volume *vol,
 		struct ntfs_redo_env *env, u64 start_lsn,
 		ntfs_redo_walk_fn fn)
 {
@@ -1591,7 +1591,7 @@ out:
 }
 
 /* Prepass rebuilds replay state and collects possible stale filename copies. */
-static __maybe_unused int ntfs_redo_prepass_record(struct ntfs_volume *vol,
+static int ntfs_redo_prepass_record(struct ntfs_volume *vol,
 		struct ntfs_redo_env *env,
 		const struct ntfs_lfs_record_hdr *hdr,
 		const struct ntfs_log_rec_hdr *lrh,
@@ -1656,7 +1656,7 @@ static __maybe_unused int ntfs_redo_prepass_record(struct ntfs_volume *vol,
 	return 0;
 }
 
-static __maybe_unused int ntfs_redo_validate_record(struct ntfs_volume *vol,
+static int ntfs_redo_validate_record(struct ntfs_volume *vol,
 		struct ntfs_redo_env *env,
 		const struct ntfs_lfs_record_hdr *hdr,
 		const struct ntfs_log_rec_hdr *lrh,
@@ -1693,6 +1693,386 @@ static __maybe_unused int ntfs_redo_validate_record(struct ntfs_volume *vol,
 	}
 
 	return 0;
+}
+
+/* Apply one record from an active transaction's undo-next chain. */
+static int ntfs_redo_walk_undo_chain(struct ntfs_volume *vol,
+		struct ntfs_redo_env *env,
+		struct ntfs_redo_transaction *tr)
+{
+	struct ntfs_lfs_record_hdr hdr;
+	struct ntfs_log_rec_hdr *lrh;
+	void *payload = NULL;
+	u32 payload_len = 0;
+	u64 lsn;
+	u64 next_lsn;
+	int err;
+
+	if (!tr || tr->state != TransactionActive || !tr->undo_next_lsn)
+		return 0;
+
+	ntfs_debug("ntfs: %s: transaction slot=0x%x undo_start_lsn=%llu oldest_lsn=%llu current_lsn=%llu\n",
+	       __func__, tr->slot, (unsigned long long)tr->undo_next_lsn,
+	       (unsigned long long)env->layout.oldest_lsn,
+	       (unsigned long long)env->layout.current_lsn);
+	lsn = tr->undo_next_lsn;
+	err = ntfs_log_read_client_record(vol->logfile_ino, &env->layout, lsn,
+			&hdr, &payload, &payload_len);
+	if (err) {
+		pr_err("ntfs: %s: read undo record failed slot=0x%x lsn=%llu err=%d\n",
+		       __func__, tr->slot, (unsigned long long)lsn, err);
+		goto out;
+	}
+	ntfs_log_debug_lfs_record("undo-walk lfs", &hdr, payload_len);
+
+	if (hdr.record_type != LFS_CLIENT_RECORD ||
+	    le32_to_cpu(hdr.transact_id) != tr->slot ||
+	    payload_len < sizeof(*lrh)) {
+		err = -EINVAL;
+		ntfs_log_dump_lfs_record("undo-walk invalid lfs record", &hdr,
+				payload_len);
+		pr_err("ntfs: %s: expected transaction slot=0x%x payload_len=%u min_payload=%zu\n",
+		       __func__, tr->slot, payload_len, sizeof(*lrh));
+		goto out;
+	}
+
+	lrh = payload;
+	if (!ntfs_log_validate_record(lrh, payload_len,
+			le32_to_cpu(hdr.transact_id), hdr.flags)) {
+		err = -EINVAL;
+		ntfs_log_dump_lfs_record("undo-walk invalid log record lfs", &hdr,
+				payload_len);
+		ntfs_log_dump_redo_record("undo-walk invalid log record", &hdr,
+				lrh, payload_len);
+		goto out;
+	}
+	ntfs_log_debug_redo_record("undo-walk record", &hdr, lrh, payload_len);
+
+	next_lsn = le64_to_cpu(hdr.client_undo_next_lsn);
+	/* Undo chains must move strictly backwards inside the replay window. */
+	if (next_lsn &&
+	    !ntfs_redo_undo_next_valid(&env->layout, lsn, next_lsn)) {
+		err = -EINVAL;
+		pr_err("ntfs: %s: invalid undo next_lsn slot=0x%x lsn=%llu next_lsn=%llu current_lsn=%llu\n",
+		       __func__, tr->slot, (unsigned long long)lsn,
+		       (unsigned long long)next_lsn,
+		       (unsigned long long)env->layout.current_lsn);
+		goto out;
+	}
+
+	err = ntfs_undo_apply_record(vol, env, &hdr, lrh, payload_len);
+	if (err) {
+		pr_err("ntfs: %s: undo apply failed slot=0x%x lsn=%llu err=%d\n",
+		       __func__, tr->slot, (unsigned long long)lsn, err);
+		goto out;
+	}
+
+	tr->undo_next_lsn = next_lsn;
+	err = 0;
+out:
+	kfree(payload);
+	ntfs_debug("ntfs: %s: done slot=0x%x last_lsn=%llu err=%d\n",
+	       __func__, tr ? tr->slot : 0, (unsigned long long)lsn, err);
+	return err;
+}
+
+/*
+ * Interleaved transactions can change the layout of the same record.  Undo
+ * their individual chains together, newest LSN first, using a max-heap.
+ */
+static int ntfs_redo_walk_undo_chains(struct ntfs_volume *vol,
+		struct ntfs_redo_env *env)
+{
+	struct ntfs_redo_transaction **heap;
+	struct ntfs_redo_transaction *tr, *tmp;
+	size_t count = 0, pos, parent, child;
+	u64 max_steps, steps = 0;
+	int err = 0;
+
+	list_for_each_entry(tr, &env->transactions, list) {
+		if (tr->state == TransactionActive && tr->undo_next_lsn)
+			count++;
+	}
+	if (!count)
+		return 0;
+	if (env->layout.log_size <= env->layout.first_page)
+		return -EINVAL;
+	max_steps = (env->layout.log_size - env->layout.first_page) >> 3;
+	heap = kcalloc(count, sizeof(*heap), GFP_NOFS);
+	if (!heap)
+		return -ENOMEM;
+
+	count = 0;
+	list_for_each_entry(tr, &env->transactions, list) {
+		if (tr->state != TransactionActive || !tr->undo_next_lsn)
+			continue;
+		pos = count++;
+		while (pos) {
+			parent = (pos - 1) / 2;
+			if (heap[parent]->undo_next_lsn >= tr->undo_next_lsn)
+				break;
+			heap[pos] = heap[parent];
+			pos = parent;
+		}
+		heap[pos] = tr;
+	}
+	while (count) {
+		if (++steps > max_steps) {
+			err = -ELOOP;
+			break;
+		}
+		tr = heap[0];
+		err = ntfs_redo_walk_undo_chain(vol, env, tr);
+		if (err)
+			break;
+		if (!tr->undo_next_lsn)
+			heap[0] = heap[--count];
+		pos = 0;
+		while (pos < count / 2) {
+			child = pos * 2 + 1;
+			if (child + 1 < count &&
+			    heap[child + 1]->undo_next_lsn >
+					heap[child]->undo_next_lsn)
+				child++;
+			if (heap[pos]->undo_next_lsn >=
+			    heap[child]->undo_next_lsn)
+				break;
+			tmp = heap[pos];
+			heap[pos] = heap[child];
+			heap[child] = tmp;
+			pos = child;
+		}
+	}
+	kfree(heap);
+	return err;
+}
+
+/*
+ * Pick the LSN at which the prepass should start rebuilding dirty pages and
+ * transactions.  The checkpoint's check_point_start normally points there, but
+ * a checkpoint written while nothing was dirty (as a real Windows volume
+ * routinely produces) leaves it zero.  In that case fall back to the LSN of the
+ * checkpoint record itself: every durable record this client still cares about
+ * was logged at or after it, so a scan from there sees the whole tail.
+ */
+static inline u64 ntfs_redo_prepass_start(const struct ntfs_redo_env *env)
+{
+	u64 lsn = le64_to_cpu(env->restart.check_point_start);
+
+	return lsn ? lsn : env->checkpoint_record_lsn;
+}
+
+/*
+ * Run the redo pass: reconstruct checkpoint tables, bootstrap stream metadata,
+ * pre-scan OpenNonresidentAttribute, then apply records from the earliest
+ * dirty-page or transaction LSN forward.
+ */
+static int ntfs_log_replay_run_redo(struct ntfs_volume *vol,
+		const struct restart_page_header *rp,
+		const struct ntfs_log_replay_ctx *ctx,
+		struct rb_root *fn_sync)
+{
+	struct ntfs_redo_env env;
+	u64 redo_start_lsn = 0;
+	int err, ferr;
+
+	if (!vol || !rp || !ctx || !ctx->analysis_ready)
+		return -EINVAL;
+
+	ntfs_debug("ntfs: %s: begin current_lsn=%llu checkpoint_lsn=%llu oldest_lsn=%llu oldest_dirty_page_lsn=%llu transaction_entries=%u dirty_page_entries=%u\n",
+	       __func__, (unsigned long long)ctx->current_lsn,
+	       (unsigned long long)ctx->checkpoint_lsn,
+	       (unsigned long long)ctx->oldest_lsn,
+	       (unsigned long long)ctx->oldest_dirty_page_lsn,
+	       ctx->transaction_entries, ctx->dirty_page_entries);
+	memset(&env, 0, sizeof(env));
+	INIT_LIST_HEAD(&env.dirty_pages);
+	INIT_LIST_HEAD(&env.open_attrs);
+	INIT_LIST_HEAD(&env.transactions);
+	env.ctx = ctx;
+	env.fn_sync = fn_sync;
+
+	err = ntfs_redo_load_restart(vol, rp, &env);
+	if (err) {
+		goto out;
+	}
+
+	err = ntfs_redo_load_transaction_table(vol, &env);
+	if (err) {
+		goto out;
+	}
+
+	err = ntfs_redo_load_dirty_page_table(vol, &env);
+	if (err) {
+		goto out;
+	}
+
+	err = ntfs_redo_bootstrap_open_attrs(vol, &env);
+	if (err) {
+		goto out;
+	}
+
+	err = ntfs_redo_walk_log(vol, &env, ntfs_redo_prepass_start(&env),
+			ntfs_redo_prepass_record);
+	if (err) {
+		goto out;
+	}
+
+	/* Redo starts at the earliest metadata that could still be stale after a crash. */
+	redo_start_lsn = env.dirty_pages_loaded ?
+		env.oldest_dirty_page_lsn : ctx->oldest_dirty_page_lsn;
+	if (!redo_start_lsn ||
+	    (env.oldest_transaction_lsn && env.oldest_transaction_lsn < redo_start_lsn))
+		redo_start_lsn = env.oldest_transaction_lsn;
+	if (!redo_start_lsn)
+		redo_start_lsn = ntfs_redo_prepass_start(&env);
+	ntfs_debug("ntfs: %s: redo_start_lsn=%llu dirty_pages_loaded=%d env_oldest_dirty=%llu env_oldest_transaction=%llu checkpoint_start=%llu\n",
+	       __func__, (unsigned long long)redo_start_lsn,
+	       env.dirty_pages_loaded,
+	       (unsigned long long)env.oldest_dirty_page_lsn,
+	       (unsigned long long)env.oldest_transaction_lsn,
+	       (unsigned long long)le64_to_cpu(env.restart.check_point_start));
+
+	/* Validate the complete redo window before the first metadata write. */
+	err = ntfs_redo_walk_log(vol, &env, redo_start_lsn,
+			ntfs_redo_validate_record);
+	if (err) {
+		goto out;
+	}
+
+	/*
+	 * The apply pass mutates MFT records that may be momentarily
+	 * inconsistent (a half-built file with link_count 0 or no $DATA yet, a
+	 * record mid-deletion, ...).  Flag the volume so ntfs_iget() does not
+	 * cache such temporarily unavailable inodes or warn about them. They are
+	 * re-read cleanly once replay has finished rebuilding the records.
+	 */
+	NVolSetReplaying(vol);
+	err = ntfs_redo_walk_log(vol, &env, redo_start_lsn,
+			ntfs_redo_apply_record);
+	NVolClearReplaying(vol);
+	ferr = ntfs_redo_flush_mft(vol);
+	if (!err)
+		err = ferr;
+
+	/*
+	 * Redo applied its writes through the block-device page cache
+	 * (ntfs_bdev_write() -> sb->s_bdev->bd_mapping).  The filesystem's own
+	 * data path reads via iomap/submit_bio straight from the device and
+	 * bypasses that cache, so the replayed contents of freshly allocated
+	 * clusters are invisible to later reads until the block-device cache is
+	 * written back.  Flush it now so the on-disk state the driver reads
+	 * matches what replay just produced.
+	 */
+	if (!err) {
+		int serr = sync_blockdev(vol->sb->s_bdev);
+
+		if (serr) {
+			ntfs_error(vol->sb,
+				"Failed to flush device after log replay (%d).",
+				-serr);
+			err = serr;
+		}
+	}
+
+out:
+	ntfs_redo_clear_dirty_pages(&env);
+	ntfs_redo_clear_transactions(&env);
+	ntfs_redo_clear_open_attrs(&env);
+	ntfs_debug("ntfs: %s: done redo_start_lsn=%llu err=%d\n",
+	       __func__, (unsigned long long)redo_start_lsn, err);
+	return err;
+}
+
+/*
+ * Run the undo pass by rebuilding the same checkpoint state and then following
+ * the undo chain of every still-active transaction.
+ */
+static int ntfs_log_replay_run_undo(struct ntfs_volume *vol,
+		const struct restart_page_header *rp,
+		const struct ntfs_log_replay_ctx *ctx,
+		struct rb_root *fn_sync)
+{
+	struct ntfs_redo_env env;
+	int err, ferr;
+
+	if (!vol || !rp || !ctx || !ctx->analysis_ready)
+		return -EINVAL;
+
+	ntfs_debug("ntfs: %s: begin current_lsn=%llu checkpoint_lsn=%llu oldest_lsn=%llu transaction_entries=%u\n",
+	       __func__, (unsigned long long)ctx->current_lsn,
+	       (unsigned long long)ctx->checkpoint_lsn,
+	       (unsigned long long)ctx->oldest_lsn,
+	       ctx->transaction_entries);
+	memset(&env, 0, sizeof(env));
+	INIT_LIST_HEAD(&env.dirty_pages);
+	INIT_LIST_HEAD(&env.open_attrs);
+	INIT_LIST_HEAD(&env.transactions);
+	env.ctx = ctx;
+	env.fn_sync = fn_sync;
+
+	err = ntfs_redo_load_restart(vol, rp, &env);
+	if (err) {
+		goto out;
+	}
+
+	err = ntfs_redo_load_transaction_table(vol, &env);
+	if (err) {
+		goto out;
+	}
+
+	err = ntfs_redo_bootstrap_open_attrs(vol, &env);
+	if (err) {
+		goto out;
+	}
+
+	err = ntfs_redo_walk_log(vol, &env, ntfs_redo_prepass_start(&env),
+			ntfs_redo_prepass_record);
+	if (err) {
+		goto out;
+	}
+
+	/* Prepass may discover new active transactions or close checkpoint ones. */
+	if (!env.undo_needed) {
+		err = 0;
+		goto out;
+	}
+
+	/*
+	 * Rolling an incomplete transaction back rewrites MFT records that may
+	 * be momentarily inconsistent (an MFT record whose allocating
+	 * InitializeFileRecordSegment landed in a torn log tail is still all
+	 * zeroes when its DeallocateFileRecordSegment undo runs, a half-built
+	 * file, a record mid-deletion, ...).  Flag the volume for the same
+	 * reason the redo apply pass does, so ntfs_iget() does not cache such
+	 * temporarily unavailable inodes and the driver does not emit
+	 * "Marking corrupt inode as bad.  Run chkdsk." for what is a benign
+	 * rollback.
+	 */
+	NVolSetReplaying(vol);
+	err = ntfs_redo_walk_undo_chains(vol, &env);
+	NVolClearReplaying(vol);
+	ferr = ntfs_redo_flush_mft(vol);
+	if (!err)
+		err = ferr;
+	/*
+	 * Undo also writes index blocks through the block-device cache.  Flush
+	 * those writes before filename recovery reads and updates the same
+	 * blocks through the filesystem mapping, or later device writeback can
+	 * overwrite the refreshed entries.
+	 */
+	if (!err) {
+		err = sync_blockdev(vol->sb->s_bdev);
+		if (err)
+			ntfs_error(vol->sb, "Log undo flush failed (%d).", -err);
+	}
+out:
+	ntfs_redo_clear_dirty_pages(&env);
+	ntfs_redo_clear_transactions(&env);
+	ntfs_redo_clear_open_attrs(&env);
+	ntfs_debug("ntfs: %s: done undo_needed=%d err=%d\n",
+	       __func__, env.undo_needed, err);
+	return err;
 }
 
 /*
@@ -1951,6 +2331,7 @@ static int ntfs_log_replay_run_analysis(struct ntfs_volume *vol,
 	if (!lsn)
 		return 0;
 
+
 	err = ntfs_log_load_tail_copies(vol->logfile_ino, &layout);
 	if (err)
 		return err;
@@ -2074,7 +2455,7 @@ out_payload:
  * Analysis reconstructs the checkpoint-derived tables that tell redo where to
  * start and whether undo work exists at all.
  */
-static __maybe_unused int ntfs_log_replay_analyze(struct ntfs_volume *vol,
+static int ntfs_log_replay_analyze(struct ntfs_volume *vol,
 		const struct restart_page_header *rp,
 		struct ntfs_log_replay_state *st)
 {
@@ -2105,6 +2486,185 @@ static __maybe_unused int ntfs_log_replay_analyze(struct ntfs_volume *vol,
 	return 0;
 }
 
+/* Replay committed operations forward once analysis has identified the range. */
+static int ntfs_log_replay_redo(struct ntfs_volume *vol,
+		const struct restart_page_header *rp,
+		struct ntfs_log_replay_state *st,
+		struct rb_root *fn_sync)
+{
+	if (!vol || !rp || !st || !st->ctx)
+		return -EINVAL;
+
+	return ntfs_log_replay_run_redo(vol, rp, st->ctx, fn_sync);
+}
+
+/* Roll back incomplete transactions after redo has restored committed state. */
+static int ntfs_log_replay_undo(struct ntfs_volume *vol,
+		const struct restart_page_header *rp,
+		struct ntfs_log_replay_state *st,
+		struct rb_root *fn_sync)
+{
+	int err;
+
+	if (!vol || !rp || !st || !st->ctx)
+		return -EINVAL;
+
+	err = ntfs_log_replay_run_undo(vol, rp, st->ctx, fn_sync);
+	if (err)
+		return err;
+
+	st->undo_done = true;
+	return 0;
+}
+
+/* Drop historical MFT growth retained to keep redo/undo records accessible. */
+static int ntfs_log_replay_finalize_mft(struct ntfs_volume *vol)
+{
+	struct ntfs_inode *ni = NTFS_I(vol->mft_ino);
+	struct ntfs_attr_search_ctx *ctx;
+	struct ntfs_redo_attr_state state;
+	struct mft_record *mrec;
+	const struct attr_record *attr;
+	unsigned long flags;
+	s64 end_vcn;
+	int err;
+
+	mrec = map_mft_record(ni);
+	if (IS_ERR(mrec))
+		return PTR_ERR(mrec);
+	ctx = ntfs_attr_get_search_ctx(ni, mrec);
+	if (IS_ERR(ctx)) {
+		err = PTR_ERR(ctx);
+		goto out_unmap;
+	}
+	err = ntfs_attr_lookup(AT_DATA, NULL, 0, CASE_SENSITIVE, 0,
+			NULL, 0, ctx);
+	if (err)
+		goto out_ctx;
+	attr = ctx->attr;
+	if (!attr->non_resident || attr->data.non_resident.lowest_vcn) {
+		err = -EINVAL;
+		goto out_ctx;
+	}
+	state.allocated_size = le64_to_cpu(attr->data.non_resident.allocated_size);
+	state.data_size = le64_to_cpu(attr->data.non_resident.data_size);
+	state.initialized_size = le64_to_cpu(attr->data.non_resident.initialized_size);
+	if (state.allocated_size <= 0 || state.initialized_size < 0 ||
+	    state.initialized_size > state.data_size ||
+	    state.data_size > state.allocated_size ||
+	    !IS_ALIGNED(state.allocated_size, vol->cluster_size)) {
+		err = -EINVAL;
+		goto out_ctx;
+	}
+	end_vcn = state.allocated_size >> vol->cluster_size_bits;
+	down_write(&ni->runlist.lock);
+	if (!ni->runlist.rl || !ni->runlist.count ||
+	    ni->runlist.rl[ni->runlist.count - 1].vcn < end_vcn)
+		err = -EINVAL;
+	else
+		err = ntfs_rl_truncate_nolock(vol, &ni->runlist, end_vcn);
+	ni->runlist.rl_hint = -1;
+	up_write(&ni->runlist.lock);
+	if (err)
+		goto out_ctx;
+
+	write_lock_irqsave(&ni->size_lock, flags);
+	ni->allocated_size = state.allocated_size;
+	ni->data_size = state.data_size;
+	ni->initialized_size = state.initialized_size;
+	ni->zeroed_size = state.initialized_size;
+	write_unlock_irqrestore(&ni->size_lock, flags);
+	i_size_write(vol->mft_ino, state.data_size);
+	vol->mft_ino->i_blocks = state.allocated_size >> 9;
+out_ctx:
+	ntfs_attr_put_search_ctx(ctx);
+out_unmap:
+	unmap_mft_record(ni);
+	return err;
+}
+
+/* Verify that recovery reached a complete, writable on-disk state. */
+static int ntfs_log_replay_finalize(struct ntfs_volume *vol,
+		struct ntfs_log_replay_state *st)
+{
+	if (!vol || !st || !st->ctx)
+		return -EINVAL;
+	if (!st->analysis_done || !st->redo_done || !st->undo_done)
+		return -EINVAL;
+
+	return ntfs_log_replay_finalize_mft(vol);
+}
+
+/*
+ * Execute the classic NTFS recovery sequence: analyze the checkpoint state,
+ * roll committed metadata forward, and then back incomplete work out.
+ */
+static int ntfs_log_replay_execute(struct ntfs_volume *vol,
+		const struct restart_page_header *rp,
+		const struct ntfs_log_replay_ctx *ctx)
+{
+	struct ntfs_log_replay_state st;
+	struct rb_root fn_sync = RB_ROOT;
+	int err;
+
+	if (!vol || !rp || !ctx || !ctx->valid)
+		return -EINVAL;
+
+	if (!ctx->needs_replay) {
+		return 0;
+	}
+
+	memset(&st, 0, sizeof(st));
+	st.ctx = ctx;
+
+	/* Discover the replay window before touching any on-disk metadata. */
+	err = ntfs_log_replay_analyze(vol, rp, &st);
+	if (err) {
+		ntfs_error(vol->sb,
+			"LogFile replay failed in analysis stage (lsn=%llu, error %d).",
+			(unsigned long long)ctx->current_lsn, err);
+		return err;
+	}
+
+	/* Inspect recovery state only if mount has not enabled write access. */
+	if (sb_rdonly(vol->sb))
+		return 0;
+
+	/* Redo reconstructs the committed metadata state expected after recovery. */
+	err = ntfs_log_replay_redo(vol, rp, &st, &fn_sync);
+	if (err) {
+		ntfs_error(vol->sb,
+			"LogFile replay failed in redo stage (lsn=%llu, flags=0x%x).",
+			(unsigned long long)ctx->current_lsn,
+			(unsigned int)ctx->restart_flags);
+		goto out;
+	}
+	st.redo_done = true;
+
+	/* Undo only visits transactions that analysis/prepass marked as active. */
+	err = ntfs_log_replay_undo(vol, rp, &st, &fn_sync);
+	if (err) {
+		ntfs_error(vol->sb,
+			"LogFile replay failed in undo stage (lsn=%llu, flags=0x%x).",
+			(unsigned long long)ctx->current_lsn,
+			(unsigned int)ctx->restart_flags);
+		goto out;
+	}
+
+	err = ntfs_log_replay_finalize(vol, &st);
+	if (err)
+		goto out;
+
+	/*
+	 * Only now are the attribute sizes final, so refresh the $FILE_NAME
+	 * copies of every record redo or undo resized.
+	 */
+	ntfs_redo_sync_file_names(vol, &fn_sync);
+out:
+	ntfs_redo_free_fn_sync(&fn_sync);
+	return err;
+}
+
 bool ntfs_is_logfile_clean(const struct restart_page_header *rp)
 {
 	struct ntfs_log_replay_ctx ctx;
@@ -2113,4 +2673,17 @@ bool ntfs_is_logfile_clean(const struct restart_page_header *rp)
 		return false;
 
 	return ctx.is_clean;
+}
+
+int ntfs_replay_logfile(struct ntfs_volume *vol,
+		const struct restart_page_header *rp)
+{
+	struct ntfs_log_replay_ctx ctx;
+	int err;
+
+	err = ntfs_log_replay_prepare(rp, &ctx);
+	if (err)
+		return err;
+
+	return ntfs_log_replay_execute(vol, rp, &ctx);
 }

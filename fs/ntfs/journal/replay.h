@@ -162,5 +162,15 @@ int ntfs_redo_note_fn_sync(struct ntfs_volume *vol,
 void ntfs_redo_sync_file_names(struct ntfs_volume *vol,
 		struct rb_root *fn_sync);
 void ntfs_redo_free_fn_sync(struct rb_root *fn_sync);
+int ntfs_redo_apply_record(struct ntfs_volume *vol,
+		struct ntfs_redo_env *env,
+		const struct ntfs_lfs_record_hdr *hdr,
+		const struct ntfs_log_rec_hdr *lrh,
+		u32 rec_len);
+int ntfs_undo_apply_record(struct ntfs_volume *vol,
+		struct ntfs_redo_env *env,
+		const struct ntfs_lfs_record_hdr *hdr,
+		const struct ntfs_log_rec_hdr *lrh,
+		u32 rec_len);
 
 #endif /* _LINUX_NTFS_JOURNAL_REPLAY_H */
