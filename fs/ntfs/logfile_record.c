@@ -31,6 +31,7 @@
 
 #define ntfs_log_kvmemdup kvmemdup
 
+
 /* Version 1.1 reserves four pages before the circular RCRD area. */
 #define NTFS_LOG_V1_MINOR	1
 #define NTFS_LOG_V1_MAJOR	1
@@ -1828,6 +1829,7 @@ static int ntfs_log_pack_record(struct ntfs_log *log,
 	__le16 *usa;
 	int err;
 
+
 	if (!page || !IS_ALIGNED(record_off, 8) ||
 	    record_off < log->layout.data_off)
 		return -EINVAL;
@@ -2678,6 +2680,7 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 	u32 last_data_len;
 	u64 phase_started;
 	int err = 0;
+
 
 	mutex_lock(&log->flush_lock);
 	ntfs_log_recording_account(NTFS_LOG_RECORDING_FLUSH_LOCK_WAIT_NS,
@@ -7825,6 +7828,351 @@ int ntfs_log_mft_attribute_sizes_locked(struct ntfs_log_handle *handle,
 			true, lsn_out);
 }
 
+int ntfs_log_index_root_credits(struct ntfs_volume *vol, u16 entry_len)
+{
+	if (entry_len < sizeof(struct index_entry_header) ||
+	    !IS_ALIGNED(entry_len, 8))
+		return -EINVAL;
+	return ntfs_log_mft_operation_credits(vol, 0, entry_len);
+}
+
+static int ntfs_log_validate_index_entry(const struct index_entry *entry,
+		u16 entry_len)
+{
+	u32 minimum_len;
+
+	if (!entry || entry_len < sizeof(struct index_entry_header) ||
+	    !IS_ALIGNED(entry_len, 8) || le16_to_cpu(entry->length) != entry_len)
+		return -EINVAL;
+	minimum_len = sizeof(struct index_entry_header) +
+		le16_to_cpu(entry->key_length);
+	if (entry->flags & INDEX_ENTRY_NODE)
+		minimum_len += sizeof(__le64);
+	if (minimum_len > entry_len)
+		return -EINVAL;
+	return 0;
+}
+
+int ntfs_log_index_root_add(struct ntfs_log_handle *handle, u64 mft_no,
+		u16 record_off, u16 attr_off, const struct index_entry *entry,
+		u16 entry_len, u64 *lsn_out)
+{
+	int err;
+
+	err = ntfs_log_validate_index_entry(entry, entry_len);
+	if (err)
+		return err;
+	if (!IS_ALIGNED(record_off, 8) || !IS_ALIGNED(attr_off, 8))
+		return -EINVAL;
+
+	return ntfs_log_mft_operation(handle, mft_no, record_off, attr_off,
+			AddIndexEntryRoot, entry, entry_len,
+			DeleteIndexEntryRoot, NULL, 0, lsn_out);
+}
+
+int ntfs_log_index_root_delete(struct ntfs_log_handle *handle, u64 mft_no,
+		u16 record_off, u16 attr_off, const struct index_entry *entry,
+		u16 entry_len, u64 *lsn_out)
+{
+	int err;
+
+	err = ntfs_log_validate_index_entry(entry, entry_len);
+	if (err)
+		return err;
+	if (!IS_ALIGNED(record_off, 8) || !IS_ALIGNED(attr_off, 8))
+		return -EINVAL;
+
+	return ntfs_log_mft_operation(handle, mft_no, record_off, attr_off,
+			DeleteIndexEntryRoot, NULL, 0,
+			AddIndexEntryRoot, entry, entry_len, lsn_out);
+}
+
+static int ntfs_log_index_block_geometry(struct ntfs_volume *vol,
+		u32 bytes_per_index, u64 byte_pos, u64 *target_vcn,
+		u16 *cluster_off, u16 *record_off, u16 *lcns_follow)
+{
+	u64 cluster_byte_off;
+	u64 nr_lcns;
+
+	if (!vol || !target_vcn || !cluster_off || !record_off ||
+	    !lcns_follow || vol->cluster_size < NTFS_BLOCK_SIZE ||
+	    bytes_per_index < NTFS_BLOCK_SIZE ||
+	    bytes_per_index > U16_MAX ||
+	    !is_power_of_2(bytes_per_index) ||
+	    !IS_ALIGNED(byte_pos, NTFS_BLOCK_SIZE))
+		return -EINVAL;
+
+	cluster_byte_off = byte_pos & vol->cluster_size_mask;
+	nr_lcns = DIV_ROUND_UP(cluster_byte_off + bytes_per_index,
+			vol->cluster_size);
+	if (!nr_lcns || nr_lcns > U16_MAX ||
+	    (cluster_byte_off >> NTFS_BLOCK_SIZE_BITS) > U16_MAX)
+		return -E2BIG;
+	if ((byte_pos >> vol->cluster_size_bits) > S64_MAX)
+		return -E2BIG;
+
+	*target_vcn = byte_pos >> vol->cluster_size_bits;
+	*cluster_off = cluster_byte_off >> NTFS_BLOCK_SIZE_BITS;
+	*record_off = cluster_byte_off & (NTFS_BLOCK_SIZE - 1);
+	*lcns_follow = nr_lcns;
+	return 0;
+}
+
+int ntfs_log_index_allocation_credits(struct ntfs_volume *vol,
+		u32 bytes_per_index, u16 entry_len)
+{
+	u64 max_cluster_off;
+	u64 nr_lcns;
+
+	if (entry_len < sizeof(struct index_entry_header) ||
+	    !IS_ALIGNED(entry_len, 8))
+		return -EINVAL;
+	if (!vol || !vol->journal)
+		return -EROFS;
+	if (vol->cluster_size < NTFS_BLOCK_SIZE ||
+	    bytes_per_index < NTFS_BLOCK_SIZE ||
+	    bytes_per_index > U16_MAX || !is_power_of_2(bytes_per_index))
+		return -EOPNOTSUPP;
+
+	max_cluster_off = vol->cluster_size - NTFS_BLOCK_SIZE;
+	nr_lcns = DIV_ROUND_UP(max_cluster_off + bytes_per_index,
+			vol->cluster_size);
+	if (!nr_lcns || nr_lcns > U16_MAX)
+		return -E2BIG;
+	return ntfs_log_nonresident_operation_credits(vol, nr_lcns, 0,
+			entry_len);
+}
+
+static int ntfs_log_index_allocation_operation(
+		struct ntfs_log_handle *handle, struct inode *vi,
+		u32 bytes_per_index, u64 byte_pos, u16 attr_off,
+		const struct index_entry *entry, u16 entry_len, bool add,
+		u64 *lsn_out)
+{
+	struct ntfs_log_operation_desc operation = { };
+	struct ntfs_inode *base_ni;
+	struct ntfs_inode *ni;
+	u64 *page_lcns;
+	u64 target_vcn;
+	u64 operation_lsn;
+	u16 target_attr;
+	u16 cluster_off;
+	u16 record_off;
+	u16 lcns_follow;
+	int err;
+
+	if (!handle || !handle->log || !vi)
+		return -EINVAL;
+	err = ntfs_log_validate_index_entry(entry, entry_len);
+	if (err)
+		return err;
+	if (!IS_ALIGNED(attr_off, 8) ||
+	    attr_off < offsetof(struct index_block, index) +
+			sizeof(struct index_header) ||
+	    attr_off > bytes_per_index || entry_len > bytes_per_index - attr_off)
+		return -EINVAL;
+
+	ni = NTFS_I(vi);
+	if (!NInoNonResident(ni) || ni->type != AT_INDEX_ALLOCATION ||
+	    ni->name_len > U8_MAX)
+		return -EINVAL;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return -EINVAL;
+	err = ntfs_log_index_block_geometry(ni->vol, bytes_per_index,
+			byte_pos, &target_vcn, &cluster_off, &record_off,
+			&lcns_follow);
+	if (err)
+		return err;
+
+	page_lcns = kmalloc_array(lcns_follow, sizeof(*page_lcns), GFP_NOFS);
+	if (!page_lcns)
+		return -ENOMEM;
+	err = ntfs_log_stream_lcns(ni, target_vcn, lcns_follow, page_lcns);
+	if (err)
+		goto out;
+	err = ntfs_log_open_attribute(handle,
+			MK_MREF(base_ni->mft_no, base_ni->seq_no),
+			le32_to_cpu(AT_INDEX_ALLOCATION), bytes_per_index,
+			ni->name, ni->name_len, true, &target_attr);
+	if (err)
+		goto out;
+
+	operation.redo_op = add ? AddIndexEntryAllocation :
+		DeleteIndexEntryAllocation;
+	operation.undo_op = add ? DeleteIndexEntryAllocation :
+		AddIndexEntryAllocation;
+	operation.target_attr = target_attr;
+	operation.record_off = record_off;
+	operation.attr_off = attr_off;
+	operation.cluster_off = cluster_off;
+	operation.target_vcn = target_vcn;
+	operation.page_lcns = page_lcns;
+	operation.lcns_follow = lcns_follow;
+	if (add) {
+		operation.redo_data = entry;
+		operation.redo_len = entry_len;
+	} else {
+		operation.undo_data = entry;
+		operation.undo_len = entry_len;
+	}
+	err = ntfs_log_write_operation(handle, &operation, &operation_lsn);
+	if (!err)
+		err = ntfs_log_track_inode(handle, vi, operation_lsn);
+	if (!err && lsn_out)
+		*lsn_out = operation_lsn;
+out:
+	kfree(page_lcns);
+	return err;
+}
+
+int ntfs_log_index_allocation_add(struct ntfs_log_handle *handle,
+		struct inode *vi, u32 bytes_per_index, u64 byte_pos, u16 attr_off,
+		const struct index_entry *entry, u16 entry_len, u64 *lsn_out)
+{
+	return ntfs_log_index_allocation_operation(handle, vi,
+			bytes_per_index, byte_pos, attr_off, entry, entry_len, true,
+			lsn_out);
+}
+
+int ntfs_log_index_allocation_delete(struct ntfs_log_handle *handle,
+		struct inode *vi, u32 bytes_per_index, u64 byte_pos, u16 attr_off,
+		const struct index_entry *entry, u16 entry_len, u64 *lsn_out)
+{
+	return ntfs_log_index_allocation_operation(handle, vi,
+			bytes_per_index, byte_pos, attr_off, entry, entry_len, false,
+			lsn_out);
+}
+
+int ntfs_log_index_allocation_initialize_credits(struct ntfs_volume *vol,
+		u32 bytes_per_index)
+{
+	u64 nr_lcns;
+
+	if (!vol || !vol->journal)
+		return -EROFS;
+	if (vol->cluster_size < NTFS_BLOCK_SIZE ||
+	    bytes_per_index < NTFS_BLOCK_SIZE ||
+	    bytes_per_index > U16_MAX || !is_power_of_2(bytes_per_index))
+		return -EOPNOTSUPP;
+	nr_lcns = DIV_ROUND_UP(vol->cluster_size - NTFS_BLOCK_SIZE +
+			bytes_per_index, vol->cluster_size);
+	if (!nr_lcns || nr_lcns > U16_MAX)
+		return -E2BIG;
+	return ntfs_log_nonresident_operation_credits(vol, nr_lcns, 0,
+			bytes_per_index);
+}
+
+int ntfs_log_index_allocation_update_credits(struct ntfs_volume *vol,
+		u32 bytes_per_index)
+{
+	u64 nr_lcns;
+
+	if (!vol || !vol->journal)
+		return -EROFS;
+	if (vol->cluster_size < NTFS_BLOCK_SIZE ||
+	    bytes_per_index < NTFS_BLOCK_SIZE ||
+	    bytes_per_index > U16_MAX || !is_power_of_2(bytes_per_index))
+		return -EOPNOTSUPP;
+	nr_lcns = DIV_ROUND_UP(vol->cluster_size - NTFS_BLOCK_SIZE +
+			bytes_per_index, vol->cluster_size);
+	if (!nr_lcns || nr_lcns > U16_MAX)
+		return -E2BIG;
+	return ntfs_log_nonresident_operation_credits(vol, nr_lcns,
+			bytes_per_index, bytes_per_index);
+}
+
+static int ntfs_log_index_allocation_full_update(
+		struct ntfs_log_handle *handle, struct inode *vi,
+		u32 bytes_per_index, u64 byte_pos,
+		const struct index_block *old_block,
+		const struct index_block *new_block, u64 *lsn_out)
+{
+	struct ntfs_log_operation_desc operation = { };
+	struct ntfs_inode *base_ni;
+	struct ntfs_inode *ni;
+	u64 *page_lcns;
+	u64 target_vcn;
+	u64 operation_lsn;
+	u16 target_attr;
+	u16 cluster_off;
+	u16 record_off;
+	u16 lcns_follow;
+	int err;
+
+	if (!handle || !handle->log || !vi || !new_block ||
+	    new_block->magic != magic_INDX ||
+	    (old_block && old_block->magic != magic_INDX))
+		return -EINVAL;
+	ni = NTFS_I(vi);
+	if (!NInoNonResident(ni) || ni->type != AT_INDEX_ALLOCATION ||
+	    ni->name_len > U8_MAX)
+		return -EINVAL;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni)
+		return -EINVAL;
+	err = ntfs_log_index_block_geometry(ni->vol, bytes_per_index,
+			byte_pos, &target_vcn, &cluster_off, &record_off,
+			&lcns_follow);
+	if (err)
+		return err;
+
+	page_lcns = kmalloc_array(lcns_follow, sizeof(*page_lcns), GFP_NOFS);
+	if (!page_lcns)
+		return -ENOMEM;
+	err = ntfs_log_stream_lcns(ni, target_vcn, lcns_follow, page_lcns);
+	if (err)
+		goto out;
+	err = ntfs_log_open_attribute(handle,
+			MK_MREF(base_ni->mft_no, base_ni->seq_no),
+			le32_to_cpu(AT_INDEX_ALLOCATION), bytes_per_index,
+			ni->name, ni->name_len, true, &target_attr);
+	if (err)
+		goto out;
+
+	operation.redo_op = UpdateNonresidentValue;
+	operation.undo_op = old_block ? UpdateNonresidentValue : Noop;
+	operation.target_attr = target_attr;
+	operation.record_off = record_off;
+	operation.cluster_off = cluster_off;
+	operation.target_vcn = target_vcn;
+	operation.page_lcns = page_lcns;
+	operation.lcns_follow = lcns_follow;
+	operation.redo_data = new_block;
+	operation.redo_len = bytes_per_index;
+	if (old_block) {
+		operation.undo_data = old_block;
+		operation.undo_len = bytes_per_index;
+	}
+	err = ntfs_log_write_operation(handle, &operation, &operation_lsn);
+	if (!err)
+		err = ntfs_log_track_inode(handle, vi, operation_lsn);
+	if (!err && lsn_out)
+		*lsn_out = operation_lsn;
+out:
+	kfree(page_lcns);
+	return err;
+}
+
+int ntfs_log_index_allocation_initialize(struct ntfs_log_handle *handle,
+		struct inode *vi, u32 bytes_per_index, u64 byte_pos,
+		const struct index_block *block, u64 *lsn_out)
+{
+	return ntfs_log_index_allocation_full_update(handle, vi,
+			bytes_per_index, byte_pos, NULL, block, lsn_out);
+}
+
+int ntfs_log_index_allocation_update(struct ntfs_log_handle *handle,
+		struct inode *vi, u32 bytes_per_index, u64 byte_pos,
+		const struct index_block *old_block,
+		const struct index_block *new_block, u64 *lsn_out)
+{
+	if (!old_block)
+		return -EINVAL;
+	return ntfs_log_index_allocation_full_update(handle, vi,
+			bytes_per_index, byte_pos, old_block, new_block, lsn_out);
+}
+
 static int ntfs_log_finish_transaction(struct ntfs_log_handle *handle,
 		int result)
 {
@@ -8235,6 +8583,7 @@ int ntfs_log_start(struct ntfs_volume *vol,
 	u64 log_size;
 	u32 i;
 	int err;
+
 
 	if (!vol || !vol->logfile_ino)
 		return -EINVAL;
