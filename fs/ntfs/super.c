@@ -32,6 +32,9 @@ static unsigned long ntfs_nr_upcase_users;
 
 static struct workqueue_struct *ntfs_wq;
 
+static int ntfs_start_logfile_writer(struct ntfs_volume *vol);
+static s64 __get_nr_free_clusters(struct ntfs_volume *vol, bool strict);
+
 static const struct constant_table ntfs_param_enums[] = {
 	{ "panic",		ON_ERRORS_PANIC },
 	{ "remount-ro",		ON_ERRORS_REMOUNT_RO },
@@ -58,6 +61,14 @@ enum {
 static const struct constant_table ntfs_symlink_enums[] = {
 	{ "wsl",		SYMLINK_WSL },
 	{ "native",		SYMLINK_NATIVE },
+	{}
+};
+
+static const struct constant_table ntfs_journal_enums[] = {
+	{ "on",			NTFS_JOURNAL_ON },
+	{ "off",		NTFS_JOURNAL_OFF },
+	{ "reset",		NTFS_JOURNAL_RESET },
+	{ "replay",		NTFS_JOURNAL_REPLAY },
 	{}
 };
 
@@ -98,6 +109,8 @@ enum {
 	Opt_native_symlink,
 	Opt_symlink,
 	Opt_streams_interface,
+	Opt_norecovery,
+	Opt_journal,
 };
 
 static const struct fs_parameter_spec ntfs_parameters[] = {
@@ -127,6 +140,8 @@ static const struct fs_parameter_spec ntfs_parameters[] = {
 	fsparam_enum("symlink",			Opt_symlink, ntfs_symlink_enums),
 	fsparam_enum("streams_interface",	Opt_streams_interface,
 		     ntfs_streams_interface_enums),
+	fsparam_flag("norecovery",		Opt_norecovery),
+	fsparam_enum("journal",			Opt_journal, ntfs_journal_enums),
 	{}
 };
 
@@ -204,6 +219,7 @@ static int ntfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		break;
 	case Opt_preallocated_size:
 		vol->preallocated_size = (loff_t)result.uint_64;
+		vol->preallocated_size_set = true;
 		break;
 	case Opt_sys_immutable:
 		if (result.boolean)
@@ -281,13 +297,19 @@ static int ntfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 	}
 	case Opt_sparse:
 		break;
+	case Opt_norecovery:
+		NVolSetNoRecovery(vol);
+		break;
+	case Opt_journal:
+		vol->journal_mode = result.uint_32;
+		vol->journal_mode_set = true;
+		break;
 	default:
 		return -EINVAL;
 	}
 
 	return 0;
 }
-
 
 static int ntfs_persist_volume_flags(struct ntfs_volume *vol, bool fallback)
 {
@@ -308,6 +330,38 @@ static int ntfs_persist_volume_flags(struct ntfs_volume *vol, bool fallback)
 		ntfs_error(vol->sb, "Failed to flush the volume flags (%d).",
 			   -flush_err);
 	return err ? err : flush_err;
+}
+
+static int ntfs_start_unjournaled(struct ntfs_volume *vol)
+{
+	struct super_block *sb = vol->sb;
+	int err;
+
+	if (bdev_read_only(sb->s_bdev))
+		return -EROFS;
+	if (NVolRecoveryNeeded(vol) && vol->journal_mode != NTFS_JOURNAL_RESET)
+		return -EROFS;
+	if (NVolRecoveryNeeded(vol))
+		ntfs_warning(sb,
+			     "Discarding uncompleted recovery; volume will remain dirty. Run chkdsk/ntfsck.");
+
+	err = ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
+	if (err)
+		return err;
+	err = ntfs_persist_volume_flags(vol, false);
+	if (err)
+		return err;
+
+	if (vol->journal_mode != NTFS_JOURNAL_RESET)
+		return 0;
+	if (!vol->logfile_ino || !ntfs_empty_logfile(vol->logfile_ino))
+		return -EIO;
+	err = sync_blockdev(sb->s_bdev);
+	if (!err)
+		err = blkdev_issue_flush(sb->s_bdev);
+	if (err)
+		ntfs_error(sb, "Failed to persist the LogFile reset (%d).", -err);
+	return err;
 }
 
 static int ntfs_finish_unjournaled(struct ntfs_volume *vol)
@@ -343,25 +397,34 @@ static int ntfs_reconfigure(struct fs_context *fc)
 {
 	struct super_block *sb = fc->root->d_sb;
 	struct ntfs_volume *vol = NTFS_SB(sb);
+	struct ntfs_volume *options = fc->s_fs_info;
 	int err;
 
 	ntfs_debug("Entering with remount");
 
+	if (options->journal_mode_set &&
+	    options->journal_mode != vol->journal_mode) {
+		ntfs_warning(sb, "Cannot change journal mode on remount.");
+		return -EINVAL;
+	}
+	if (NVolNoRecovery(options) && !NVolNoRecovery(vol)) {
+		ntfs_warning(sb, "Cannot enable norecovery on remount.");
+		return -EINVAL;
+	}
+
 	err = sync_filesystem(sb);
 	if (err) {
 		ntfs_warning(sb, "Failed to sync the filesystem.");
-		/* A forced remount must still turn the superblock read-only. */
 		if (!(fc->sb_flags & SB_FORCE))
 			return err;
+		NVolSetErrors(vol);
 	}
 
 	/*
 	 * For the read-write compiled driver, if we are remounting read-write,
 	 * make sure there are no volume errors and that no unsupported volume
-	 * flags are set.  Also, empty the logfile journal as it would become
-	 * stale as soon as something is written to the volume and mark the
-	 * volume dirty so that chkdsk is run if the volume is not umounted
-	 * cleanly.
+	 * flags are set.  Also, start the logfile writer, mark the volume dirty
+	 * so that recovery is required if it is not unmounted cleanly.
 	 *
 	 * When remounting read-only, mark the volume clean if no volume errors
 	 * have occurred.
@@ -376,12 +439,27 @@ static int ntfs_reconfigure(struct fs_context *fc)
 				   es);
 			return -EROFS;
 		}
+		if (NVolNoRecovery(vol)) {
+			ntfs_warning(sb, "norecovery requires a read-only mount%s", es);
+			return -EROFS;
+		}
+		if (vol->journal_mode == NTFS_JOURNAL_REPLAY) {
+			ntfs_warning(sb, "journal=replay requires a read-only mount%s", es);
+			return -EROFS;
+		}
 		if (NVolErrors(vol)) {
 			ntfs_error(sb, "Volume has errors and is read-only%s",
 					es);
 			return -EROFS;
 		}
-		if (vol->vol_flags & VOLUME_IS_DIRTY) {
+		if (NVolRecoveryNeeded(vol) &&
+		    vol->journal_mode != NTFS_JOURNAL_RESET) {
+			ntfs_error(sb,
+				"Volume requires writable journal recovery%s", es);
+			return -EROFS;
+		}
+		if ((vol->vol_flags & VOLUME_IS_DIRTY) &&
+		    vol->journal_mode != NTFS_JOURNAL_RESET) {
 			ntfs_error(sb, "Volume is dirty and read-only%s", es);
 			return -EROFS;
 		}
@@ -389,71 +467,53 @@ static int ntfs_reconfigure(struct fs_context *fc)
 			ntfs_error(sb, "Volume has been modified by chkdsk and is read-only%s", es);
 			return -EROFS;
 		}
-		if (vol->vol_flags & VOLUME_MUST_MOUNT_RO_MASK) {
+		if (vol->vol_flags & (VOLUME_MUST_MOUNT_RO_MASK & ~VOLUME_IS_DIRTY)) {
 			ntfs_error(sb, "Volume has unsupported flags set (0x%x) and is read-only%s",
 					le16_to_cpu(vol->vol_flags), es);
 			return -EROFS;
 		}
-		if (vol->logfile_ino && !ntfs_empty_logfile(vol->logfile_ino)) {
-			ntfs_error(sb, "Failed to empty journal LogFile%s",
-					es);
+		if (vol->journal_mode == NTFS_JOURNAL_ON)
+			err = ntfs_start_logfile_writer(vol);
+		else
+			err = ntfs_start_unjournaled(vol);
+		if (err) {
+			ntfs_error(sb, "Failed to prepare writable mount (%d)%s",
+				   -err, es);
 			NVolSetErrors(vol);
 			return -EROFS;
 		}
 	} else if (!sb_rdonly(sb) && (fc->sb_flags & SB_RDONLY)) {
-		/* Remounting read-only. */
-		/*
-		 * With errors recorded the dirty bit is set rather than
-		 * cleared, and it is committed right away: the VFS does
-		 * not sync the filesystem during a remount, and once the
-		 * remount succeeds no further persistence point exists -
-		 * ntfs_sync_fs() is only ever invoked for read-write
-		 * superblocks (all its VFS callers skip read-only ones)
-		 * and ntfs_put_super() skips them, so the only remaining
-		 * write would be the evict-time commit at unmount, which
-		 * a crash never reaches.  An error recorded only after
-		 * the remount is still never persisted; a failed commit
-		 * or flush fails the remount, leaving the superblock
-		 * read-write so ntfs_put_super() retries at unmount.
-		 */
-		/*
-		 * A forced remount does not drain writers in progress,
-		 * so one may still be modifying metadata when the flags
-		 * are committed: never clear the dirty bit then; if
-		 * errors have been recorded, the update preserves or
-		 * sets it; otherwise, skip the update entirely.
-		 */
-		if (!(fc->sb_flags & SB_FORCE) || NVolErrors(vol)) {
-			err = ntfs_sync_volume_dirty_state(vol);
-			if (err) {
-				ntfs_warning(sb,
-					"Failed to update dirty bit in volume information flags.  Run chkdsk.");
-				return err;
-			}
+		bool forced = fc->sb_flags & SB_FORCE;
+		bool had_journal = !!vol->journal;
+
+		err = 0;
+		if (forced && had_journal) {
+			/* In-flight writers can still need the journal. */
+			NVolSetRecoveryNeeded(vol);
+		} else if (had_journal) {
+			err = ntfs_log_stop(vol, !NVolErrors(vol) &&
+					!NVolShutdown(vol) &&
+					!NVolRecoveryNeeded(vol));
+		} else if (!forced && !NVolErrors(vol) &&
+			   !NVolShutdown(vol) && !NVolRecoveryNeeded(vol)) {
+			err = ntfs_finish_unjournaled(vol);
 		}
-		if (NInoDirty(NTFS_I(vol->vol_ino))) {
-			/* ntfs_commit_inode() would discard the error. */
-			err = __ntfs_write_inode(vol->vol_ino, 1);
-			if (err) {
-				ntfs_warning(sb,
-					"Failed to commit volume information flags.  Run chkdsk.");
-				return err;
-			}
-			/*
-			 * write_mft_record() redirties the record on
-			 * -ENOMEM and still reports success.
-			 */
-			if (NInoDirty(NTFS_I(vol->vol_ino))) {
-				ntfs_warning(sb,
-					"Volume information flags remain dirty after commit.  Run chkdsk.");
-				return -EIO;
-			}
-			err = blkdev_issue_flush(sb->s_bdev);
-			if (err) {
-				ntfs_warning(sb,
-					"Failed to flush volume information flags.  Run chkdsk.");
-				return err;
-			}
+		if (err)
+			NVolSetErrors(vol);
+		if (NVolErrors(vol) && !NVolShutdown(vol) &&
+		    !NVolHibernated(vol)) {
+			int dirty_err = ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
+
+			if (!dirty_err)
+				dirty_err = ntfs_persist_volume_flags(vol, true);
+			if (!err)
+				err = dirty_err;
+		}
+		if (err && !forced) {
+			/* Journal stop detaches the writer even when it fails. */
+			if (had_journal)
+				sb->s_flags |= SB_RDONLY;
+			return err;
 		}
 	}
 
@@ -1074,7 +1134,20 @@ static bool parse_ntfs_boot_sector(struct ntfs_volume *vol,
  */
 static void ntfs_setup_allocators(struct ntfs_volume *vol)
 {
+	u32 entry = ALIGN(sizeof(struct attr_list_entry) + NTFS_MAX_NAME_LEN * sizeof(__le16), 8);
+	u32 cluster = vol->cluster_size;
+	u64 record = vol->mft_record_size;
 	s64 mft_zone_size, mft_lcn;
+
+	/* New reservations should leave room for a burst of MFT and list growth. */
+	vol->delalloc_watermark = DIV_ROUND_UP_ULL(record * MFT_RECORD_INIT_LARGE_BATCH, cluster) +
+				  1 + DIV_ROUND_UP_ULL(NTFS_MAX_ATTR_LIST_SIZE, cluster);
+	/*
+	 * While mappings are pending, leave at least a normal MFT batch,
+	 * a bitmap cluster, a resident list conversion and one new entry.
+	 */
+	vol->delalloc_min = DIV_ROUND_UP_ULL(record * MFT_RECORD_INIT_BATCH, cluster) +
+			    1 + DIV_ROUND_UP_ULL(record, cluster) + DIV_ROUND_UP(entry, cluster);
 
 	ntfs_debug("vol->mft_zone_multiplier = 0x%x",
 			vol->mft_zone_multiplier);
@@ -1198,14 +1271,15 @@ static bool load_and_init_mft_mirror(struct ntfs_volume *vol)
 /*
  * check_mft_mirror - compare contents of the mft mirror with the mft
  * @vol:	ntfs super block describing device whose mft mirror to check
+ * @mismatch:	whether the readable copies differ
  *
- * Return 'true' on success or 'false' on error.
+ * Return 'true' if the copies can be read and their geometry is valid.
  *
  * Note, this function also results in the mft mirror runlist being completely
  * mapped into memory.  The mft mirror write code requires this and will BUG()
  * should it find an unmapped runlist element.
  */
-static bool check_mft_mirror(struct ntfs_volume *vol)
+static bool check_mft_mirror(struct ntfs_volume *vol, bool *mismatch)
 {
 	struct super_block *sb = vol->sb;
 	struct ntfs_inode *mirr_ni;
@@ -1216,6 +1290,7 @@ static bool check_mft_mirror(struct ntfs_volume *vol)
 	int mrecs_per_page, i;
 
 	ntfs_debug("Entering.");
+	*mismatch = false;
 	/* Compare contents of $MFT and $MFTMirr. */
 	mrecs_per_page = PAGE_SIZE / vol->mft_record_size;
 	index = i = 0;
@@ -1296,12 +1371,8 @@ mft_unmap_out:
 				bytes = vol->mft_record_size;
 		}
 		/* Compare the two records. */
-		if (memcmp(kmft, kmirr, bytes)) {
-			ntfs_error(sb,
-				   "$MFT and $MFTMirr record %i do not match.  Run chkdsk.",
-				   i);
-			goto mm_unmap_out;
-		}
+		if (memcmp(kmft, kmirr, bytes))
+			*mismatch = true;
 next_record:
 		kmft += vol->mft_record_size;
 		kmirr += vol->mft_record_size;
@@ -1346,11 +1417,12 @@ next_record:
  * load_and_check_logfile - load and check the logfile inode for a volume
  * @vol: ntfs volume to load the logfile for
  * @rp: on success, set to the restart page header
+ * @restart_pos: on success with a restart page, set to its file offset
  *
  * Return 0 on success or errno on error.
  */
 static int load_and_check_logfile(struct ntfs_volume *vol,
-				  struct restart_page_header **rp)
+				 struct restart_page_header **rp, u64 *restart_pos)
 {
 	struct inode *tmp_ino;
 	int err = 0;
@@ -1363,11 +1435,36 @@ static int load_and_check_logfile(struct ntfs_volume *vol,
 		/* Caller will display error message. */
 		return -ENOENT;
 	}
-	if (!ntfs_check_logfile(tmp_ino, rp, NULL))
+	if (!ntfs_check_logfile(tmp_ino, rp, restart_pos))
 		err = -EINVAL;
 	NInoSetSparseDisabled(NTFS_I(tmp_ino));
 	vol->logfile_ino = tmp_ino;
 	ntfs_debug("Done.");
+	return err;
+}
+
+static int ntfs_start_logfile_writer(struct ntfs_volume *vol)
+{
+	struct restart_page_header *rp = NULL;
+	int err;
+
+	if (!ntfs_check_logfile(vol->logfile_ino, &rp, NULL))
+		return -EINVAL;
+	err = ntfs_log_start(vol, rp);
+	kvfree(rp);
+	if (err)
+		return err;
+
+	/* The journal is recoverable before the first mounted metadata write. */
+	err = ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
+	if (err) {
+		ntfs_log_stop(vol, false);
+		return err;
+	}
+	/* The mount checkpoint preflush covers the dirty-bit MFT home write. */
+	err = ntfs_log_mount_checkpoint(vol);
+	if (err)
+		ntfs_log_stop(vol, false);
 	return err;
 }
 
@@ -1476,6 +1573,93 @@ unm_iput_out:
 iput_out:
 	iput(vi);
 	return ret;
+}
+
+static bool ntfs_check_recovery_hibernation(struct ntfs_volume *vol)
+{
+	struct super_block *sb = vol->sb;
+	struct inode *root;
+	u8 saved_on_errors = vol->on_errors;
+	int err;
+
+	if (saved_on_errors == ON_ERRORS_PANIC)
+		vol->on_errors = ON_ERRORS_REMOUNT_RO;
+	root = ntfs_iget(sb, FILE_root);
+	if (IS_ERR(root)) {
+		err = PTR_ERR(root);
+	} else {
+		vol->root_ino = root;
+		err = check_windows_hibernation_status(vol);
+		vol->root_ino = NULL;
+		iput(root);
+	}
+	vol->on_errors = saved_on_errors;
+	if (err) {
+		ntfs_warning(sb,
+			     "Skipping recovery: Windows hibernation check returned %d.",
+			     err);
+		NVolSetHibernated(vol);
+		NVolSetErrors(vol);
+		sb->s_flags |= SB_RDONLY;
+		return false;
+	}
+	if (NVolErrors(vol)) {
+		sb->s_flags |= SB_RDONLY;
+		return false;
+	}
+	return true;
+}
+
+static bool ntfs_begin_readonly_recovery(struct ntfs_volume *vol)
+{
+	struct super_block *sb = vol->sb;
+
+	if (!sb_rdonly(sb) || !NVolRecoveryNeeded(vol) || NVolErrors(vol) ||
+	    NVolShutdown(vol) || !vol->mft_write_supported ||
+	    (vol->vol_flags & (VOLUME_MUST_MOUNT_RO_MASK & ~VOLUME_IS_DIRTY)))
+		return false;
+	if (NVolNoRecovery(vol) || bdev_read_only(sb->s_bdev)) {
+		ntfs_warning(sb, "Skipping recovery on read-only mount.");
+		return false;
+	}
+	if (!ntfs_check_recovery_hibernation(vol))
+		return false;
+
+	pr_info("(device %s): Enabling writes for read-only mount recovery.\n",
+		sb->s_id);
+	sb->s_flags &= ~SB_RDONLY;
+	return true;
+}
+
+static void ntfs_end_readonly_recovery(struct ntfs_volume *vol)
+{
+	if (vol->journal) {
+		bool clean = !NVolErrors(vol) && !NVolShutdown(vol);
+		int err = ntfs_log_stop(vol, clean);
+
+		if (err) {
+			ntfs_error(vol->sb, "Failed to finish read-only mount recovery (%d).",
+				   -err);
+			NVolSetErrors(vol);
+		}
+		if (clean) {
+			if (!NVolErrors(vol) && !NVolShutdown(vol)) {
+				NVolClearRecoveryNeeded(vol);
+			} else if (NVolShutdown(vol)) {
+				ntfs_error(vol->sb,
+					   "Cannot confirm the volume dirty flag on disk after journal shutdown. Run chkdsk/ntfsck.");
+			} else {
+				err = ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
+				if (err)
+					ntfs_error(vol->sb,
+						   "Failed to restore the volume dirty flag (%d).",
+						   -err);
+				else
+					ntfs_persist_volume_flags(vol, true);
+			}
+		}
+	}
+	vol->sb->s_flags |= SB_RDONLY;
 }
 
 /*
@@ -1778,12 +1962,21 @@ static int load_system_files(struct ntfs_volume *vol)
 	struct volume_information *vi;
 	struct ntfs_attr_search_ctx *ctx;
 	struct restart_page_header *rp;
+	u64 restart_pos = 0;
+	__le16 must_mount_ro;
+	bool requested_readonly = sb_rdonly(sb);
+	bool readonly_recovery = false;
+	bool resume_readonly_recovery = false;
+	bool replay_only = vol->journal_mode == NTFS_JOURNAL_REPLAY;
+	bool replay_only_failed = false;
+	bool mirror_mismatch = false;
 	int err, ret = -EINVAL;
 	u8 saved_on_errors;
 
 	ntfs_debug("Entering.");
 	/* Get mft mirror inode compare the contents of $MFT and $MFTMirr. */
-	if (!load_and_init_mft_mirror(vol) || !check_mft_mirror(vol)) {
+	if (!load_and_init_mft_mirror(vol) ||
+	    !check_mft_mirror(vol, &mirror_mismatch)) {
 		/* If a read-write mount, convert it to a read-only mount. */
 		if (!sb_rdonly(sb) && vol->on_errors == ON_ERRORS_REMOUNT_RO) {
 			static const char *es1 = "Failed to load $MFTMirr";
@@ -1891,13 +2084,19 @@ get_ctx_vol_failed:
 	vol->vol_flags = vi->flags;
 	vol->major_ver = vi->major_ver;
 	vol->minor_ver = vi->minor_ver;
+	if (vol->vol_flags & VOLUME_IS_DIRTY)
+		NVolSetRecoveryNeeded(vol);
 	ntfs_attr_put_search_ctx(ctx);
 	unmap_mft_record(NTFS_I(vol->vol_ino));
 	pr_info("volume version %i.%i, dev %s, cluster size %d\n",
 		vol->major_ver, vol->minor_ver, sb->s_id, vol->cluster_size);
 
 	/* Make sure that no unsupported volume flags are set. */
-	if (vol->vol_flags & VOLUME_MUST_MOUNT_RO_MASK) {
+	must_mount_ro = vol->vol_flags & VOLUME_MUST_MOUNT_RO_MASK;
+	if (vol->journal_mode == NTFS_JOURNAL_ON ||
+	    vol->journal_mode == NTFS_JOURNAL_RESET)
+		must_mount_ro &= ~VOLUME_IS_DIRTY;
+	if (must_mount_ro) {
 		static const char *es1a = "Volume is dirty";
 		static const char *es1b = "Volume has been modified by chkdsk";
 		static const char *es1c = "Volume has unsupported flags set";
@@ -1906,9 +2105,9 @@ get_ctx_vol_failed:
 		const char *es1, *es2;
 
 		es2 = es2a;
-		if (vol->vol_flags & VOLUME_IS_DIRTY)
+		if (must_mount_ro & VOLUME_IS_DIRTY)
 			es1 = es1a;
-		else if (vol->vol_flags & VOLUME_MODIFIED_BY_CHKDSK) {
+		else if (must_mount_ro & VOLUME_MODIFIED_BY_CHKDSK) {
 			es1 = es1b;
 			es2 = es2b;
 		} else {
@@ -1917,7 +2116,7 @@ get_ctx_vol_failed:
 					(unsigned int)le16_to_cpu(vol->vol_flags));
 		}
 		/* If a read-write mount, convert it to a read-only mount. */
-		if (!sb_rdonly(sb) && vol->on_errors == ON_ERRORS_REMOUNT_RO) {
+		if (!sb_rdonly(sb)) {
 			sb->s_flags |= SB_RDONLY;
 			ntfs_error(sb, "%s.  Mounting read-only%s", es1, es2);
 		}
@@ -1931,17 +2130,113 @@ get_ctx_vol_failed:
 	 * was shutdown cleanly.
 	 */
 	rp = NULL;
-	err = load_and_check_logfile(vol, &rp);
+	err = load_and_check_logfile(vol, &rp, &restart_pos);
 	if (err) {
-		/* If a read-write mount, convert it to a read-only mount. */
-		if (!sb_rdonly(sb) && vol->on_errors == ON_ERRORS_REMOUNT_RO) {
+		/* A writer cannot safely run without a validated recovery log. */
+		if (!sb_rdonly(sb)) {
 			sb->s_flags |= SB_RDONLY;
 			ntfs_error(sb, "Failed to load LogFile. Mounting read-only.");
 		}
 		NVolSetErrors(vol);
+		replay_only_failed = replay_only;
+	} else {
+		bool log_dirty = rp && !ntfs_is_logfile_clean(rp);
+
+		if (log_dirty)
+			NVolSetRecoveryNeeded(vol);
+		if (vol->journal_mode == NTFS_JOURNAL_OFF &&
+		    NVolRecoveryNeeded(vol) && !sb_rdonly(sb)) {
+			ntfs_warning(sb,
+				     "journal=off cannot write an unclean volume. Mounting read-only.");
+			sb->s_flags |= SB_RDONLY;
+		}
+		if (log_dirty && !sb_rdonly(sb) &&
+		    (vol->journal_mode == NTFS_JOURNAL_ON || replay_only))
+			ntfs_check_recovery_hibernation(vol);
+		if (requested_readonly &&
+		    (vol->journal_mode == NTFS_JOURNAL_ON ||
+		     (replay_only && log_dirty)))
+			readonly_recovery = ntfs_begin_readonly_recovery(vol);
+		if (log_dirty &&
+		    (vol->journal_mode == NTFS_JOURNAL_ON || replay_only)) {
+			if (replay_only && !readonly_recovery) {
+				ntfs_error(sb,
+					   "Cannot replay LogFile without writable recovery access.");
+				err = -EROFS;
+			} else {
+				err = ntfs_replay_logfile(vol, rp);
+			}
+			if (!err && mirror_mismatch && !sb_rdonly(sb)) {
+				err = ntfs_resync_mft_mirror(vol);
+				if (!err && (!check_mft_mirror(vol, &mirror_mismatch) ||
+					     mirror_mismatch))
+					err = -EIO;
+			}
+			if (err) {
+				/*
+				 * Never expose a volume whose recovery state is unknown for
+				 * further mutation.  Continuing read-only still permits an
+				 * administrator to inspect and copy data before repair.
+				 */
+				ntfs_error(sb,
+					"LogFile could not be replayed (%d); volume left dirty.  Run chkdsk/ntfsck to repair.",
+					-err);
+				if (!sb_rdonly(sb)) {
+					sb->s_flags |= SB_RDONLY;
+					ntfs_error(sb,
+						   "Mounting read-only because journal recovery failed.");
+				}
+				NVolSetErrors(vol);
+				replay_only_failed = replay_only;
+			} else if (replay_only) {
+				struct address_space *mft_mapping = vol->mft_ino->i_mapping;
+
+				if (sb_rdonly(sb) || NVolErrors(vol) || NVolShutdown(vol)) {
+					err = -EIO;
+				} else {
+					sync_inodes_sb(sb);
+					err = filemap_write_and_wait(mft_mapping);
+				}
+				if (!err)
+					err = sync_blockdev(sb->s_bdev);
+				if (!err)
+					err = errseq_check(&sb->s_wb_err, vol->wb_err);
+				if (!err && (NVolErrors(vol) || NVolShutdown(vol) ||
+					     mapping_tagged(mft_mapping, PAGECACHE_TAG_DIRTY)))
+					err = -EIO;
+				if (!err)
+					err = blkdev_issue_flush(sb->s_bdev);
+				if (!err)
+					err = ntfs_set_volume_flags(vol, VOLUME_IS_DIRTY);
+				if (!err)
+					err = ntfs_persist_volume_flags(vol, false);
+				if (!err)
+					err = ntfs_log_finish_replay(vol, rp, restart_pos);
+				if (err) {
+					ntfs_error(sb, "Failed to finish journal replay (%d).",
+						   -err);
+					NVolSetErrors(vol);
+					replay_only_failed = true;
+				}
+			}
+		}
 	}
 
 	kvfree(rp);
+	if (mirror_mismatch) {
+		sb->s_flags |= SB_RDONLY;
+		ntfs_error(sb,
+			   "$MFT and $MFTMirr differ. Mounting read-only. Run chkdsk.");
+		NVolSetErrors(vol);
+		replay_only_failed = replay_only;
+	}
+	if (readonly_recovery) {
+		/* Keep read-only inode permissions while loading system files. */
+		resume_readonly_recovery = !replay_only && !sb_rdonly(sb);
+		sb->s_flags |= SB_RDONLY;
+	}
+	if (replay_only_failed)
+		goto iput_logfile_err_out;
 	/* Get the root directory inode so we can do path lookups. */
 	vol->root_ino = ntfs_iget(sb, FILE_root);
 	if (IS_ERR(vol->root_ino) ||
@@ -2013,21 +2308,9 @@ get_ctx_vol_failed:
 			   err);
 	}
 
-	/* If (still) a read-write mount, empty the logfile. */
-	if (!sb_rdonly(sb) &&
-	    vol->logfile_ino && !ntfs_empty_logfile(vol->logfile_ino) &&
-	    vol->on_errors == ON_ERRORS_REMOUNT_RO) {
-		static const char *es1 = "Failed to empty LogFile";
-		static const char *es2 = ".  Mount in Windows.";
-
-		/* Convert to a read-only mount. */
-		ntfs_error(sb, "%s.  Mounting read-only%s", es1, es2);
-		sb->s_flags |= SB_RDONLY;
-		NVolSetErrors(vol);
-	}
 	/* If on NTFS versions before 3.0, we are done. */
 	if (unlikely(vol->major_ver < 3))
-		return 0;
+		goto start_writer;
 	/* NTFS 3.0+ specific initialization. */
 	/* Get the security descriptors inode. */
 	vol->secure_ino = ntfs_iget(sb, FILE_Secure);
@@ -2046,6 +2329,83 @@ get_ctx_vol_failed:
 		ntfs_error(sb, "Failed to load $Extend.");
 		goto iput_sec_err_out;
 	}
+start_writer:
+	if (resume_readonly_recovery && !NVolErrors(vol) && !NVolShutdown(vol))
+		sb->s_flags &= ~SB_RDONLY;
+	if (!sb_rdonly(sb) && NVolRecoveryNeeded(vol) && NVolErrors(vol)) {
+		ntfs_error(sb,
+			"Cannot recover a volume with errors. Mounting read-only.");
+		sb->s_flags |= SB_RDONLY;
+	}
+	if (!sb_rdonly(sb) && !NVolErrors(vol) &&
+	    vol->journal_mode == NTFS_JOURNAL_ON) {
+		if (NVolRecoveryNeeded(vol)) {
+			/*
+			 * Replay can update the bitmaps via the block-device
+			 * mapping, independently of their cached inode pages.
+			 */
+			err = sync_blockdev(sb->s_bdev);
+			if (!err)
+				err = invalidate_inode_pages2(
+						vol->mftbmp_ino->i_mapping);
+			if (!err)
+				err = invalidate_inode_pages2(
+						vol->lcnbmp_ino->i_mapping);
+			if (!err) {
+				s64 free_clusters;
+
+				free_clusters = __get_nr_free_clusters(vol, true);
+				if (free_clusters < 0)
+					err = free_clusters;
+			}
+			if (err) {
+				ntfs_error(sb,
+					"Cannot prepare recovery bitmaps (%d). Mounting read-only.",
+					-err);
+				NVolSetErrors(vol);
+				sb->s_flags |= SB_RDONLY;
+			}
+		}
+	}
+	if (!sb_rdonly(sb) && !NVolErrors(vol) &&
+	    vol->journal_mode == NTFS_JOURNAL_ON) {
+		err = ntfs_start_logfile_writer(vol);
+		if (err) {
+			ntfs_error(sb,
+				"Failed to start $LogFile writer (%d).  Mounting read-only.",
+				-err);
+			NVolSetErrors(vol);
+			sb->s_flags |= SB_RDONLY;
+		} else if (NVolRecoveryNeeded(vol)) {
+			err = ntfs_recover_unlinked_inodes(vol);
+			if (err) {
+				int stop_err = ntfs_log_stop(vol, false);
+
+				ntfs_error(sb,
+					"Unlinked inode recovery failed (%d). Mounting read-only.",
+					-err);
+				if (stop_err)
+					ntfs_error(sb,
+						"Failed to stop $LogFile writer (%d).",
+						-stop_err);
+				NVolSetErrors(vol);
+				sb->s_flags |= SB_RDONLY;
+			} else if (!readonly_recovery) {
+				NVolClearRecoveryNeeded(vol);
+			}
+		}
+	} else if (!sb_rdonly(sb) && !NVolErrors(vol)) {
+		err = ntfs_start_unjournaled(vol);
+		if (err) {
+			ntfs_error(sb,
+				   "Failed to prepare unjournaled mount (%d). Mounting read-only.",
+				   -err);
+			NVolSetErrors(vol);
+			sb->s_flags |= SB_RDONLY;
+		}
+	}
+	if (readonly_recovery)
+		ntfs_end_readonly_recovery(vol);
 	return 0;
 
 iput_sec_err_out:
@@ -2082,6 +2442,8 @@ iput_mftbmp_err_out:
 	iput(vol->mftbmp_ino);
 iput_mirr_err_out:
 	iput(vol->mftmirr_ino);
+	if (readonly_recovery)
+		sb->s_flags |= SB_RDONLY;
 	return ret;
 }
 
@@ -2871,6 +3233,19 @@ static int ntfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	lockdep_off();
 	ntfs_debug("Entering.");
 
+	if (NVolNoRecovery(vol) && !sb_rdonly(sb)) {
+		ntfs_warning(sb, "norecovery requires a read-only mount.");
+		goto err_out_now;
+	}
+	if (NVolNoRecovery(vol) && vol->journal_mode == NTFS_JOURNAL_REPLAY) {
+		ntfs_warning(sb, "norecovery conflicts with journal=replay.");
+		goto err_out_now;
+	}
+	if (vol->journal_mode == NTFS_JOURNAL_REPLAY && !sb_rdonly(sb)) {
+		ntfs_warning(sb, "journal=replay mounts read-only after recovery.");
+		sb->s_flags |= SB_RDONLY;
+	}
+
 	if (vol->nls_map && !strcmp(vol->nls_map->charset, "utf8"))
 		vol->nls_utf8 = true;
 	if (NVolDisableSparse(vol))
@@ -3016,6 +3391,7 @@ static int ntfs_fill_super(struct super_block *sb, struct fs_context *fc)
 			   "Unable to allocate pages for storing LCN empty bit counts\n");
 		goto unl_upcase_iput_tmp_ino_err_out_now;
 	}
+	init_waitqueue_head(&vol->free_waitq);
 
 	/*
 	 * From now on, ignore @silent parameter. If we fail below this line,
@@ -3057,7 +3433,6 @@ static int ntfs_fill_super(struct super_block *sb, struct fs_context *fc)
 				   7) >> 3) + PAGE_SIZE - 1) >> PAGE_SHIFT);
 		ntfs_debug("Free mft records(%lld)", nr_records);
 
-		init_waitqueue_head(&vol->free_waitq);
 		INIT_WORK(&vol->precalc_work, precalc_free_clusters);
 		queue_work(ntfs_wq, &vol->precalc_work);
 		return 0;
@@ -3208,7 +3583,7 @@ static int ntfs_init_fs_context(struct fs_context *fc)
 		.dmask = 0077,
 		.mft_zone_multiplier = 1,
 		.on_errors = ON_ERRORS_CONTINUE,
-		.journal_mode = NTFS_JOURNAL_OFF,
+		.journal_mode = NTFS_JOURNAL_ON,
 		.nls_map = load_nls_default(),
 		.preallocated_size = NTFS_DEF_PREALLOC_SIZE,
 	};

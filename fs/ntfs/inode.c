@@ -2056,6 +2056,7 @@ view_index_meta:
 					goto unm_err_out;
 				}
 
+
 				if (a->data.non_resident.compression_unit) {
 					ni->itype.compressed.block_size = 1U <<
 							(a->data.non_resident.compression_unit +
@@ -2822,6 +2823,7 @@ int ntfs_read_inode_mount(struct inode *vi)
 
 	/* Initialize the ntfs specific part of @vi. */
 	ntfs_init_big_inode(vi);
+
 
 	/* Setup the data attribute. It is special as it is mst protected. */
 	NInoSetNonResident(ni);
@@ -3990,6 +3992,22 @@ int ntfs_show_options(struct seq_file *sf, struct dentry *root)
 		seq_puts(sf, ",discard");
 	if (NVolDisableSparse(vol))
 		seq_puts(sf, ",disable_sparse");
+	if (NVolNoRecovery(vol))
+		seq_puts(sf, ",norecovery");
+	switch (vol->journal_mode) {
+	case NTFS_JOURNAL_ON:
+		seq_puts(sf, ",journal=on");
+		break;
+	case NTFS_JOURNAL_OFF:
+		seq_puts(sf, ",journal=off");
+		break;
+	case NTFS_JOURNAL_RESET:
+		seq_puts(sf, ",journal=reset");
+		break;
+	case NTFS_JOURNAL_REPLAY:
+		seq_puts(sf, ",journal=replay");
+		break;
+	}
 	if (NVolNativeSymlinkRel(vol))
 		seq_puts(sf, ",native_symlink=rel");
 	else
