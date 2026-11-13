@@ -1621,33 +1621,59 @@ int ntfs_set_acl(const struct mnt_idmap *idmap, struct dentry *dentry,
 	return ntfs_set_acl_ex(idmap, d_inode(dentry), acl, type, false);
 }
 
-int ntfs_init_acl(const struct mnt_idmap *idmap, struct inode *inode,
-		  struct inode *dir)
+int ntfs_acl_create_log_credits(struct ntfs_volume *vol,
+		const struct posix_acl *default_acl, const struct posix_acl *acl)
 {
-	struct posix_acl *default_acl, *acl;
+	int count = !!default_acl + !!acl;
+	int credits;
+
+	if (!count)
+		return 0;
+	credits = ntfs_ea_update_log_credits(vol);
+	if (credits < 0)
+		return credits;
+	if (check_mul_overflow(credits, count, &credits))
+		return -EOVERFLOW;
+	return credits;
+}
+
+static int ntfs_set_inherited_acl(struct ntfs_log_handle *handle,
+		struct inode *inode, struct posix_acl *acl, const char *name,
+		size_t name_len, __le16 *ea_size)
+{
+	void *value;
+	size_t size;
 	int err;
 
-	err = posix_acl_create(dir, &inode->i_mode, &default_acl, &acl);
-	if (err)
-		return err;
+	if (!acl)
+		return 0;
+	value = posix_acl_to_xattr(&init_user_ns, acl, &size, GFP_NOFS);
+	if (!value)
+		return -ENOMEM;
+	err = ntfs_set_ea(handle, inode, name, name_len, value, size, 0,
+			ea_size);
+	kfree(value);
+	return err;
+}
 
-	if (default_acl) {
-		err = ntfs_set_acl_ex(idmap, inode, default_acl,
-				      ACL_TYPE_DEFAULT, true);
-		posix_acl_release(default_acl);
-	} else {
-		inode->i_default_acl = NULL;
+int ntfs_init_acl(struct ntfs_log_handle *handle, struct inode *inode,
+		struct posix_acl *default_acl, struct posix_acl *acl,
+		__le16 *ea_size)
+{
+	int err;
+
+	err = ntfs_set_inherited_acl(handle, inode, default_acl,
+			XATTR_NAME_POSIX_ACL_DEFAULT,
+			sizeof(XATTR_NAME_POSIX_ACL_DEFAULT) - 1, ea_size);
+	if (!err)
+		err = ntfs_set_inherited_acl(handle, inode, acl,
+				XATTR_NAME_POSIX_ACL_ACCESS,
+				sizeof(XATTR_NAME_POSIX_ACL_ACCESS) - 1,
+				ea_size);
+	if (!err) {
+		set_cached_acl(inode, ACL_TYPE_DEFAULT, default_acl);
+		set_cached_acl(inode, ACL_TYPE_ACCESS, acl);
 	}
-
-	if (acl) {
-		if (!err)
-			err = ntfs_set_acl_ex(idmap, inode, acl,
-					      ACL_TYPE_ACCESS, true);
-		posix_acl_release(acl);
-	} else {
-		inode->i_acl = NULL;
-	}
-
 	return err;
 }
 #endif
