@@ -219,6 +219,7 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 {
 	struct inode *attr_vi;
 	struct ntfs_inode *attr_ni;
+	unsigned long flags;
 	s64 written;
 	int err, retry_err;
 
@@ -273,7 +274,9 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 	}
 
 	/* ntfs_attrlist_repack() below reads the list up to i_size. */
+	write_lock_irqsave(&attr_ni->size_lock, flags);
 	i_size_write(attr_vi, base_ni->attr_list_size);
+	write_unlock_irqrestore(&attr_ni->size_lock, flags);
 
 	/*
 	 * Reserve the maximum legal list size while the MFT metadata area is
@@ -301,6 +304,10 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 			return retry_err;
 		}
 	}
+
+	write_lock_irqsave(&attr_ni->size_lock, flags);
+	i_size_write(attr_vi, base_ni->attr_list_size);
+	write_unlock_irqrestore(&attr_ni->size_lock, flags);
 
 	if (NInoNonResident(attr_ni) && !NInoAttrListNonResident(base_ni))
 		NInoSetAttrListNonResident(base_ni);
