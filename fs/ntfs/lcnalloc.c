@@ -523,12 +523,20 @@ done:
 
 		if (!used_zone_pos) {
 			/*
-			 * The run at @start_lcn reached the end of the buffer
-			 * or the zone.  A contiguous request gets that run
-			 * alone, not a second one from the zone position.
+			 * Continue a contiguous hinted run on the next bitmap
+			 * page.  If that page has no free cluster, the run
+			 * ends here; do not search other pages or zones.
 			 */
-			if (is_contig && rlpos)
+			if (is_contig && rlpos) {
+				s64 next = bmp_pos + lcn;
+
+				if (lcn == buf_size && next < zone_end &&
+				    vol->lcn_empty_bits_per_page[next >> (PAGE_SHIFT + 3)]) {
+					bmp_pos += buf_size;
+					continue;
+				}
 				goto out;
+			}
 			/*
 			 * Leaving @start_lcn for the zone position starts the
 			 * zone over as if no hint had been given, even if the
