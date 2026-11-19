@@ -742,6 +742,7 @@ err_out:
 
 	if (rollback_reparse)
 		ntfs_delete_reparse_index(ni);
+	ntfs_unhash_inode_attributes(ni);
 	/*
 	 * Free extent MFT records (should not exist any with current
 	 * ntfs_create implementation, but for any case if something will be
