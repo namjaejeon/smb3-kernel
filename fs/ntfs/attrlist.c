@@ -234,7 +234,9 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 		retry_err = ntfs_attrlist_repack(attr_vi, attr_ni,
 					base_ni->attr_list_size, locked_ni);
 		if (retry_err) {
-			ntfs_error(base_ni->vol->sb, "Failed to repack attribute list");
+			if (retry_err != -ENOSPC)
+				ntfs_error(base_ni->vol->sb,
+					   "Failed to repack attribute list");
 			iput(attr_vi);
 			return retry_err;
 		}
@@ -243,16 +245,18 @@ int ntfs_attrlist_update_locked(struct ntfs_inode *base_ni,
 				attr_ni, base_ni->attr_list_size,
 				HOLES_NO, locked_ni);
 		if (retry_err) {
-			ntfs_error(base_ni->vol->sb,
-				   "Failed to resize attribute list after repack");
+			if (retry_err != -ENOSPC)
+				ntfs_error(base_ni->vol->sb,
+					   "Failed to resize attribute list after repack");
 			iput(attr_vi);
 			return retry_err;
 		}
 	} else if (err) {
 		iput(attr_vi);
-		ntfs_error(base_ni->vol->sb,
-			   "Failed to truncate attribute list of inode %#llx",
-			   (long long)base_ni->mft_no);
+		if (err != -ENOSPC)
+			ntfs_error(base_ni->vol->sb,
+				   "Failed to truncate attribute list of inode %#llx",
+				   (long long)base_ni->mft_no);
 		return err;
 	}
 

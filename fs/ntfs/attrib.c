@@ -3101,7 +3101,8 @@ retry:
 		/* Add attribute list not present, add it and retry. */
 		err = ntfs_inode_add_attrlist(ni);
 		if (err) {
-			ntfs_error(sb, "Failed to add attribute list");
+			if (err != -ENOSPC)
+				ntfs_error(sb, "Failed to add attribute list");
 			goto err_out;
 		}
 		goto retry;
@@ -3111,7 +3112,8 @@ retry:
 	/* Allocate new extent. */
 	err = ntfs_mft_record_alloc(ni->vol, 0, &attr_ni, ni, NULL, -1);
 	if (err) {
-		ntfs_error(sb, "Failed to allocate extent record");
+		if (err != -ENOSPC)
+			ntfs_error(sb, "Failed to allocate extent record");
 		goto err_out;
 	}
 	unmap_mft_record(attr_ni);
@@ -3125,7 +3127,8 @@ add_attr_record:
 			if (offset == -ENOSPC && can_be_non_resident)
 				goto add_non_resident;
 			err = offset;
-			ntfs_error(sb, "Failed to add resident attribute");
+			if (err != -ENOSPC)
+				ntfs_error(sb, "Failed to add resident attribute");
 			goto free_err_out;
 		}
 		return 0;
@@ -3137,7 +3140,8 @@ add_non_resident:
 			name_len, 0, 8, 0);
 	if (offset < 0) {
 		err = offset;
-		ntfs_error(sb, "Failed to add non resident attribute");
+		if (err != -ENOSPC)
+			ntfs_error(sb, "Failed to add non resident attribute");
 		goto free_err_out;
 	}
 
@@ -3155,10 +3159,17 @@ add_non_resident:
 	attr_ni = NTFS_I(attr_vi);
 
 	/* Resize and set attribute value. */
-	if (ntfs_attr_truncate(attr_ni, size) ||
-		(val && (ntfs_inode_attr_pwrite(attr_vi, 0, size, val, false) != size))) {
-		err = -EIO;
-		ntfs_error(sb, "Failed to initialize just added attribute");
+	err = ntfs_attr_truncate(attr_ni, size);
+	if (!err && val) {
+		s64 written;
+
+		written = ntfs_inode_attr_pwrite(attr_vi, 0, size, val, false);
+		if (written != size)
+			err = written < 0 ? (int)written : -EIO;
+	}
+	if (err) {
+		if (err != -ENOSPC)
+			ntfs_error(sb, "Failed to initialize just added attribute");
 		if (ntfs_attr_rm(attr_ni)) {
 			ntfs_error(sb, "Failed to remove just added attribute");
 		} else {
@@ -3771,7 +3782,8 @@ int ntfs_attr_record_move_away(struct ntfs_attr_search_ctx *ctx, int extra)
 	ni = NULL;
 	err = ntfs_mft_record_alloc(base_ni->vol, 0, &ni, base_ni, NULL, -1);
 	if (err) {
-		ntfs_error(sb, "Couldn't allocate MFT record, err : %d", err);
+		if (err != -ENOSPC)
+			ntfs_error(sb, "Couldn't allocate MFT record, err : %d", err);
 		return err;
 	}
 	unmap_mft_record(ni);
@@ -3846,7 +3858,8 @@ static int ntfs_attr_update_meta(struct attr_record *a, struct ntfs_inode *ni,
 			}
 			err = ntfs_attr_record_move_away(ctx, 8);
 			if (err) {
-				ntfs_error(sb, "Failed to move attribute");
+				if (err != -ENOSPC)
+					ntfs_error(sb, "Failed to move attribute");
 				goto out;
 			}
 
@@ -4124,9 +4137,11 @@ retry:
 					goto put_err_out;
 				}
 				ntfs_attr_put_search_ctx(ctx);
-				if (ntfs_inode_add_attrlist(base_ni)) {
-					ntfs_error(sb, "Can not add attrlist");
-					return -EIO;
+				err = ntfs_inode_add_attrlist(base_ni);
+				if (err) {
+					if (err != -ENOSPC)
+						ntfs_error(sb, "Can not add attrlist");
+					return err;
 				}
 				goto retry;
 			}
@@ -4257,7 +4272,8 @@ retry:
 					    ni->type == AT_DATA &&
 					    ni->name == AT_UNNAMED ? stop_vcn : -1);
 		if (err) {
-			ntfs_error(sb, "Failed to allocate extent record");
+			if (err != -ENOSPC)
+				ntfs_error(sb, "Failed to allocate extent record");
 			goto put_err_out;
 		}
 		unmap_mft_record(ext_ni);
@@ -5277,10 +5293,10 @@ attr_resize_again:
 
 		err = ntfs_inode_free_space(base_ni, sizeof(struct attr_record));
 		if (err) {
-			err = -ENOSPC;
-			ntfs_error(sb,
-				"Couldn't free space in the MFT record to make attribute list non resident");
-			return err;
+			if (err != -ENOSPC)
+				ntfs_error(sb,
+					   "Couldn't free space in the MFT record to make attribute list non resident");
+			return -ENOSPC;
 		}
 		err = ntfs_attrlist_update(base_ni);
 		if (err)
@@ -5325,7 +5341,8 @@ attr_resize_again:
 	/* Allocate new mft record. */
 	err = ntfs_mft_record_alloc(base_ni->vol, 0, &ext_ni, base_ni, NULL, -1);
 	if (err) {
-		ntfs_error(sb, "Couldn't allocate MFT record");
+		if (err != -ENOSPC)
+			ntfs_error(sb, "Couldn't allocate MFT record");
 		goto put_err_out;
 	}
 	unmap_mft_record(ext_ni);

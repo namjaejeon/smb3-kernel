@@ -1460,8 +1460,9 @@ alloc_cluster:
 				true, false, false);
 		if (IS_ERR(rl2)) {
 			up_write(&mftbmp_ni->runlist.lock);
-			ntfs_error(vol->sb,
-					"Failed to allocate a cluster for the mft bitmap.");
+			if (PTR_ERR(rl2) != -ENOSPC)
+				ntfs_error(vol->sb,
+					   "Failed to allocate a cluster for the mft bitmap.");
 			return PTR_ERR(rl2);
 		}
 		/* The adjacent cluster may have become available while unlocked. */
@@ -1891,9 +1892,10 @@ static int ntfs_mft_data_extend_allocation_nolock(struct ntfs_volume *vol)
 		if (!IS_ERR(alloc_rl))
 			break;
 		if (PTR_ERR(alloc_rl) != -ENOSPC || nr == min_nr) {
-			ntfs_error(vol->sb,
-				"Failed to allocate the minimal number of clusters (%lli) for the mft data attribute.",
-				nr);
+			if (PTR_ERR(alloc_rl) != -ENOSPC)
+				ntfs_error(vol->sb,
+					   "Failed to allocate the minimal number of clusters (%lli) for the mft data attribute.",
+					   nr);
 			return PTR_ERR(alloc_rl);
 		}
 		/*
@@ -2616,7 +2618,9 @@ have_alloc_rec:
 				err = ntfs_mft_data_extend_allocation_nolock(vol);
 
 			if (unlikely(err)) {
-				ntfs_error(vol->sb, "Failed to extend mft data allocation.");
+				if (err != -ENOSPC)
+					ntfs_error(vol->sb,
+						   "Failed to extend mft data allocation.");
 				goto undo_mftbmp_alloc_nolock;
 			}
 			read_lock_irqsave(&mft_ni->size_lock, flags);
