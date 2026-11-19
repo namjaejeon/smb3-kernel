@@ -111,10 +111,11 @@ static s64 max_empty_bit_range(const unsigned char *buf, int start, int end)
 }
 
 /*
- * ntfs_cluster_alloc - allocate clusters on an ntfs volume
+ * ntfs_cluster_alloc_core - allocate clusters on an ntfs volume
  * @vol:		mounted ntfs volume on which to allocate clusters
  * @start_vcn:		vcn of the first allocated cluster
  * @count:		number of clusters to allocate
+ * @min_count:		minimum acceptable allocation
  * @start_lcn:		starting lcn at which to allocate the clusters or -1 if none
  * @zone:		zone from which to allocate (MFT_ZONE or DATA_ZONE)
  * @is_extension:	if true, the caller is extending an attribute
@@ -174,16 +175,14 @@ static s64 max_empty_bit_range(const unsigned char *buf, int start, int end)
  * Return: Runlist describing the allocated cluster(s) on success, error pointer
  *         on failure.
  */
-struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 start_vcn,
-		const s64 count, const s64 start_lcn,
-		const int zone,
-		const bool is_extension,
-		const bool is_contig,
-		const bool is_dealloc)
+static struct runlist_element *ntfs_cluster_alloc_core(struct ntfs_volume *vol,
+		const s64 start_vcn, const s64 count, const s64 min_count,
+		const s64 start_lcn, const int zone, const bool is_extension,
+		const bool is_contig, const bool is_dealloc)
 {
 	s64 zone_start, zone_end, bmp_pos, bmp_initial_pos, last_read_pos, lcn;
 	s64 prev_lcn = 0, prev_run_len = 0, mft_zone_size;
-	s64 clusters, free_clusters;
+	s64 clusters, free_clusters, allocation_count;
 	loff_t i_size;
 	struct inode *lcnbmp_vi;
 	struct runlist_element *rl = NULL;
@@ -220,7 +219,7 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 st
 	if (is_dealloc == false)
 		free_clusters -= atomic64_read(&vol->dirty_clusters);
 
-	if (free_clusters < count) {
+	if (free_clusters < min_count) {
 		err = -ENOSPC;
 		goto out_restore;
 	}
@@ -289,7 +288,8 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 st
 	bmp_pos = bmp_initial_pos = zone_start;
 
 	/* Loop until all clusters are allocated, i.e. clusters == 0. */
-	clusters = count;
+	allocation_count = min_t(s64, count, free_clusters);
+	clusters = allocation_count;
 	rlpos = rlsize = 0;
 	mapping = lcnbmp_vi->i_mapping;
 	/*
@@ -788,7 +788,7 @@ out:
 
 		if (err == -ENOSPC)
 			ntfs_debug("Not enough space to complete allocation, err -ENOSPC, first free lcn 0x%llx, could allocate up to 0x%llx clusters.",
-					rl[0].lcn, count - clusters);
+					rl[0].lcn, allocation_count - clusters);
 		/* Deallocate all allocated clusters. */
 		ntfs_debug("Attempting rollback...");
 		err2 = ntfs_cluster_free_from_rl_nolock(vol, rl);
@@ -809,6 +809,24 @@ out_restore:
 	memalloc_nofs_restore(memalloc_flags);
 
 	return err < 0 ? ERR_PTR(err) : rl;
+}
+
+struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol,
+		const s64 start_vcn, const s64 count, const s64 start_lcn,
+		const int zone, const bool is_extension, const bool is_contig,
+		const bool is_dealloc)
+{
+	return ntfs_cluster_alloc_core(vol, start_vcn, count, count,
+			start_lcn, zone, is_extension, is_contig,
+			is_dealloc);
+}
+
+struct runlist_element *ntfs_cluster_alloc_data_partial(struct ntfs_volume *vol,
+		s64 start_vcn, s64 count, s64 start_lcn, bool is_dealloc)
+{
+	return ntfs_cluster_alloc_core(vol, start_vcn, count, 1,
+			start_lcn, DATA_ZONE, false, true,
+			is_dealloc);
 }
 
 /*
