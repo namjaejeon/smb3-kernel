@@ -454,7 +454,6 @@ static int ntfs_non_resident_dealloc_clusters(struct ntfs_inode *ni)
 		}
 	}
 
-	ntfs_release_dirty_clusters(ni->vol, ni->i_dealloc_clusters);
 	ntfs_attr_put_search_ctx(actx);
 	return err;
 }
@@ -2542,6 +2541,8 @@ void ntfs_evict_big_inode(struct inode *vi)
 	}
 
 release:
+	/* Delayed runs that never got clusters go away with the inode. */
+	ntfs_release_dirty_clusters(ni->vol, ni->i_dealloc_clusters);
 	clear_inode(vi);
 	__ntfs_clear_inode(ni);
 
