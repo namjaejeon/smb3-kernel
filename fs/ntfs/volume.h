@@ -16,6 +16,7 @@
 #include <linux/uidgid.h>
 #include <linux/workqueue.h>
 #include <linux/errseq.h>
+#include <linux/math64.h>
 
 #include "layout.h"
 
@@ -265,6 +266,20 @@ DEFINE_NVOL_BIT_OPS(MftBootstrap)
 DEFINE_NVOL_BIT_OPS(StreamsWindows)
 DEFINE_NVOL_BIT_OPS(Unmounting)
 
+static inline s64 ntfs_available_clusters(struct ntfs_volume *vol)
+{
+	return atomic64_read(&vol->free_clusters) -
+		atomic64_read(&vol->dirty_clusters);
+}
+
+static inline s64 ntfs_delalloc_limit(struct ntfs_volume *vol, s64 free)
+{
+	s64 allowance = max_t(s64, div_u64(vol->nr_clusters, 20), 1);
+
+	free = max_t(s64, free, 0);
+	return max_t(s64, min(free - allowance, div_s64(2 * free, 3)), 0);
+}
+
 static inline void ntfs_inc_free_clusters(struct ntfs_volume *vol, s64 nr)
 {
 	if (!NVolFreeClusterKnown(vol))
@@ -316,6 +331,6 @@ static __always_inline void ntfs_release_dirty_clusters(struct ntfs_volume *vol,
 	} while (!atomic64_try_cmpxchg(&vol->dirty_clusters, &dirty, remaining));
 }
 
-s64 ntfs_available_clusters_count(struct ntfs_volume *vol, s64 nr_clusters);
+s64 ntfs_reserve_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters);
 s64 get_nr_free_clusters(struct ntfs_volume *vol);
 #endif /* _LINUX_NTFS_VOLUME_H */
