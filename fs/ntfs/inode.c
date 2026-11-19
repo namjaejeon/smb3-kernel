@@ -3401,10 +3401,12 @@ int ntfs_inode_add_attrlist(struct ntfs_inode *ni)
 	/* Free space if there is not enough it for $ATTRIBUTE_LIST. */
 	if (le32_to_cpu(ni_mrec->bytes_allocated) -
 			le32_to_cpu(ni_mrec->bytes_in_use) < attr_al_len) {
-		if (ntfs_inode_free_space(ni, (int)attr_al_len)) {
+		err = ntfs_inode_free_space(ni, (int)attr_al_len);
+		if (err) {
 			/* Failed to free space. */
+			if (err != -ENOSPC)
+				ntfs_error(ni->vol->sb, "Failed to free space for attrlist");
 			err = -ENOSPC;
-			ntfs_error(ni->vol->sb, "Failed to free space for attrlist");
 			goto rollback;
 		}
 	}
@@ -3413,7 +3415,8 @@ int ntfs_inode_add_attrlist(struct ntfs_inode *ni)
 	err = ntfs_resident_attr_record_add(ni, AT_ATTRIBUTE_LIST, AT_UNNAMED, 0,
 					    NULL, al_len, 0);
 	if (err < 0) {
-		ntfs_error(ni->vol->sb, "Couldn't add $ATTRIBUTE_LIST to MFT");
+		if (err != -ENOSPC)
+			ntfs_error(ni->vol->sb, "Couldn't add $ATTRIBUTE_LIST to MFT");
 		goto rollback;
 	}
 	free_empty_extents = false;
@@ -3764,7 +3767,8 @@ retry:
 		/* Move away attribute. */
 		err = ntfs_attr_record_move_away(ctx, 0);
 		if (err) {
-			ntfs_error(sb, "Failed to move out attribute #2");
+			if (err != -ENOSPC)
+				ntfs_error(sb, "Failed to move out attribute #2");
 			break;
 		}
 		freed += record_size;

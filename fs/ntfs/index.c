@@ -1111,7 +1111,8 @@ static int ntfs_ibm_add(struct ntfs_index_context *icx)
 	ret = ntfs_attr_add(icx->idx_ni, AT_BITMAP, icx->name, icx->name_len,
 			    bmp, sizeof(bmp));
 	if (ret) {
-		ntfs_error(icx->idx_ni->vol->sb, "Failed to add AT_BITMAP");
+		if (ret != -ENOSPC)
+			ntfs_error(icx->idx_ni->vol->sb, "Failed to add AT_BITMAP");
 		return ret;
 	}
 
@@ -1142,7 +1143,9 @@ static int ntfs_ibm_modify(struct ntfs_index_context *icx, s64 vcn, int set)
 		if (bmp_ni->data_size < bpos + 1) {
 			ret = ntfs_attr_truncate(bmp_ni, (bmp_ni->data_size + 8) & ~7);
 			if (ret) {
-				ntfs_error(icx->idx_ni->vol->sb, "Failed to truncate AT_BITMAP");
+				if (ret != -ENOSPC)
+					ntfs_error(icx->idx_ni->vol->sb,
+						   "Failed to truncate AT_BITMAP");
 				goto err;
 			}
 			i_size_write(bmp_vi, (loff_t)bmp_ni->data_size);
@@ -1353,7 +1356,9 @@ static int ntfs_ia_add(struct ntfs_index_context *icx)
 		ret = ntfs_attr_add(icx->idx_ni, AT_INDEX_ALLOCATION, icx->name,
 					icx->name_len, NULL, 0);
 		if (ret) {
-			ntfs_error(icx->idx_ni->vol->sb, "Failed to add AT_INDEX_ALLOCATION");
+			if (ret != -ENOSPC)
+				ntfs_error(icx->idx_ni->vol->sb,
+					   "Failed to add AT_INDEX_ALLOCATION");
 			return ret;
 		}
 	}
@@ -1571,7 +1576,7 @@ static int ntfs_ir_make_space(struct ntfs_index_context *icx, int data_size)
 		ret = ntfs_ir_reparent(icx);
 		if (!ret)
 			ret = -EAGAIN;
-		else
+		else if (ret != -ENOSPC)
 			ntfs_error(icx->idx_ni->vol->sb, "Failed to modify INDEX_ROOT");
 	}
 
