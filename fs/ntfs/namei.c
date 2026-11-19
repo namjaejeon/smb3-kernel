@@ -407,7 +407,7 @@ static int ntfs_sd_add_everyone(struct ntfs_inode *ni)
 
 	ret = ntfs_attr_add(ni, AT_SECURITY_DESCRIPTOR, AT_UNNAMED, 0, (u8 *)sd,
 			sd_len);
-	if (ret)
+	if (ret && ret != -ENOSPC)
 		ntfs_error(ni->vol->sb, "Failed to add SECURITY_DESCRIPTOR\n");
 
 	kfree(sd);
@@ -564,7 +564,8 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 	err = ntfs_attr_add(ni, AT_STANDARD_INFORMATION, AT_UNNAMED, 0, (u8 *)si,
 			si_len);
 	if (err) {
-		ntfs_error(sb, "Failed to add STANDARD_INFORMATION attribute.\n");
+		if (err != -ENOSPC)
+			ntfs_error(sb, "Failed to add STANDARD_INFORMATION attribute.\n");
 		goto err_out;
 	}
 
@@ -607,7 +608,8 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 		err = ntfs_attr_add(ni, AT_INDEX_ROOT, I30, 4, (u8 *)ir, ir_len);
 		if (err) {
 			kfree(ir);
-			ntfs_error(vi->i_sb, "Failed to add struct index_root attribute.\n");
+			if (err != -ENOSPC)
+				ntfs_error(vi->i_sb, "Failed to add struct index_root attribute.\n");
 			goto err_out;
 		}
 		kfree(ir);
@@ -618,7 +620,8 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 		/* Add DATA attribute to inode. */
 		err = ntfs_attr_add(ni, AT_DATA, AT_UNNAMED, 0, NULL, 0);
 		if (err) {
-			ntfs_error(dir_ni->vol->sb, "Failed to add DATA attribute.\n");
+			if (err != -ENOSPC)
+				ntfs_error(dir_ni->vol->sb, "Failed to add DATA attribute.\n");
 			goto err_out;
 		}
 		rollback_data = true;
@@ -685,7 +688,8 @@ static struct ntfs_inode *__ntfs_create(const struct mnt_idmap *idmap, struct in
 	/* Add FILE_NAME attribute to inode. */
 	err = ntfs_attr_add(ni, AT_FILE_NAME, AT_UNNAMED, 0, (u8 *)fn, fn_len);
 	if (err) {
-		ntfs_error(sb, "Failed to add FILE_NAME attribute.\n");
+		if (err != -ENOSPC)
+			ntfs_error(sb, "Failed to add FILE_NAME attribute.\n");
 		goto err_out;
 	}
 
@@ -1307,7 +1311,8 @@ static int __ntfs_link(struct ntfs_inode *ni, struct ntfs_inode *dir_ni,
 	/* Add FILE_NAME attribute to inode. */
 	err = ntfs_attr_add(ni, AT_FILE_NAME, AT_UNNAMED, 0, (u8 *)fn, fn_len);
 	if (err) {
-		ntfs_error(sb, "Failed to add FILE_NAME attribute.\n");
+		if (err != -ENOSPC)
+			ntfs_error(sb, "Failed to add FILE_NAME attribute.\n");
 		/* Try to remove just added attribute from index. */
 		if (ntfs_index_remove(dir_ni, fn, fn_len))
 			goto rollback_failed;
@@ -1639,7 +1644,8 @@ static int ntfs_link(struct dentry *old_dentry, struct inode *dir,
 		mutex_unlock(&dir_ni->mrec_lock);
 		mutex_unlock(&ni->mrec_lock);
 		iput(vi);
-		pr_err("failed to create link, err = %d\n", err);
+		if (err != -ENOSPC)
+			pr_err("failed to create link, err = %d\n", err);
 		goto out;
 	}
 
