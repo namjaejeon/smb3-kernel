@@ -111,15 +111,20 @@ static s64 max_empty_bit_range(const unsigned char *buf, int start, int end)
 }
 
 /*
- * ntfs_cluster_alloc - allocate clusters on an ntfs volume
+ * ntfs_cluster_alloc_core - allocate clusters on an ntfs volume
  * @vol:		mounted ntfs volume on which to allocate clusters
  * @start_vcn:		vcn of the first allocated cluster
  * @count:		number of clusters to allocate
+ * @min_count:		fail with -ENOSPC if fewer clusters are available
  * @start_lcn:		starting lcn at which to allocate the clusters or -1 if none
  * @zone:		zone from which to allocate (MFT_ZONE or DATA_ZONE)
  * @is_extension:	if true, the caller is extending an attribute
  * @is_contig:		if true, require contiguous allocation
  * @is_dealloc:		if true, the allocation is for deallocation purposes
+ *
+ * If at least @min_count but fewer than @count clusters are available, only the
+ * available clusters are requested.  @min_count is not a lower limit for the
+ * result: a contiguous request returns a single run, which can be shorter.
  *
  * Allocate @count clusters preferably starting at cluster @start_lcn or at the
  * current allocator position if @start_lcn is -1, on the mounted ntfs volume
@@ -174,16 +179,14 @@ static s64 max_empty_bit_range(const unsigned char *buf, int start, int end)
  * Return: Runlist describing the allocated cluster(s) on success, error pointer
  *         on failure.
  */
-struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 start_vcn,
-		const s64 count, const s64 start_lcn,
-		const int zone,
-		const bool is_extension,
-		const bool is_contig,
-		const bool is_dealloc)
+static struct runlist_element *ntfs_cluster_alloc_core(struct ntfs_volume *vol,
+		const s64 start_vcn, const s64 count, const s64 min_count,
+		const s64 start_lcn, const int zone, const bool is_extension,
+		const bool is_contig, const bool is_dealloc)
 {
 	s64 zone_start, zone_end, bmp_pos, bmp_initial_pos, last_read_pos, lcn;
 	s64 prev_lcn = 0, prev_run_len = 0, mft_zone_size;
-	s64 clusters, free_clusters;
+	s64 clusters, free_clusters, allocation_count;
 	loff_t i_size;
 	struct inode *lcnbmp_vi;
 	struct runlist_element *rl = NULL;
@@ -220,7 +223,7 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 st
 	if (is_dealloc == false)
 		free_clusters -= atomic64_read(&vol->dirty_clusters);
 
-	if (free_clusters < count) {
+	if (free_clusters < min_count) {
 		err = -ENOSPC;
 		goto out_restore;
 	}
@@ -289,7 +292,8 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol, const s64 st
 	bmp_pos = bmp_initial_pos = zone_start;
 
 	/* Loop until all clusters are allocated, i.e. clusters == 0. */
-	clusters = count;
+	allocation_count = min(count, free_clusters);
+	clusters = allocation_count;
 	rlpos = rlsize = 0;
 	mapping = lcnbmp_vi->i_mapping;
 	/*
@@ -723,6 +727,14 @@ switch_to_data1_zone:		search_zone = 2;
 		} /* done_zones == 7 */
 		ntfs_debug("All zones are finished.");
 		/*
+		 * The largest free run of a bitmap page can end at the end of
+		 * the volume.  The remaining free clusters are then in smaller
+		 * runs on the same page, which a contiguous request does not
+		 * search again.  Return the run that was found.
+		 */
+		if (is_contig && rlpos)
+			goto out;
+		/*
 		 * All zones are finished!  If DATA_ZONE, shrink mft zone.  If
 		 * MFT_ZONE, we have really run out of space.
 		 */
@@ -798,7 +810,7 @@ out:
 
 		if (err == -ENOSPC)
 			ntfs_debug("Not enough space to complete allocation, err -ENOSPC, first free lcn 0x%llx, could allocate up to 0x%llx clusters.",
-					rl[0].lcn, count - clusters);
+					rl[0].lcn, allocation_count - clusters);
 		/* Deallocate all allocated clusters. */
 		ntfs_debug("Attempting rollback...");
 		err2 = ntfs_cluster_free_from_rl_nolock(vol, rl);
@@ -819,6 +831,44 @@ out_restore:
 	memalloc_nofs_restore(memalloc_flags);
 
 	return err < 0 ? ERR_PTR(err) : rl;
+}
+
+/*
+ * ntfs_cluster_alloc - allocate clusters on an ntfs volume
+ *
+ * Fail with -ENOSPC unless @count clusters are available.  With @is_contig the
+ * result is a single run that can be shorter than @count, so the caller must
+ * check its length.  See ntfs_cluster_alloc_core() for the parameters.
+ */
+struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol,
+		const s64 start_vcn, const s64 count, const s64 start_lcn,
+		const int zone, const bool is_extension, const bool is_contig,
+		const bool is_dealloc)
+{
+	return ntfs_cluster_alloc_core(vol, start_vcn, count, count,
+			start_lcn, zone, is_extension, is_contig,
+			is_dealloc);
+}
+
+/*
+ * ntfs_cluster_alloc_data_partial - allocate one run of up to @count clusters
+ * @vol:	mounted ntfs volume on which to allocate clusters
+ * @start_vcn:	vcn of the first allocated cluster
+ * @count:	maximum number of clusters to allocate
+ * @start_lcn:	starting lcn at which to allocate the clusters or -1 if none
+ * @is_dealloc:	if true, the clusters were reserved for delayed allocation
+ *
+ * Unlike ntfs_cluster_alloc(), succeed if at least one cluster is available.
+ * The run can be shorter than @count, so the caller must use its length.
+ *
+ * Return: Runlist with a single run on success, error pointer on failure.
+ */
+struct runlist_element *ntfs_cluster_alloc_data_partial(struct ntfs_volume *vol,
+		s64 start_vcn, s64 count, s64 start_lcn, bool is_dealloc)
+{
+	return ntfs_cluster_alloc_core(vol, start_vcn, count, 1,
+			start_lcn, DATA_ZONE, false, true,
+			is_dealloc);
 }
 
 /*
