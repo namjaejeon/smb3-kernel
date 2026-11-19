@@ -5371,6 +5371,7 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 	struct runlist_element *old_rl = NULL;
 	s64 vcn = vcn_start, lcn, clu_count;
 	s64 lcn_seek_from = -1;
+	bool was_delalloc;
 	int err = 0;
 	size_t new_rl_count, old_rl_count;
 
@@ -5401,6 +5402,7 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 	}
 
 	lcn = ntfs_rl_vcn_to_lcn(rl, vcn);
+	was_delalloc = lcn == LCN_DELALLOC;
 	clu_count = min(max_clu_count, rl->length - (vcn - rl->vcn));
 	if (lcn >= LCN_HOLE) {
 		if (lcn > LCN_DELALLOC ||
@@ -5408,6 +5410,10 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 			*lcn_start = lcn;
 			*lcn_count = clu_count;
 			*balloc = false;
+			goto out;
+		}
+		if (was_delalloc && clu_count > ni->i_dealloc_clusters) {
+			err = -EIO;
 			goto out;
 		}
 	} else {
@@ -5453,7 +5459,7 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 	}
 
 	rlc = ntfs_cluster_alloc(vol, vcn, clu_count, lcn_seek_from, DATA_ZONE,
-			false, true, true);
+			false, true, was_delalloc);
 	if (IS_ERR(rlc)) {
 		err = PTR_ERR(rlc);
 		goto out;
@@ -5467,23 +5473,14 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 			 old_rl_count * sizeof(*old_rl), GFP_NOFS);
 	if (!old_rl) {
 		err = -ENOMEM;
-		if (ntfs_cluster_free_from_rl(vol, rlc)) {
-			ntfs_error(vol->sb,
-				   "Failed to free cluster allocation after runlist backup failure.");
-			NVolSetErrors(vol);
-		}
-		kvfree(rlc);
-		goto out;
+		goto free_alloc;
 	}
 
 	rl = ntfs_runlists_merge(&ni->runlist, rlc, 0, &new_rl_count);
 	if (IS_ERR(rl)) {
 		ntfs_error(vol->sb, "Failed to merge runlists");
 		err = PTR_ERR(rl);
-		if (ntfs_cluster_free_from_rl(vol, rlc))
-			ntfs_error(vol->sb, "Failed to free hot clusters.");
-		kvfree(rlc);
-		goto out;
+		goto free_alloc;
 	}
 	ni->runlist.rl = rl;
 	ni->runlist.count = new_rl_count;
@@ -5502,6 +5499,8 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 		if (err) {
 			int err2;
 
+			if (was_delalloc)
+				ntfs_hold_dirty_clusters(vol, clu_count);
 			err2 = ntfs_cluster_free(ni, vcn, clu_count, ctx);
 			if (err2 < 0 || err2 != clu_count) {
 				ntfs_error(vol->sb,
@@ -5526,6 +5525,8 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 			}
 		}
 	} else {
+		if (was_delalloc)
+			ni->i_dealloc_clusters -= clu_count;
 		VFS_I(ni)->i_blocks += clu_count << (vol->cluster_size_bits - 9);
 		NInoSetRunlistDirty(ni);
 		mark_mft_record_dirty(base_ni);
@@ -5534,6 +5535,15 @@ int ntfs_attr_map_cluster(struct ntfs_inode *ni, s64 vcn_start, s64 *lcn_start,
 	*lcn_start = lcn;
 	*lcn_count = clu_count;
 	*balloc = true;
+	goto out;
+free_alloc:
+	if (was_delalloc)
+		ntfs_hold_dirty_clusters(vol, clu_count);
+	if (ntfs_cluster_free_from_rl(vol, rlc)) {
+		ntfs_error(vol->sb, "Failed to free cluster allocation.");
+		NVolSetErrors(vol);
+	}
+	kvfree(rlc);
 out:
 	kvfree(old_rl);
 	ntfs_attr_put_search_ctx(ctx);

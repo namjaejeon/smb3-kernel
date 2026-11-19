@@ -308,10 +308,12 @@ static __always_inline void ntfs_hold_dirty_clusters(struct ntfs_volume *vol, s6
 
 static __always_inline void ntfs_release_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters)
 {
-	if (atomic64_read(&vol->dirty_clusters) < nr_clusters)
-		atomic64_set(&vol->dirty_clusters, 0);
-	else
-		atomic64_sub(nr_clusters, &vol->dirty_clusters);
+	s64 dirty = atomic64_read(&vol->dirty_clusters);
+	s64 remaining;
+
+	do {
+		remaining = max_t(s64, dirty - nr_clusters, 0);
+	} while (!atomic64_try_cmpxchg(&vol->dirty_clusters, &dirty, remaining));
 }
 
 s64 ntfs_available_clusters_count(struct ntfs_volume *vol, s64 nr_clusters);
