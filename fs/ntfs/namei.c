@@ -796,6 +796,7 @@ err_out:
 	    ntfs_attr_remove(ni, AT_ATTRIBUTE_LIST, AT_UNNAMED, 0,
 			     &rollback_al_vi))
 		ntfs_error(sb, "Failed to roll back ATTRIBUTE_LIST attribute.");
+	ntfs_unhash_inode_attributes(ni);
 	/*
 	 * Free extent MFT records (should not exist any with current
 	 * ntfs_create implementation, but for any case if something will be
