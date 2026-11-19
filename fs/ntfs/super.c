@@ -2428,26 +2428,35 @@ s64 get_nr_free_clusters(struct ntfs_volume *vol)
 /*
  * @nr_clusters is the number of clusters requested for allocation.
  *
- * Return the number of clusters available for allocation within
- * the range of @nr_clusters, which is counts that considered
- * for delayed allocation.
+ * Reserve up to @nr_clusters for delayed allocation and return the charge.
+ * Return zero when the caller must allocate immediately instead.
  */
-s64 ntfs_available_clusters_count(struct ntfs_volume *vol, s64 nr_clusters)
+s64 ntfs_reserve_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters)
 {
-	s64 free_clusters;
+	s64 free_clusters, dirty_clusters, reserved;
 
-	/* wait event */
+	if (nr_clusters <= 0) {
+		ntfs_error(vol->sb, "Invalid delayed allocation request (%lld clusters).",
+				(long long)nr_clusters);
+		return -EINVAL;
+	}
 	if (!NVolFreeClusterKnown(vol))
 		wait_event(vol->free_waitq, NVolFreeClusterKnown(vol));
 
-	free_clusters = atomic64_read(&vol->free_clusters) -
-		atomic64_read(&vol->dirty_clusters);
-	if (free_clusters <= 0)
-		return -ENOSPC;
-	else if (free_clusters < nr_clusters)
-		nr_clusters = free_clusters;
-
-	return nr_clusters;
+	down_read(&vol->lcnbmp_lock);
+	do {
+		dirty_clusters = atomic64_read(&vol->dirty_clusters);
+		free_clusters = atomic64_read(&vol->free_clusters);
+		reserved = ntfs_delalloc_limit(vol, free_clusters) - dirty_clusters;
+		if (reserved <= 0) {
+			up_read(&vol->lcnbmp_lock);
+			return 0;
+		}
+		reserved = min(nr_clusters, reserved);
+	} while (atomic64_cmpxchg(&vol->dirty_clusters, dirty_clusters,
+			dirty_clusters + reserved) != dirty_clusters);
+	up_read(&vol->lcnbmp_lock);
+	return reserved;
 }
 
 /*

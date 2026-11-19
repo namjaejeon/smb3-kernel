@@ -12,6 +12,8 @@
 #include "ntfs.h"
 #include "iomap.h"
 
+#define NTFS_IOMAP_NEED_ALLOC	1
+
 static void ntfs_iomap_put_folio_non_resident(struct inode *inode, loff_t pos,
 					      unsigned int len, struct folio *folio)
 {
@@ -358,6 +360,58 @@ static int ntfs_zero_range(struct inode *inode, loff_t offset, loff_t length)
 				NULL);
 }
 
+void ntfs_maybe_writeback_delalloc(struct ntfs_volume *vol)
+{
+	s64 free, dirty;
+
+	if (!NVolFreeClusterKnown(vol))
+		return;
+	free = atomic64_read(&vol->free_clusters);
+	dirty = atomic64_read(&vol->dirty_clusters);
+	if (dirty > 0 && (free - dirty < dirty ||
+			  dirty >= ntfs_delalloc_limit(vol, free)))
+		try_to_writeback_inodes_sb(vol->sb, WB_REASON_FS_FREE_SPACE);
+}
+
+/* Called with the base MFT record locked and the runlist write locked. */
+static s64 ntfs_insert_delalloc(struct ntfs_inode *ni, s64 vcn, s64 count)
+{
+	struct ntfs_volume *vol = ni->vol;
+	struct runlist_element *rl, *new;
+	s64 reserved;
+	size_t nr;
+	int err;
+
+	reserved = ntfs_reserve_dirty_clusters(vol, count);
+	if (reserved <= 0)
+		return reserved;
+	new = kmalloc_array(2, sizeof(*new), GFP_NOFS);
+	if (!new) {
+		err = -ENOMEM;
+		goto release;
+	}
+	new[0] = (struct runlist_element) {
+		.vcn = vcn, .lcn = LCN_DELALLOC, .length = reserved,
+	};
+	new[1] = (struct runlist_element) {
+		.vcn = vcn + reserved, .lcn = LCN_RL_NOT_MAPPED,
+	};
+	rl = ntfs_runlists_merge(&ni->runlist, new, 0, &nr);
+	if (IS_ERR(rl)) {
+		ntfs_error(vol->sb, "Failed to merge runlists");
+		err = PTR_ERR(rl);
+		kfree(new);
+		goto release;
+	}
+	ni->runlist.rl = rl;
+	ni->runlist.count = nr;
+	ni->i_dealloc_clusters += reserved;
+	return reserved;
+release:
+	ntfs_release_dirty_clusters(vol, reserved);
+	return err;
+}
+
 static int ntfs_write_simple_iomap_begin_non_resident(struct inode *inode, loff_t offset,
 						      loff_t length, struct iomap *iomap)
 {
@@ -366,7 +420,7 @@ static int ntfs_write_simple_iomap_begin_non_resident(struct inode *inode, loff_
 			ntfs_base_inode(ni) : ni;
 	struct ntfs_volume *vol = ni->vol;
 	loff_t vcn_ofs, rl_length;
-	struct runlist_element *rl, *rlc;
+	struct runlist_element *rl;
 	bool is_retry = false;
 	int err = 0, map_err = 0;
 	s64 vcn, lcn;
@@ -422,7 +476,7 @@ remap_rl:
 	}
 
 	max_clu_count = min(max_clu_count, rl->length - (vcn - rl->vcn));
-	if (max_clu_count == 0) {
+	if (max_clu_count <= 0 || lcn < LCN_HOLE) {
 		ntfs_error(inode->i_sb,
 				"runlist(vcn : %lld, length : %lld) is corrupted\n",
 				rl->vcn, rl->length);
@@ -436,57 +490,25 @@ remap_rl:
 
 	if (lcn <= LCN_DELALLOC) {
 		if (lcn < LCN_DELALLOC) {
-			max_clu_count =
-				ntfs_available_clusters_count(vol, max_clu_count);
+			max_clu_count = ntfs_insert_delalloc(ni, vcn, max_clu_count);
 			if (max_clu_count < 0) {
 				err = max_clu_count;
 				up_write(&ni->runlist.lock);
 				mutex_unlock(&mrec_ni->mrec_lock);
 				return err;
 			}
+			if (!max_clu_count) {
+				up_write(&ni->runlist.lock);
+				mutex_unlock(&mrec_ni->mrec_lock);
+				return NTFS_IOMAP_NEED_ALLOC;
+			}
 		}
 
 		iomap->type = IOMAP_DELALLOC;
 		iomap->addr = IOMAP_NULL_ADDR;
 
-		if (lcn <= LCN_HOLE) {
-			size_t new_rl_count;
-
-			rlc = kmalloc(sizeof(struct runlist_element) * 2,
-					GFP_NOFS);
-			if (!rlc) {
-				up_write(&ni->runlist.lock);
-				mutex_unlock(&mrec_ni->mrec_lock);
-				return -ENOMEM;
-			}
-
-			rlc->vcn = vcn;
-			rlc->lcn = LCN_DELALLOC;
-			rlc->length = max_clu_count;
-
-			rlc[1].vcn = vcn + max_clu_count;
-			rlc[1].lcn = LCN_RL_NOT_MAPPED;
-			rlc[1].length = 0;
-
-			rl = ntfs_runlists_merge(&ni->runlist, rlc, 0,
-					&new_rl_count);
-			if (IS_ERR(rl)) {
-				ntfs_error(vol->sb, "Failed to merge runlists");
-				up_write(&ni->runlist.lock);
-				mutex_unlock(&mrec_ni->mrec_lock);
-				kfree(rlc);
-				return PTR_ERR(rl);
-			}
-
-			ni->runlist.rl = rl;
-			ni->runlist.count = new_rl_count;
-			ni->i_dealloc_clusters += max_clu_count;
-		}
 		up_write(&ni->runlist.lock);
 		mutex_unlock(&mrec_ni->mrec_lock);
-
-		if (lcn < LCN_DELALLOC)
-			ntfs_hold_dirty_clusters(vol, max_clu_count);
 
 		rl_length = ntfs_cluster_to_bytes(vol, max_clu_count);
 		if (length > rl_length - vcn_ofs)
@@ -528,10 +550,8 @@ remap_rl:
 
 			if (err == -EPERM)
 				err = 0;
-			if (err) {
-				ntfs_release_dirty_clusters(vol, max_clu_count);
+			if (err)
 				return err;
-			}
 		}
 	} else {
 		up_write(&ni->runlist.lock);
@@ -554,6 +574,7 @@ remap_rl:
 #define NTFS_IOMAP_FLAGS_DIO		BIT(2)
 #define	NTFS_IOMAP_FLAGS_MKWRITE	BIT(3)
 #define	NTFS_IOMAP_FLAGS_WRITEBACK	BIT(4)
+#define NTFS_IOMAP_FLAGS_NODELALLOC	BIT(5)
 
 static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 		loff_t offset, loff_t length, unsigned int flags,
@@ -573,12 +594,14 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 	vcn = ntfs_bytes_to_cluster(vol, offset);
 	vcn_ofs = ntfs_bytes_to_cluster_off(vol, offset);
 
-	update_mp = ntfs_iomap_flags & (NTFS_IOMAP_FLAGS_DIO | NTFS_IOMAP_FLAGS_MKWRITE) ||
+	update_mp = ntfs_iomap_flags & (NTFS_IOMAP_FLAGS_DIO |
+			NTFS_IOMAP_FLAGS_MKWRITE | NTFS_IOMAP_FLAGS_NODELALLOC) ||
 			NInoAttr(ni) || ni->mft_no < FILE_first_user;
 	down_write(&ni->runlist.lock);
 	err = ntfs_attr_map_cluster(ni, vcn, &start_lcn, &lcn_count,
 			max_clu_count, &balloc, update_mp,
-			ntfs_iomap_flags & NTFS_IOMAP_FLAGS_WRITEBACK);
+			ntfs_iomap_flags & NTFS_IOMAP_FLAGS_WRITEBACK,
+			ntfs_iomap_flags & NTFS_IOMAP_FLAGS_NODELALLOC);
 	up_write(&ni->runlist.lock);
 	mutex_unlock(&mrec_ni->mrec_lock);
 	if (err)
@@ -602,7 +625,7 @@ static int ntfs_write_da_iomap_begin_non_resident(struct inode *inode,
 
 	iomap->addr = ntfs_cluster_to_bytes(vol, start_lcn) + vcn_ofs;
 
-	if (balloc == true) {
+	if (balloc && !(ntfs_iomap_flags & NTFS_IOMAP_FLAGS_NODELALLOC)) {
 		if (flags & IOMAP_DIRECT ||
 		    ntfs_iomap_flags & NTFS_IOMAP_FLAGS_MKWRITE) {
 			loff_t end = offset + length;
@@ -733,17 +756,23 @@ static int ntfs_write_iomap_begin_non_resident(struct inode *inode, loff_t offse
 	struct ntfs_inode *ni = NTFS_I(inode);
 	struct ntfs_inode *mrec_ni = ntfs_inode_is_named_stream(ni) ?
 			ntfs_base_inode(ni) : ni;
+	int ret;
+
+	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_BEGIN) {
+		mutex_lock(&mrec_ni->mrec_lock);
+		ret = ntfs_write_simple_iomap_begin_non_resident(inode, offset,
+				length, iomap);
+		if (ret != NTFS_IOMAP_NEED_ALLOC)
+			return ret;
+		if (flags & IOMAP_NOWAIT)
+			return -EAGAIN;
+		ntfs_maybe_writeback_delalloc(ni->vol);
+		ntfs_iomap_flags |= NTFS_IOMAP_FLAGS_NODELALLOC;
+	}
 
 	mutex_lock(&mrec_ni->mrec_lock);
-
-	if (ntfs_iomap_flags & NTFS_IOMAP_FLAGS_BEGIN)
-		return  ntfs_write_simple_iomap_begin_non_resident(inode, offset,
-								   length, iomap);
-	else
-		return ntfs_write_da_iomap_begin_non_resident(inode,
-							      offset, length,
-							      flags, iomap,
-							      ntfs_iomap_flags);
+	return ntfs_write_da_iomap_begin_non_resident(inode, offset, length,
+			flags, iomap, ntfs_iomap_flags);
 }
 
 static int __ntfs_write_iomap_begin(struct inode *inode, loff_t offset,
@@ -775,6 +804,8 @@ static int ntfs_write_iomap_begin(struct inode *inode, loff_t offset,
 				  loff_t length, unsigned int flags,
 				  struct iomap *iomap, struct iomap *srcmap)
 {
+	if (!(flags & IOMAP_NOWAIT))
+		ntfs_maybe_writeback_delalloc(NTFS_I(inode)->vol);
 	return __ntfs_write_iomap_begin(inode, offset, length, flags, iomap,
 			NTFS_IOMAP_FLAGS_BEGIN);
 }

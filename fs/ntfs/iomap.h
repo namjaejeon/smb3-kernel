@@ -12,6 +12,7 @@
 #include "volume.h"
 #include "inode.h"
 
+void ntfs_maybe_writeback_delalloc(struct ntfs_volume *vol);
 DECLARE_IOMAP_ITER_NEXT(ntfs_read_iomap_next);
 DECLARE_IOMAP_ITER_NEXT(ntfs_seek_iomap_next);
 DECLARE_IOMAP_ITER_NEXT(ntfs_page_mkwrite_iomap_next);
