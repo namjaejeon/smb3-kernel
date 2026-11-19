@@ -1571,7 +1571,7 @@ int ntfs_mapping_pairs_build(const struct ntfs_volume *vol, s8 *dst,
 		/* Position at next mapping pairs array element. */
 		dst = dst_next;
 		next_vcn = rl->vcn + length;
-		if (rl->lcn == LCN_DELALLOC && vol->major_ver >= 3)
+		if (rl->lcn == LCN_DELALLOC)
 			de_cnt += length - delta;
 		/* Go to next runlist element. */
 		rl++;
@@ -1622,7 +1622,7 @@ int ntfs_mapping_pairs_build(const struct ntfs_volume *vol, s8 *dst,
 		/* Position at next mapping pairs array element. */
 		dst = dst_next;
 		next_vcn = rl->vcn + length;
-		if (rl->lcn == LCN_DELALLOC && vol->major_ver >= 3)
+		if (rl->lcn == LCN_DELALLOC)
 			de_cnt += length;
 	}
 	/* Success. */
