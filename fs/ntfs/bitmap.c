@@ -194,6 +194,14 @@ int __ntfs_bitmap_set_bits_in_run(struct inode *vi, const s64 start_bit,
 		return -EINVAL;
 
 	/*
+	 * The initial free cluster scan locks each $Bitmap folio, so wait for
+	 * it before locking one here; ntfs_set_lcn_empty_bits() must not wait
+	 * for it with a folio locked.
+	 */
+	if (ni->mft_no == FILE_Bitmap && !NVolFreeClusterKnown(vol))
+		wait_event(vol->free_waitq, NVolFreeClusterKnown(vol));
+
+	/*
 	 * Calculate the indices for the pages containing the first and last
 	 * bits, i.e. @start_bit and @start_bit + @cnt - 1, respectively.
 	 */
