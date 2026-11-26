@@ -1184,6 +1184,41 @@ struct runlist_element *ntfs_rl_find_vcn_nolock(struct runlist_element *rl, cons
 }
 
 /*
+ * ntfs_rl_seek - find a starting point for a linear runlist walk
+ * @runlist:	runlist to search
+ * @vcn:	vcn to find
+ *
+ * Binary search @runlist for the last element whose vcn is at or below @vcn,
+ * so that callers which walk forward from a runlist element, like
+ * ntfs_rl_vcn_to_lcn(), do not need to start from the head of a huge runlist.
+ * If @vcn is beyond the end, return the terminator.  If @vcn is below the
+ * first element, return the head of the runlist.  If there is no runlist,
+ * return NULL.  Unlike __ntfs_attr_find_vcn_nolock(), rl_hint is not updated,
+ * so a read lock is enough.
+ *
+ * Locking: The runlist must be locked on entry.
+ */
+struct runlist_element *ntfs_rl_seek(const struct runlist *runlist, const s64 vcn)
+{
+	struct runlist_element *rl = runlist->rl;
+	size_t lo, hi, mid;
+
+	if (!rl || !runlist->count || vcn < rl[0].vcn)
+		return rl;
+
+	lo = 0;
+	hi = runlist->count - 1;
+	while (lo < hi) {
+		mid = lo + (hi - lo + 1) / 2;
+		if (rl[mid].vcn <= vcn)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+	return &rl[lo];
+}
+
+/*
  * ntfs_get_nr_significant_bytes - get number of bytes needed to store a number
  * @n:		number for which to get the number of bytes for
  *

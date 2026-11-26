@@ -320,7 +320,7 @@ int ntfs_map_runlist(struct ntfs_inode *ni, s64 vcn)
 
 	down_write(&ni->runlist.lock);
 	/* Make sure someone else didn't do the work while we were sleeping. */
-	if (likely(ntfs_rl_vcn_to_lcn(ni->runlist.rl, vcn) <=
+	if (likely(ntfs_rl_vcn_to_lcn(ntfs_rl_seek(&ni->runlist, vcn), vcn) <=
 			LCN_RL_NOT_MAPPED))
 		err = ntfs_map_runlist_nolock(ni, vcn, NULL);
 	up_write(&ni->runlist.lock);
@@ -329,30 +329,26 @@ int ntfs_map_runlist(struct ntfs_inode *ni, s64 vcn)
 
 struct runlist_element *ntfs_attr_vcn_to_rl(struct ntfs_inode *ni, s64 vcn, s64 *lcn)
 {
-	struct runlist_element *rl = ni->runlist.rl;
+	struct runlist_element *rl;
 	int err = 0;
 	bool is_retry = false;
 
-	if (!rl) {
+	if (!ni->runlist.rl) {
 		err = ntfs_attr_map_whole_runlist(ni);
 		if (err)
 			return ERR_PTR(-ENOENT);
-		rl = ni->runlist.rl;
 	}
 
 remap_rl:
 	/* Seek to element containing target vcn. */
-	while (rl->length && rl[1].vcn <= vcn)
-		rl++;
+	rl = ntfs_rl_seek(&ni->runlist, vcn);
 	*lcn = ntfs_rl_vcn_to_lcn(rl, vcn);
 
 	if (*lcn <= LCN_RL_NOT_MAPPED && is_retry == false) {
 		is_retry = true;
 		err = ntfs_map_runlist_nolock(ni, vcn, NULL);
-		if (!err) {
-			rl = ni->runlist.rl;
+		if (!err)
 			goto remap_rl;
-		}
 	}
 
 	/*
@@ -429,7 +425,7 @@ s64 ntfs_attr_vcn_to_lcn_nolock(struct ntfs_inode *ni, const s64 vcn,
 	}
 retry_remap:
 	/* Convert vcn to lcn.  If that fails map the runlist and retry once. */
-	lcn = ntfs_rl_vcn_to_lcn(ni->runlist.rl, vcn);
+	lcn = ntfs_rl_vcn_to_lcn(ntfs_rl_seek(&ni->runlist, vcn), vcn);
 	if (likely(lcn >= LCN_HOLE)) {
 		ntfs_debug("Done, lcn 0x%llx.", (long long)lcn);
 		return lcn;
@@ -443,8 +439,8 @@ retry_remap:
 		if (!write_locked) {
 			up_read(&ni->runlist.lock);
 			down_write(&ni->runlist.lock);
-			if (unlikely(ntfs_rl_vcn_to_lcn(ni->runlist.rl, vcn) !=
-					LCN_RL_NOT_MAPPED)) {
+			lcn = ntfs_rl_vcn_to_lcn(ntfs_rl_seek(&ni->runlist, vcn), vcn);
+			if (unlikely(lcn != LCN_RL_NOT_MAPPED)) {
 				up_write(&ni->runlist.lock);
 				down_read(&ni->runlist.lock);
 				goto retry_remap;
