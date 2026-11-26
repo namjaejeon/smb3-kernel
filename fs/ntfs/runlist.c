@@ -59,23 +59,25 @@ static inline void ntfs_rl_mc(struct runlist_element *dstbase, int dst,
  * @old_size:	number of runlist elements in the original runlist @rl
  * @new_size:	number of runlist elements we need space for
  *
- * As the runlists grow, more memory will be required.  To prevent the
- * kernel having to allocate and reallocate large numbers of small bits of
- * memory, this function returns an entire page of memory.
+ * As the runlists grow, more memory will be required.  Large runlists are
+ * sized in powers of two so that growing them one run at a time, e.g. while
+ * appending to a fragmented file, reuses the existing allocation instead of
+ * copying the whole runlist every time.  Shrinking moves the runlist to a
+ * smaller allocation to give the memory back.
  *
  * It is up to the caller to serialize access to the runlist @rl.
  *
- * N.B.  If the new allocation doesn't require a different number of pages in
- *       memory, the function will return the original pointer.
+ * N.B.  If the existing allocation is large enough, the function will return
+ *       the original pointer.  Elements from @old_size to @new_size are zeroed.
  *
  * On success, return a pointer to the newly allocated, or recycled, memory.
- * On error, return -errno.
+ * On error, return -errno and leave @rl unmodified.
  */
 static inline struct runlist_element *ntfs_rl_realloc_gfp(struct runlist_element *rl,
 		int old_size, int new_size, gfp_t gfp)
 {
 	struct runlist_element *new_rl;
-	size_t new_bytes;
+	size_t new_bytes, alloc_bytes;
 
 	if (old_size < 0 || new_size < 0)
 		return ERR_PTR(-EINVAL);
@@ -86,22 +88,31 @@ static inline struct runlist_element *ntfs_rl_realloc_gfp(struct runlist_element
 	if (check_mul_overflow(new_size, sizeof(*rl), &new_bytes))
 		return ERR_PTR(-EINVAL);
 
-	new_rl = kvzalloc(new_bytes, gfp);
+	alloc_bytes = new_bytes;
+	if (new_bytes > PAGE_SIZE && new_bytes <= INT_MAX / 2)
+		alloc_bytes = roundup_pow_of_two(new_bytes);
+	else if (!new_bytes)
+		alloc_bytes = sizeof(*rl);
+
+	/* kvrealloc() keeps the old buffer when shrinking, so copy instead. */
+	if (rl && new_size < old_size) {
+		new_rl = kvmalloc(alloc_bytes, gfp);
+		if (unlikely(!new_rl))
+			return ERR_PTR(-ENOMEM);
+		memcpy(new_rl, rl, new_bytes);
+		kvfree(rl);
+		return new_rl;
+	}
+
+	new_rl = kvrealloc(rl, alloc_bytes, gfp);
 	if (unlikely(!new_rl))
 		return ERR_PTR(-ENOMEM);
 
-	if (likely(rl != NULL)) {
-		size_t old_bytes;
-
-		if (check_mul_overflow(old_size, sizeof(*rl), &old_bytes)) {
-			kvfree(new_rl);
-			return ERR_PTR(-EINVAL);
-		}
-		if (unlikely(old_bytes > new_bytes))
-			old_bytes = new_bytes;
-		memcpy(new_rl, rl, old_bytes);
-		kvfree(rl);
-	}
+	if (!rl)
+		old_size = 0;
+	if (new_size > old_size)
+		memset(new_rl + old_size, 0,
+		       (new_size - old_size) * sizeof(*new_rl));
 	return new_rl;
 }
 
@@ -117,17 +128,15 @@ struct runlist_element *ntfs_rl_realloc(struct runlist_element *rl,
  * @old_size:	number of runlist elements in the original runlist @rl
  * @new_size:	number of runlist elements we need space for
  *
- * As the runlists grow, more memory will be required.  To prevent the
- * kernel having to allocate and reallocate large numbers of small bits of
- * memory, this function returns an entire page of memory.
+ * This is ntfs_rl_realloc() for callers that cannot handle a failure.
  *
  * This function guarantees that the allocation will succeed.  It will sleep
  * for as long as it takes to complete the allocation.
  *
  * It is up to the caller to serialize access to the runlist @rl.
  *
- * N.B.  If the new allocation doesn't require a different number of pages in
- *       memory, the function will return the original pointer.
+ * N.B.  If the existing allocation is large enough, the function will return
+ *       the original pointer.  Elements from @old_size to @new_size are zeroed.
  *
  * On success, return a pointer to the newly allocated, or recycled, memory.
  * On error, return -errno.
