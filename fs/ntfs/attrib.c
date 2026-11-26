@@ -318,7 +318,7 @@ int ntfs_map_runlist(struct ntfs_inode *ni, s64 vcn)
 
 	down_write(&ni->runlist.lock);
 	/* Make sure someone else didn't do the work while we were sleeping. */
-	if (likely(ntfs_rl_vcn_to_lcn(ni->runlist.rl, vcn) <=
+	if (likely(ntfs_rl_vcn_to_lcn(ntfs_rl_seek(&ni->runlist, vcn), vcn) <=
 			LCN_RL_NOT_MAPPED))
 		err = ntfs_map_runlist_nolock(ni, vcn, NULL);
 	up_write(&ni->runlist.lock);
@@ -340,6 +340,7 @@ struct runlist_element *ntfs_attr_vcn_to_rl(struct ntfs_inode *ni, s64 vcn, s64 
 
 remap_rl:
 	/* Seek to element containing target vcn. */
+	rl = ntfs_rl_seek(&ni->runlist, vcn);
 	while (rl->length && rl[1].vcn <= vcn)
 		rl++;
 	*lcn = ntfs_rl_vcn_to_lcn(rl, vcn);

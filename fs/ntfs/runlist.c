@@ -1174,6 +1174,66 @@ struct runlist_element *ntfs_rl_find_vcn_nolock(struct runlist_element *rl, cons
 	return NULL;
 }
 
+static bool ntfs_rl_count_valid(const struct runlist *runlist)
+{
+	return runlist->rl && runlist->count >= 1 &&
+		!runlist->rl[runlist->count - 1].length;
+}
+
+/*
+ * ntfs_rl_seek - find a starting point for a linear runlist walk
+ * @runlist:	runlist to search
+ * @vcn:	vcn to find
+ *
+ * Binary search @runlist for the last element whose vcn is at or below @vcn,
+ * so that callers which walk forward from a runlist element (e.g.
+ * ntfs_rl_vcn_to_lcn() or ntfs_mapping_pairs_build()) do not need to start
+ * from the head of a huge runlist.  If @vcn is beyond the end, return the
+ * terminator.  If @vcn is below the first element or @runlist->count cannot
+ * be trusted, return the head of the runlist.  Unlike
+ * __ntfs_attr_find_vcn_nolock(), the runlist is not modified, so a read lock
+ * is enough.
+ *
+ * Locking: The runlist must be locked on entry.
+ */
+struct runlist_element *ntfs_rl_seek(const struct runlist *runlist, const s64 vcn)
+{
+	struct runlist_element *rl = runlist->rl;
+	size_t lo, hi, mid;
+
+	if (!ntfs_rl_count_valid(runlist) || vcn < rl[0].vcn)
+		return rl;
+
+	lo = 0;
+	hi = runlist->count - 1;
+	while (lo < hi) {
+		mid = lo + (hi - lo + 1) / 2;
+		if (rl[mid].vcn <= vcn)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+	return &rl[lo];
+}
+
+/*
+ * ntfs_rl_end - return the terminator element of a runlist
+ * @runlist:	runlist to search
+ *
+ * Locking: The runlist must be locked on entry.
+ */
+struct runlist_element *ntfs_rl_end(const struct runlist *runlist)
+{
+	struct runlist_element *rl = runlist->rl;
+
+	if (ntfs_rl_count_valid(runlist))
+		return &rl[runlist->count - 1];
+	if (rl)
+		while (rl->length)
+			rl++;
+	return rl;
+}
+
 /*
  * ntfs_get_nr_significant_bytes - get number of bytes needed to store a number
  * @n:		number for which to get the number of bytes for
