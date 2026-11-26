@@ -327,7 +327,7 @@ int ntfs_map_runlist(struct ntfs_inode *ni, s64 vcn)
 
 	down_write(&ni->runlist.lock);
 	/* Make sure someone else didn't do the work while we were sleeping. */
-	if (likely(ntfs_rl_vcn_to_lcn(ni->runlist.rl, vcn) <=
+	if (likely(ntfs_rl_vcn_to_lcn(ntfs_rl_seek(&ni->runlist, vcn), vcn) <=
 			LCN_RL_NOT_MAPPED))
 		err = ntfs_map_runlist_nolock(ni, vcn, NULL);
 	up_write(&ni->runlist.lock);
@@ -349,6 +349,7 @@ struct runlist_element *ntfs_attr_vcn_to_rl(struct ntfs_inode *ni, s64 vcn, s64 
 
 remap_rl:
 	/* Seek to element containing target vcn. */
+	rl = ntfs_rl_seek(&ni->runlist, vcn);
 	while (rl->length && rl[1].vcn <= vcn)
 		rl++;
 	*lcn = ntfs_rl_vcn_to_lcn(rl, vcn);
@@ -6116,9 +6117,7 @@ static int ntfs_attr_update_mapping_pairs_extent_transacted(
 	has_compressed_size = ntfs_attr_has_compressed_size(ni);
 	if (!ni->runlist.rl)
 		return -EINVAL;
-	next_rl = ni->runlist.rl;
-	while (next_rl->length)
-		next_rl++;
+	next_rl = ntfs_rl_end(&ni->runlist);
 	end_vcn = next_rl->vcn;
 	if (end_vcn < 0)
 		return -EOPNOTSUPP;
@@ -6175,7 +6174,8 @@ static int ntfs_attr_update_mapping_pairs_extent_transacted(
 	if (ni->type == AT_ATTRIBUTE_LIST) {
 		stage = "attribute-list mapping capacity";
 		required_mapping_size = ntfs_get_size_for_mapping_pairs(ni->vol,
-				ni->runlist.rl, lowest_vcn, -1, -1);
+				ntfs_rl_seek(&ni->runlist, lowest_vcn),
+				lowest_vcn, -1, -1);
 		if (required_mapping_size <= 0 ||
 		    check_add_overflow((u32)mapping_off,
 				(u32)required_mapping_size, &max_attr_len)) {
@@ -6210,8 +6210,8 @@ static int ntfs_attr_update_mapping_pairs_extent_transacted(
 	next_vcn = lowest_vcn;
 	stage = "mapping-pair encoding";
 	err = ntfs_mapping_pairs_build(ni->vol, new_pairs, mapping_len,
-			ni->runlist.rl, lowest_vcn, -1, &next_vcn,
-			&next_rl, NULL);
+			ntfs_rl_seek(&ni->runlist, lowest_vcn), lowest_vcn,
+			-1, &next_vcn, &next_rl, NULL);
 	/* An empty base extent may need a few more bytes for its first run. */
 	if (err == -ENOSPC && next_vcn == lowest_vcn && next_rl &&
 	    highest_vcn == lowest_vcn - 1 && next_rl->length &&
@@ -6245,8 +6245,9 @@ static int ntfs_attr_update_mapping_pairs_extent_transacted(
 		}
 		next_vcn = lowest_vcn;
 		err = ntfs_mapping_pairs_build(ni->vol, new_pairs,
-				mapping_len, ni->runlist.rl, lowest_vcn,
-				-1, &next_vcn, &next_rl, NULL);
+				mapping_len,
+				ntfs_rl_seek(&ni->runlist, lowest_vcn),
+				lowest_vcn, -1, &next_vcn, &next_rl, NULL);
 	}
 	if (err && err != -ENOSPC)
 		goto out;
@@ -6387,9 +6388,7 @@ static int ntfs_attr_update_non_tail_mapping_pairs_range_transacted(
 	if (!NInoAttrList(base_ni))
 		return 0;
 
-	end_rl = ni->runlist.rl;
-	while (end_rl->length)
-		end_rl++;
+	end_rl = ntfs_rl_end(&ni->runlist);
 	end_vcn = end_rl->vcn;
 	if (end_vcn < 0) {
 		stage = "runlist end";
@@ -6509,7 +6508,8 @@ restart:
 		stage = "non-tail mapping-pair sizing";
 		old_mapping_len = attr_len - mapping_off;
 		mapping_size = ntfs_get_size_for_mapping_pairs(ni->vol,
-				ni->runlist.rl, lowest_vcn, highest_vcn, -1);
+				ntfs_rl_seek(&ni->runlist, lowest_vcn),
+				lowest_vcn, highest_vcn, -1);
 		if (mapping_size <= 0) {
 			err = mapping_size ? mapping_size : -EIO;
 			break;
@@ -6558,8 +6558,10 @@ restart:
 		stop_rl = NULL;
 		stage = "non-tail mapping-pair encoding";
 		err = ntfs_mapping_pairs_build(ni->vol, (s8 *)new_pairs,
-				mapping_len, ni->runlist.rl, lowest_vcn,
-				highest_vcn, &stop_vcn, &stop_rl, NULL);
+				mapping_len,
+				ntfs_rl_seek(&ni->runlist, lowest_vcn),
+				lowest_vcn, highest_vcn, &stop_vcn, &stop_rl,
+				NULL);
 		if (err == -ENOSPC && split) {
 			if (stop_vcn <= lowest_vcn || stop_vcn > highest_vcn ||
 			    !stop_rl || !stop_rl->length) {
@@ -6856,18 +6858,17 @@ restart:
 				goto out;
 			}
 			end_vcn++;
-			end_rl = ni->runlist.rl;
-			while (end_rl->length)
-				end_rl++;
+			end_rl = ntfs_rl_end(&ni->runlist);
 			end_vcn = min(end_vcn, end_rl->vcn);
 			stop_vcn = lowest_vcn;
 			if (end_vcn > lowest_vcn) {
 				err = ntfs_mapping_pairs_build(ni->vol,
 						(s8 *)new_attr + new_mapping_off,
 						new_len - new_mapping_off,
-						ni->runlist.rl, lowest_vcn,
-						end_vcn - 1, &stop_vcn, &stop_rl,
-						NULL);
+						ntfs_rl_seek(&ni->runlist,
+							lowest_vcn),
+						lowest_vcn, end_vcn - 1,
+						&stop_vcn, &stop_rl, NULL);
 				if (err && err != -ENOSPC)
 					goto out;
 				if (stop_vcn <= lowest_vcn)
@@ -11008,7 +11009,7 @@ int ntfs_attr_map_cluster_transacted(struct ntfs_log_handle *handle,
 	err = ntfs_attr_map_whole_runlist(ni);
 	if (err)
 		return err;
-	rl = ntfs_rl_find_vcn_nolock(ni->runlist.rl, vcn);
+	rl = ntfs_rl_find_vcn_nolock(ntfs_rl_seek(&ni->runlist, vcn), vcn);
 	if (!rl)
 		return -EIO;
 	lcn = ntfs_rl_vcn_to_lcn(rl, vcn);

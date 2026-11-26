@@ -76,6 +76,8 @@ struct runlist_element *ntfs_mapping_pairs_decompress(const struct ntfs_volume *
 		size_t *new_rl_count);
 s64 ntfs_rl_vcn_to_lcn(const struct runlist_element *rl, const s64 vcn);
 struct runlist_element *ntfs_rl_find_vcn_nolock(struct runlist_element *rl, const s64 vcn);
+struct runlist_element *ntfs_rl_seek(const struct runlist *runlist, const s64 vcn);
+struct runlist_element *ntfs_rl_end(const struct runlist *runlist);
 int ntfs_get_size_for_mapping_pairs(const struct ntfs_volume *vol,
 		const struct runlist_element *rl, const s64 first_vcn,
 		const s64 last_vcn, int max_mp_size);

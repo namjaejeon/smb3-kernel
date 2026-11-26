@@ -863,7 +863,7 @@ static int ntfs_write_iomap_begin_non_resident(struct inode *inode, loff_t offse
 			ntfs_base_inode(ni) : ni;
 	struct ntfs_log_handle *log_handle = NULL;
 	s64 max_clu_count;
-	s64 mapped_lcn;
+	s64 mapped_lcn, vcn;
 	int initialized_credits;
 	int credits;
 	int ret;
@@ -893,9 +893,10 @@ static int ntfs_write_iomap_begin_non_resident(struct inode *inode, loff_t offse
 	    ni->vol->journal) {
 		mutex_lock(&mrec_ni->mrec_lock);
 		down_read(&ni->runlist.lock);
+		vcn = ntfs_bytes_to_cluster(ni->vol, offset);
 		mapped_lcn = ni->runlist.rl ?
-			ntfs_rl_vcn_to_lcn(ni->runlist.rl,
-					ntfs_bytes_to_cluster(ni->vol, offset)) :
+			ntfs_rl_vcn_to_lcn(ntfs_rl_seek(&ni->runlist, vcn),
+					vcn) :
 			LCN_RL_NOT_MAPPED;
 		up_read(&ni->runlist.lock);
 		if (mapped_lcn >= 0 || mapped_lcn == LCN_HOLE)
