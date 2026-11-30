@@ -4452,6 +4452,9 @@ struct ntfs_attr_allocation_home_undo {
 	bool base_vi_held;
 	struct runlist_element *runlist;
 	size_t runlist_count;
+	/* Only rl[runlist_keep..runlist_count) was saved in @runlist. */
+	size_t runlist_keep;
+	struct runlist_element runlist_boundary;
 	int runlist_hint;
 	s64 allocated_size;
 	s64 data_size;
@@ -4982,11 +4985,33 @@ static int ntfs_attr_allocation_home_restore(void *data)
 {
 	struct ntfs_attr_allocation_home_undo *undo = data;
 	struct ntfs_inode *ni = NTFS_I(undo->vi);
+	size_t keep = undo->runlist_keep;
 
 	down_write(&ni->runlist.lock);
-	kvfree(ni->runlist.rl);
-	ni->runlist.rl = undo->runlist;
-	undo->runlist = NULL;
+	if (keep) {
+		struct runlist_element *rl = ni->runlist.rl;
+		const struct runlist_element *b = &undo->runlist_boundary;
+
+		/* Later changes must have left rl[0..keep) untouched. */
+		if (WARN_ON_ONCE(!rl || ni->runlist.count < keep ||
+				 rl[keep - 1].vcn != b->vcn ||
+				 rl[keep - 1].lcn != b->lcn ||
+				 rl[keep - 1].length != b->length)) {
+			up_write(&ni->runlist.lock);
+			return -EIO;
+		}
+		rl = kvrealloc(rl, undo->runlist_count * sizeof(*rl),
+				GFP_NOFS | __GFP_NOFAIL);
+		memcpy(rl + keep, undo->runlist,
+				(undo->runlist_count - keep) * sizeof(*rl));
+		kvfree(undo->runlist);
+		undo->runlist = NULL;
+		ni->runlist.rl = rl;
+	} else {
+		kvfree(ni->runlist.rl);
+		ni->runlist.rl = undo->runlist;
+		undo->runlist = NULL;
+	}
 	ni->runlist.count = undo->runlist_count;
 	ni->runlist.rl_hint = undo->runlist_hint;
 	if (undo->nonresident)
@@ -5045,35 +5070,54 @@ static void ntfs_attr_allocation_home_release(void *data)
 	kfree(undo);
 }
 
-/* Caller holds ni->runlist.lock for write. */
+/*
+ * Caller holds ni->runlist.lock for write.
+ *
+ * If @from_vcn is not negative, the caller promises that the runlist is only
+ * modified at or after the element containing @from_vcn (a runlist merge may
+ * also extend the element before it), so only that tail of a fully mapped
+ * runlist is saved.  This keeps appending to a heavily fragmented file from
+ * copying the whole runlist in every transaction.
+ */
 static int ntfs_attr_allocation_register_undo(
 		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
-		struct ntfs_attr_allocation_home_undo **undo_out)
+		s64 from_vcn, struct ntfs_attr_allocation_home_undo **undo_out)
 {
 	struct ntfs_attr_allocation_home_undo *undo;
 	struct ntfs_inode *base_ni;
 	struct inode *base_vi;
 	struct inode *vi;
+	size_t keep = 0;
 	size_t bytes;
 	int err;
 
 	if (!handle || !ni || (!ni->runlist.rl != !ni->runlist.count))
 		return -EINVAL;
 	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
-	if (!base_ni || check_mul_overflow(ni->runlist.count,
+	if (!base_ni)
+		return -EINVAL;
+	if (from_vcn >= 0 && NInoFullyMapped(ni) && ni->runlist.count &&
+	    !ni->runlist.rl[ni->runlist.count - 1].length) {
+		keep = ntfs_rl_seek(&ni->runlist, from_vcn) - ni->runlist.rl;
+		keep = keep > 1 ? keep - 1 : 0;
+	}
+	if (check_mul_overflow(ni->runlist.count - keep,
 			sizeof(*ni->runlist.rl), &bytes))
-		return base_ni ? -EOVERFLOW : -EINVAL;
+		return -EOVERFLOW;
 	undo = kzalloc_obj(*undo, GFP_NOFS);
 	if (!undo)
 		return -ENOMEM;
 	if (bytes) {
-		undo->runlist = ntfs_attrib_kvmemdup(ni->runlist.rl, bytes,
-				GFP_NOFS);
+		undo->runlist = ntfs_attrib_kvmemdup(ni->runlist.rl + keep,
+				bytes, GFP_NOFS);
 		if (!undo->runlist) {
 			kfree(undo);
 			return -ENOMEM;
 		}
 	}
+	undo->runlist_keep = keep;
+	if (keep)
+		undo->runlist_boundary = ni->runlist.rl[keep - 1];
 	vi = VFS_I(ni);
 	base_vi = VFS_I(base_ni);
 	undo->vi_held = ntfs_home_undo_igrab(vi);
@@ -5114,7 +5158,14 @@ static int ntfs_attr_allocation_register_undo(
 int ntfs_attr_allocation_register_home_undo(
 		struct ntfs_log_handle *handle, struct ntfs_inode *ni)
 {
-	return ntfs_attr_allocation_register_undo(handle, ni, NULL);
+	return ntfs_attr_allocation_register_undo(handle, ni, -1, NULL);
+}
+
+static int ntfs_attr_allocation_register_tail_undo(
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
+		s64 from_vcn)
+{
+	return ntfs_attr_allocation_register_undo(handle, ni, from_vcn, NULL);
 }
 
 int ntfs_attr_record_move_to_new_extent_transacted(
@@ -7888,7 +7939,7 @@ static int __ntfs_attr_sparse_grow_transacted(struct ntfs_log_handle *handle,
 		err = -EIO;
 		goto out_unlock;
 	}
-	err = ntfs_attr_allocation_register_home_undo(handle, ni);
+	err = ntfs_attr_allocation_register_tail_undo(handle, ni, old_clusters);
 	if (err)
 		goto out_unlock;
 	new_rl = ntfs_runlists_merge(&ni->runlist, tail, 0, &new_rl_count);
@@ -9153,7 +9204,7 @@ int ntfs_attr_shrink_transacted(struct ntfs_log_handle *handle,
 			goto out_unlock;
 		target_clusters = target_vcn;
 	}
-	err = ntfs_attr_allocation_register_undo(handle, ni, &undo);
+	err = ntfs_attr_allocation_register_undo(handle, ni, -1, &undo);
 	if (err)
 		goto out_unlock;
 	err = ntfs_attr_tail_runlist(ni, target_clusters, old_clusters,
@@ -11058,7 +11109,7 @@ int ntfs_attr_map_cluster_transacted(struct ntfs_log_handle *handle,
 	bitmap_updates = ntfs_attr_alloc_bitmap_updates(clu_count, 1);
 	if (bitmap_updates < 0)
 		return bitmap_updates;
-	err = ntfs_attr_allocation_register_home_undo(handle, ni);
+	err = ntfs_attr_allocation_register_tail_undo(handle, ni, vcn);
 	if (err)
 		return err;
 	allocated = ntfs_cluster_alloc_transacted_partial(handle, vol, vcn,
