@@ -286,6 +286,18 @@ struct ntfs_log_checkpoint {
 	__le32 transact_table_len;
 } __packed;
 
+/* Vista and later NTFS append this client data to a restart record. */
+struct ntfs_log_checkpoint_vista {
+	struct ntfs_log_checkpoint checkpoint;
+	__le64 usn_journal_delta;
+	__le64 previous_restart_lsn;
+	__le32 bytes_per_cluster;
+	__le32 reserved;
+	__le64 usn_journal_mft_ref;
+	__le64 reserved2;
+	__le64 oldest_lsn;
+} __packed;
+
 /* Version 1.1 open-attribute restart-table entry. */
 struct ntfs_open_attr_entry_disk {
 	__le32 next;
@@ -330,6 +342,14 @@ struct ntfs_transaction_entry {
 	__le32 undo_len;
 } __packed;
 
+#define NTFS_LOG_V1_FIRST_PAGE	4
+#define NTFS_LOG_V1_TAIL_COPIES	2
+
+struct ntfs_log_tail_copy {
+	u64 file_off;
+	u64 last_end_lsn;
+};
+
 /* Geometry and LSN bounds used by both the replay reader and page writer. */
 struct ntfs_logfile_layout {
 	u32 system_page_size;
@@ -345,8 +365,11 @@ struct ntfs_logfile_layout {
 	u64 oldest_lsn;
 	u16 client_seq;
 	u16 client_idx;
+	struct ntfs_log_tail_copy tail_copies[NTFS_LOG_V1_TAIL_COPIES];
 };
 
+int ntfs_log_load_tail_copies(struct inode *log_vi,
+		struct ntfs_logfile_layout *layout);
 int ntfs_log_read_client_record(struct inode *log_vi,
 		const struct ntfs_logfile_layout *layout, u64 lsn,
 		struct ntfs_lfs_record_hdr *hdr, void **payload, u32 *payload_len);
@@ -362,6 +385,7 @@ static_assert(sizeof(struct ntfs_log_rec_hdr) == 0x20);
 static_assert(sizeof(struct ntfs_record_page_hdr) == 0x28);
 static_assert(sizeof(struct ntfs_log_restart_table) == 0x18);
 static_assert(sizeof(struct ntfs_log_checkpoint) == 0x40);
+static_assert(sizeof(struct ntfs_log_checkpoint_vista) == 0x70);
 static_assert(sizeof(struct ntfs_open_attr_entry_disk) == 0x28);
 static_assert(sizeof(struct ntfs_transaction_entry) == 0x28);
 
@@ -742,9 +766,10 @@ struct ntfs_log {
 	u64 head_lsn;
 	u64 durable_lsn;
 	u64 pending_lsn;
-	u64 pending_first_lsn;
 	u64 oldest_lsn;
 	u64 checkpoint_lsn;
+	/* Earliest transaction still awaiting a home-metadata checkpoint. */
+	u64 first_committed_lsn;
 	/* Checkpoint appended but not yet published in a restart copy. */
 	u64 pending_checkpoint_lsn;
 	u64 pending_oldest_lsn;
@@ -755,18 +780,21 @@ struct ntfs_log {
 	mempool_t *ordered_io_pool;
 	bool flush_inflight;
 	u64 last_client_lsn;
+	u64 last_checkpoint_dump_lsn;
 	u32 restart_log_open_count;
 	u16 restart_slot;
 	u16 usa_seq;
 	u16 next_open_attr_slot;
 	u32 next_transaction_id;
-	u64 batch_generation;
 	u32 reserved_pages;
 	/* Shared slack spent. Fully charged when no ordinary begin funded it. */
 	u32 growth_credits;
 	u32 pending_records;
-	/* A committed slot is reusable only after its containing batch is safe. */
+	u32 pending_last_data_len;
+	/* Committed slots stay reserved until a home checkpoint is published. */
 	unsigned long *retired_transaction_ids;
+	/* Commit IDs in the next private batch marker, cleared after its flush. */
+	unsigned long *batch_committed_transaction_ids;
 	struct list_head sealed_pages;
 	struct list_head aggregate_records;
 	struct hlist_head *aggregate_hash;
@@ -809,7 +837,8 @@ int ntfs_log_build_checkpoint_dump_payload(u16 operation,
 void ntfs_log_free_payload(struct ntfs_log_payload *payload);
 int ntfs_log_build_restart_page_v1(const struct ntfs_logfile_layout *layout,
 		u64 current_lsn, u64 client_restart_lsn, u64 oldest_lsn,
-		u32 restart_log_open_count, bool clean, void **page_out);
+		u32 last_lsn_data_length, u32 restart_log_open_count, bool clean,
+		void **page_out);
 void ntfs_log_build_empty_checkpoint(struct ntfs_log_checkpoint *checkpoint);
 bool ntfs_log_validate_restart_table(const struct ntfs_log_restart_table *table,
 		size_t bytes);

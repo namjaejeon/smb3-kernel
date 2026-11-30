@@ -33,7 +33,6 @@
 
 
 /* Version 1.1 reserves four pages before the circular RCRD area. */
-#define NTFS_LOG_V1_FIRST_PAGE	4
 #define NTFS_LOG_V1_MINOR	1
 #define NTFS_LOG_V1_MAJOR	1
 #define NTFS_LOG_CLIENT_ARRAY_OFF 0x40
@@ -54,6 +53,11 @@ static bool journal_async_commit = true;
 module_param(journal_async_commit, bool, 0444);
 MODULE_PARM_DESC(journal_async_commit,
 	"Batch buffered journal commits (default Y; N forces synchronous commits)");
+
+static bool journal_mft_fold;
+module_param(journal_mft_fold, bool, 0444);
+MODULE_PARM_DESC(journal_mft_fold,
+	"EXPERIMENTAL MFT folding; may break native NTFS replay");
 
 /* Match JBD2's default maximum running-transaction age. */
 static unsigned int journal_commit_interval = 5;
@@ -358,12 +362,13 @@ void ntfs_log_build_empty_checkpoint(struct ntfs_log_checkpoint *checkpoint)
 
 	memset(checkpoint, 0, sizeof(*checkpoint));
 	checkpoint->major_ver = cpu_to_le32(1);
-	checkpoint->minor_ver = cpu_to_le32(1);
+	checkpoint->minor_ver = cpu_to_le32(0);
 }
 
 int ntfs_log_build_restart_page_v1(const struct ntfs_logfile_layout *layout,
 		u64 current_lsn, u64 client_restart_lsn, u64 oldest_lsn,
-		u32 restart_log_open_count, bool clean, void **page_out)
+		u32 last_lsn_data_length, u32 restart_log_open_count, bool clean,
+		void **page_out)
 {
 	struct restart_page_header *rp;
 	struct log_client_record *client;
@@ -415,12 +420,13 @@ int ntfs_log_build_restart_page_v1(const struct ntfs_logfile_layout *layout,
 	ra->log_clients = cpu_to_le16(1);
 	ra->client_free_list = LOGFILE_NO_CLIENT;
 	ra->client_in_use_list = cpu_to_le16(0);
-	ra->flags = clean ? RESTART_VOLUME_IS_CLEAN : 0;
+	ra->flags = RESTART_SINGLE_PAGE_IO |
+		(clean ? RESTART_VOLUME_IS_CLEAN : 0);
 	ra->seq_number_bits = cpu_to_le32(layout->seq_num_bits);
 	ra->restart_area_length = cpu_to_le16(restart_area_len);
 	ra->client_array_offset = cpu_to_le16(NTFS_LOG_CLIENT_ARRAY_OFF);
 	ra->file_size = cpu_to_le64(layout->log_size);
-	ra->last_lsn_data_length = cpu_to_le32(sizeof(struct ntfs_log_checkpoint));
+	ra->last_lsn_data_length = cpu_to_le32(last_lsn_data_length);
 	ra->log_record_header_length = cpu_to_le16(layout->record_header_len);
 	ra->log_page_data_offset = cpu_to_le16(layout->data_off);
 	ra->restart_log_open_count = cpu_to_le32(restart_log_open_count);
@@ -1691,8 +1697,12 @@ static int ntfs_log_pack_record(struct ntfs_log *log,
 	u32 next_record_off;
 	u32 record_bytes;
 	u32 usa_count;
+	u64 next_file_off;
+	u64 next_lsn;
+	u64 sequence;
 	__le16 *usa;
 	int err;
+
 
 	if (!page || !IS_ALIGNED(record_off, 8) ||
 	    record_off < log->layout.data_off)
@@ -1720,7 +1730,24 @@ static int ntfs_log_pack_record(struct ntfs_log *log,
 
 	memcpy((u8 *)page + record_off, record, record_bytes);
 	next_record_off = ALIGN(record_off + record_bytes, 8);
-	page->rhdr.lsn = cpu_to_le64(desc->this_lsn);
+	next_file_off = log->pending_page_off + next_record_off;
+	sequence = desc->this_lsn >> log->layout.file_data_bits;
+	if (next_file_off >= log->layout.log_size) {
+		next_file_off = log->layout.first_page;
+		sequence++;
+	}
+	next_lsn = ntfs_byte_off_to_lsn(&log->layout, next_file_off,
+			sequence);
+	/*
+	 * LFS stores the next record's LSN at next_record_off while another
+	 * record header can fit on this page.  If the remaining space is too
+	 * small, the page LSN is instead the LSN of the last record, which is
+	 * the sentinel used by the reader to advance to the next page.
+	 */
+	if (log->layout.page_size - next_record_off <
+	    log->layout.record_header_len)
+		next_lsn = desc->this_lsn;
+	page->rhdr.lsn = cpu_to_le64(next_lsn);
 	page->rflags = LOG_PAGE_LOG_RECORD_END;
 	page->record_hdr.next_record_off = cpu_to_le16(next_record_off);
 	page->record_hdr.last_end_lsn = cpu_to_le64(desc->this_lsn);
@@ -1742,6 +1769,15 @@ static int ntfs_log_seal_pending_page(struct ntfs_log *log)
 	if (!log->pending_page)
 		return 0;
 	page = log->pending_page;
+	/*
+	 * Once sealed, this page will never receive another record.  The normal
+	 * page LSN points at the next record slot, so leave the last-record LSN
+	 * sentinel here to make replay advance directly to the next RCRD page
+	 * instead of interpreting the unused remainder as a record.
+	 */
+	if (log->pending_page_records)
+		((struct ntfs_record_page_hdr *)page)->rhdr.lsn =
+			((struct ntfs_record_page_hdr *)page)->record_hdr.last_end_lsn;
 	err = pre_write_mst_fixup((struct ntfs_record *)page,
 			log->layout.page_size);
 	if (err)
@@ -1827,18 +1863,6 @@ static void ntfs_log_charge_growth(struct ntfs_log_handle *handle, u32 pages)
 {
 	handle->log->growth_credits = min_t(u64, handle->operation_credits,
 			(u64)handle->log->growth_credits + pages);
-}
-
-/* Batch markers have no handle reservation and occupy their own page. */
-static void ntfs_log_charge_batch_marker(struct ntfs_log *log)
-{
-	struct ntfs_log_handle *handle;
-
-	if (list_empty(&log->active_handles))
-		return;
-	handle = list_first_entry(&log->active_handles,
-			struct ntfs_log_handle, active_list);
-	ntfs_log_charge_growth(handle, 1);
 }
 
 static int ntfs_log_grow_reservation(struct ntfs_log_handle *handle, u32 grow,
@@ -2055,7 +2079,13 @@ static int ntfs_log_append_record(struct ntfs_log *log,
 	}
 
 	desc.this_lsn = lsn;
-	desc.client_prev_lsn = log->last_client_lsn;
+	/* Transaction and checkpoint records each have their own LSN chain. */
+	if (record_type == le32_to_cpu(LFS_CLIENT_RECORD)) {
+		desc.client_prev_lsn = handle ? handle->prev_lsn :
+			log->last_checkpoint_dump_lsn;
+	} else {
+		desc.client_prev_lsn = 0;
+	}
 	desc.client_undo_next_lsn = undo_next_lsn;
 	desc.record_type = record_type;
 	desc.transact_id = handle ? handle->transaction_id : transaction_id;
@@ -2133,11 +2163,17 @@ static int ntfs_log_append_record(struct ntfs_log *log,
 		}
 	}
 
-	log->last_client_lsn = lsn;
-	if (!log->pending_records)
-		log->pending_first_lsn = lsn;
+	if (record_type == le32_to_cpu(LFS_CLIENT_RECORD)) {
+		log->last_client_lsn = lsn;
+		if (!handle)
+			log->last_checkpoint_dump_lsn = lsn;
+	} else if (record_type == le32_to_cpu(LFS_CLIENT_RESTART)) {
+		log->last_client_lsn = 0;
+		log->last_checkpoint_dump_lsn = 0;
+	}
 	log->pending_lsn = lsn;
 	log->pending_records++;
+	log->pending_last_data_len = payload_len;
 	if (log->flush_inflight)
 		ntfs_log_recording_account(NTFS_LOG_RECORDING_APPEND_DURING_FLUSH, 1);
 	/*
@@ -2160,142 +2196,9 @@ out_abort:
 	return err;
 }
 
-/* append_lock must be held.  The returned LSN is the batch's commit point. */
-static int ntfs_log_append_batch_commit(struct ntfs_log *log,
-		const unsigned long *committed_transactions, u16 flags,
-		u64 *lsn_out)
-{
-	struct ntfs_log_batch_transactions *transactions;
-	struct ntfs_log_batch_commit *commit;
-	struct ntfs_log_operation_desc operation = { };
-	struct ntfs_log_payload payload = { };
-	size_t redo_len;
-	unsigned int committed_count;
-	unsigned int index;
-	u64 generation;
-	u64 last_lsn;
-	u64 lsn;
-	u32 records;
-	int err;
-
-	if (!committed_transactions ||
-	    flags & ~NTFS_LOG_BATCH_COMMIT_RESTART_REQUIRED ||
-	    !log->pending_first_lsn || !log->pending_lsn ||
-	    !log->pending_records)
-		return -EINVAL;
-	redo_len = sizeof(*commit) + sizeof(*transactions) +
-			NTFS_LOG_TRANSACTION_BITMAP_BYTES;
-	if (redo_len > U16_MAX)
-		return -E2BIG;
-	commit = kzalloc(redo_len, GFP_NOFS);
-	if (!commit)
-		return -ENOMEM;
-	last_lsn = log->pending_lsn;
-	records = log->pending_records;
-	generation = ++log->batch_generation;
-	if (!generation)
-		generation = ++log->batch_generation;
-	commit->magic = cpu_to_le64(NTFS_LOG_BATCH_COMMIT_MAGIC);
-	commit->magic_inv = cpu_to_le64(~NTFS_LOG_BATCH_COMMIT_MAGIC);
-	commit->generation = cpu_to_le64(generation);
-	commit->generation_inv = cpu_to_le64(~generation);
-	commit->first_lsn = cpu_to_le64(log->pending_first_lsn);
-	commit->last_lsn = cpu_to_le64(last_lsn);
-	commit->record_count = cpu_to_le32(records);
-	commit->version = cpu_to_le16(NTFS_LOG_BATCH_COMMIT_VERSION);
-	commit->flags = cpu_to_le16(flags);
-	transactions = (void *)(commit + 1);
-	transactions->bitmap_bytes =
-			cpu_to_le16(NTFS_LOG_TRANSACTION_BITMAP_BYTES);
-	transactions->bitmap_bits =
-			cpu_to_le16(NTFS_LOG_TRANSACTION_SLOT_COUNT);
-	committed_count = bitmap_weight(committed_transactions,
-			NTFS_LOG_TRANSACTION_SLOT_COUNT);
-	transactions->committed_count = cpu_to_le32(committed_count);
-	for_each_set_bit(index, committed_transactions,
-			NTFS_LOG_TRANSACTION_SLOT_COUNT)
-		transactions->bitmap[index >> 3] |= BIT(index & 7);
-	operation.redo_op = Noop;
-	operation.undo_op = Noop;
-	operation.redo_data = commit;
-	operation.redo_len = redo_len;
-	err = ntfs_log_build_operation_payload(&operation, &payload);
-	if (err)
-		goto out;
-	err = ntfs_log_append_record(log, NULL,
-			sizeof(struct ntfs_log_restart_table),
-			le32_to_cpu(LFS_CLIENT_RECORD), 0, payload.data,
-			payload.len, false, &lsn);
-	ntfs_log_free_payload(&payload);
-	if (err)
-		goto out;
-	ntfs_log_charge_batch_marker(log);
-	ntfs_log_recording_account(NTFS_LOG_RECORDING_BATCH_MARKER, 1);
-	ntfs_log_recording_account(
-			NTFS_LOG_RECORDING_BATCH_COMMITTED_TRANSACTION,
-			committed_count);
-	*lsn_out = lsn;
-out:
-	kfree(commit);
-	return err;
-}
-
-/*
- * Build the pre-commit image of a marker page.  Its page/MST framing remains
- * valid, but the inverse magic is deliberately wrong.  After this image and
- * every preceding log page have reached the request queue, one sector-sized
- * PREFLUSH|FUA rewrite changes it to the valid sealed image atomically.
- */
-static int ntfs_log_build_incomplete_batch_page(struct ntfs_log *log,
-		const struct ntfs_log_sealed_page *marker_page, u64 marker_lsn,
-		u32 commit_bytes, void **page_out)
-{
-	struct ntfs_log_batch_commit *commit;
-	struct ntfs_lfs_record_hdr *hdr;
-	struct ntfs_log_rec_hdr *lrh;
-	const struct ntfs_log_batch_commit *valid;
-	void *page;
-	u32 payload_len;
-	u16 redo_off;
-	u64 commit_end;
-
-	if (!log || !marker_page || !page_out ||
-	    commit_bytes < SECTOR_SIZE || commit_bytes > log->layout.page_size ||
-	    !is_power_of_2(commit_bytes) ||
-	    log->layout.data_off > commit_bytes - sizeof(*hdr))
-		return -EINVAL;
-	hdr = (void *)(marker_page->data + log->layout.data_off);
-	payload_len = le32_to_cpu(hdr->client_data_len);
-	if (le64_to_cpu(hdr->this_lsn) != marker_lsn ||
-	    hdr->record_type != LFS_CLIENT_RECORD ||
-	    payload_len < sizeof(*lrh) ||
-	    payload_len > log->layout.page_size - log->layout.data_off -
-			sizeof(*hdr))
-		return -EINVAL;
-	lrh = (void *)((u8 *)hdr + sizeof(*hdr));
-	valid = ntfs_log_batch_commit_payload(lrh, payload_len);
-	if (!valid)
-		return -EINVAL;
-	redo_off = le16_to_cpu(lrh->redo_off);
-	commit_end = log->layout.data_off + sizeof(*hdr) + redo_off +
-			sizeof(*valid);
-	if (commit_end > commit_bytes)
-		return -E2BIG;
-
-	page = kmemdup(marker_page->data, log->layout.page_size, GFP_NOFS);
-	if (!page)
-		return -ENOMEM;
-	hdr = (void *)((u8 *)page + log->layout.data_off);
-	lrh = (void *)((u8 *)hdr + sizeof(*hdr));
-	commit = (void *)((u8 *)lrh + redo_off);
-	commit->magic_inv = commit->magic;
-	*page_out = page;
-	return 0;
-}
-
 static int ntfs_log_write_restart_copy(struct ntfs_log *log, u16 slot,
-		u64 current_lsn, u64 restart_lsn, u64 oldest_lsn, bool clean,
-		bool flush, bool preflush)
+		u64 current_lsn, u64 restart_lsn, u64 oldest_lsn,
+		u32 last_lsn_data_length, bool clean, bool flush, bool preflush)
 {
 	void *page = NULL;
 	u64 started;
@@ -2303,7 +2206,8 @@ static int ntfs_log_write_restart_copy(struct ntfs_log *log, u16 slot,
 
 	err = ntfs_log_build_restart_page_v1(&log->layout, current_lsn,
 			restart_lsn, oldest_lsn,
-			log->restart_log_open_count, clean, &page);
+			last_lsn_data_length, log->restart_log_open_count, clean,
+			&page);
 	if (err)
 		return err;
 	mutex_lock(&log->append_lock);
@@ -2340,8 +2244,8 @@ out:
 
 /* flush_lock must be held. Restart-copy I/O must not hold append_lock. */
 static int ntfs_log_publish_restart(struct ntfs_log *log, u64 current_lsn,
-		u64 restart_lsn, u64 oldest_lsn, bool clean,
-		bool batch_preflushed)
+		u64 restart_lsn, u64 oldest_lsn, u32 last_lsn_data_length,
+		bool clean, bool batch_preflushed)
 {
 	bool refresh_fallback = log->restart_slot_valid &&
 		oldest_lsn != log->oldest_lsn;
@@ -2353,14 +2257,16 @@ static int ntfs_log_publish_restart(struct ntfs_log *log, u64 current_lsn,
 
 		slot = log->restart_slot;
 		err = ntfs_log_write_restart_copy(log, slot, current_lsn,
-				restart_lsn, oldest_lsn, clean, true,
+				restart_lsn, oldest_lsn, last_lsn_data_length,
+				clean, true,
 				!batch_preflushed);
 		if (err)
 			return err;
 		durable_slot = slot;
 		slot ^= 1;
 		err = ntfs_log_write_restart_copy(log, slot, current_lsn,
-				restart_lsn, oldest_lsn, clean, false, false);
+				restart_lsn, oldest_lsn, last_lsn_data_length,
+				clean, false, false);
 		if (err)
 			return err;
 		log->restart_slot = durable_slot;
@@ -2369,7 +2275,7 @@ static int ntfs_log_publish_restart(struct ntfs_log *log, u64 current_lsn,
 	}
 	slot = log->restart_slot ^ 1;
 	err = ntfs_log_write_restart_copy(log, slot, current_lsn,
-			restart_lsn, oldest_lsn, clean, true,
+			restart_lsn, oldest_lsn, last_lsn_data_length, clean, true,
 			!batch_preflushed);
 	if (err)
 		return err;
@@ -2389,11 +2295,197 @@ static int ntfs_log_publish_restart(struct ntfs_log *log, u64 current_lsn,
 
 		slot ^= 1;
 		err = ntfs_log_write_restart_copy(log, slot, current_lsn,
-				restart_lsn, oldest_lsn, clean, false, false);
+				restart_lsn, oldest_lsn, last_lsn_data_length,
+				clean, false, false);
 		if (err)
 			return err;
 		log->restart_slot = durable_slot;
 	}
+	return 0;
+}
+
+/* Keep the newest RCRD pages in the reserved tail-copy area. */
+static int ntfs_log_write_tail_copy(struct ntfs_log *log,
+		const struct ntfs_log_sealed_page *source, u16 slot, bool preflush)
+{
+	struct ntfs_record_page_hdr *page;
+	void *copy;
+	int err;
+
+	if (!source ||
+	    log->layout.first_page != 4ULL * log->layout.page_size || slot < 2 ||
+	    slot >= NTFS_LOG_V1_FIRST_PAGE)
+		return -EINVAL;
+
+	copy = ntfs_log_kvmemdup(source->data, log->layout.page_size, GFP_NOFS);
+	if (!copy)
+		return -ENOMEM;
+
+	page = copy;
+	page->rhdr.lsn = cpu_to_le64(source->file_off);
+
+	mutex_lock(&log->append_lock);
+	err = ntfs_log_resequence_mst(log, copy, log->layout.page_size);
+	mutex_unlock(&log->append_lock);
+	if (err)
+		goto out;
+
+	err = ntfs_log_raw_write_fua(log->vol, log->layout.log_size,
+			(u64)slot * log->layout.page_size, copy,
+			log->layout.page_size, preflush);
+out:
+	kvfree(copy);
+	return err;
+}
+
+/*
+ * Read and deprotect an RCRD page, rejecting malformed MST metadata.  Tail
+ * copies are checked again when they are materialized because the reserved
+ * copies are the only durable source for some pages at the current log tail.
+ */
+static int ntfs_log_read_rcrd_page(struct ntfs_log *log, u64 file_off,
+		void *page)
+{
+	struct ntfs_record_page_hdr *hdr = page;
+	u32 usa_off, usa_count, usa_end;
+	s64 got;
+
+	if (file_off > log->layout.log_size - log->layout.page_size)
+		return -EINVAL;
+	got = ntfs_inode_mapping_pread(log->vol->logfile_ino, file_off,
+			log->layout.page_size, page);
+	if (got < 0)
+		return got;
+	if (got != log->layout.page_size)
+		return -EIO;
+	if (!ntfs_is_rcrd_recordp((__le32 *)page))
+		return -EINVAL;
+	usa_off = le16_to_cpu(hdr->rhdr.usa_ofs);
+	usa_count = le16_to_cpu(hdr->rhdr.usa_count);
+	usa_end = usa_off + usa_count * sizeof(__le16);
+	if (usa_off < sizeof(*hdr) || !IS_ALIGNED(usa_off, sizeof(__le16)) ||
+	    usa_count != 1 + log->layout.page_size / NTFS_BLOCK_SIZE ||
+	    usa_end > log->layout.data_off ||
+	    usa_end > NTFS_BLOCK_SIZE - sizeof(__le16) ||
+	    post_read_mst_fixup((struct ntfs_record *)page,
+			log->layout.page_size))
+		return -EINVAL;
+	return 0;
+}
+
+/*
+ * Restore reserved tail copies into their ring locations before the writer
+ * reuses those slots.  Process the older copy first when both refer to the
+ * same page, and never replace a valid ring page with an older image.
+ */
+static int ntfs_log_restore_tail_copies(struct ntfs_log *log)
+{
+	struct ntfs_record_page_hdr *copy, *ring;
+	unsigned int order[NTFS_LOG_V1_TAIL_COPIES] = { 0, 1 };
+	unsigned int i;
+	int err;
+
+	err = ntfs_log_load_tail_copies(log->vol->logfile_ino, &log->layout);
+	if (err || log->layout.first_page !=
+	    NTFS_LOG_V1_FIRST_PAGE * (u64)log->layout.page_size)
+		return err;
+	if (log->layout.tail_copies[0].last_end_lsn &&
+	    log->layout.tail_copies[1].last_end_lsn &&
+	    !ntfs_log_lsn_before_eq(&log->layout,
+		    log->layout.tail_copies[0].last_end_lsn,
+		    log->layout.tail_copies[1].last_end_lsn)) {
+		order[0] = 1;
+		order[1] = 0;
+	}
+
+	copy = kmalloc(log->layout.page_size, GFP_NOFS);
+	ring = kmalloc(log->layout.page_size, GFP_NOFS);
+	if (!copy || !ring) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	for (i = 0; i < NTFS_LOG_V1_TAIL_COPIES; i++) {
+		unsigned int index = order[i];
+		const struct ntfs_log_tail_copy *tail =
+			&log->layout.tail_copies[index];
+		u64 ring_lsn;
+		int ring_err;
+
+		if (!tail->last_end_lsn)
+			continue;
+		err = ntfs_log_read_rcrd_page(log,
+				(2ULL + index) * log->layout.page_size, copy);
+		if (err == -EINVAL)
+			continue;
+		if (err)
+			goto out;
+		if (le64_to_cpu(copy->rhdr.lsn) != tail->file_off ||
+		    le64_to_cpu(copy->record_hdr.last_end_lsn) !=
+				tail->last_end_lsn ||
+		    !(copy->rflags & LOG_PAGE_LOG_RECORD_END))
+			continue;
+
+		ring_err = ntfs_log_read_rcrd_page(log, tail->file_off, ring);
+		if (ring_err && ring_err != -EINVAL)
+			err = ring_err;
+		if (err)
+			goto out;
+		if (!ring_err && (ring->rflags & LOG_PAGE_LOG_RECORD_END)) {
+			ring_lsn = le64_to_cpu(ring->record_hdr.last_end_lsn);
+			if (ring_lsn && ntfs_log_lsn_before_eq(&log->layout,
+					tail->last_end_lsn, ring_lsn))
+				continue;
+		}
+
+		copy->rhdr.lsn = cpu_to_le64(tail->last_end_lsn);
+		mutex_lock(&log->append_lock);
+		err = ntfs_log_resequence_mst(log, copy,
+				log->layout.page_size);
+		mutex_unlock(&log->append_lock);
+		if (err)
+			goto out;
+		err = ntfs_log_raw_write_fua(log->vol, log->layout.log_size,
+				tail->file_off, copy, log->layout.page_size, false);
+		if (err)
+			goto out;
+	}
+	err = 0;
+out:
+	kfree(ring);
+	kfree(copy);
+	return err;
+}
+
+/*
+ * LFS restart records delimit client-record chains but are not members of
+ * those chains. Seed the writer from the durable tail record's type instead
+ * of treating the restart area's current_lsn as an unconditional client LSN.
+ */
+static int ntfs_log_restore_client_chain(struct ntfs_log *log)
+{
+	struct ntfs_lfs_record_hdr hdr;
+	void *payload = NULL;
+	u32 payload_len = 0;
+	u64 current_lsn = log->layout.current_lsn;
+	int err;
+
+	log->last_client_lsn = 0;
+	if (!current_lsn)
+		return 0;
+
+	err = ntfs_log_read_client_record(log->vol->logfile_ino,
+			&log->layout, current_lsn, &hdr, &payload, &payload_len);
+	if (err)
+		return err;
+	kfree(payload);
+
+	if (le32_to_cpu(hdr.record_type) == le32_to_cpu(LFS_CLIENT_RECORD))
+		log->last_client_lsn = current_lsn;
+	else if (le32_to_cpu(hdr.record_type) !=
+		 le32_to_cpu(LFS_CLIENT_RESTART))
+		return -EUCLEAN;
+
 	return 0;
 }
 
@@ -2403,23 +2495,22 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 {
 	LIST_HEAD(pages);
 	LIST_HEAD(ordered_io);
-	DECLARE_BITMAP(batch_retired, NTFS_LOG_TRANSACTION_SLOT_COUNT);
+	DECLARE_BITMAP(batch_committed, NTFS_LOG_TRANSACTION_SLOT_COUNT);
 	struct ntfs_log_sealed_page *page;
-	struct ntfs_log_sealed_page *marker_page;
-	void *incomplete_marker = NULL;
+	struct ntfs_log_sealed_page *tail_previous = NULL;
+	struct ntfs_log_sealed_page *tail_current = NULL;
 	u64 started = ktime_get_ns();
 	u64 restart_lsn;
 	u64 oldest_lsn;
-	u64 marker_lsn;
-	u16 marker_flags;
 	bool clean;
-	bool publish;
+	bool checkpoint;
 	bool ordered;
 	u64 pending_lsn;
 	u32 pending_records;
-	u32 marker_write_bytes;
+	u32 last_data_len;
 	u64 phase_started;
 	int err = 0;
+
 
 	mutex_lock(&log->flush_lock);
 	ntfs_log_recording_account(NTFS_LOG_RECORDING_FLUSH_LOCK_WAIT_NS,
@@ -2443,43 +2534,33 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 		err = -EIO;
 		goto out_abort;
 	}
-	publish = log->pending_checkpoint_lsn != 0 || !log->restart_slot_valid;
+	checkpoint = log->pending_checkpoint_lsn != 0;
 	restart_lsn = log->pending_checkpoint_lsn ?
 		log->pending_checkpoint_lsn : log->checkpoint_lsn;
 	oldest_lsn = log->pending_checkpoint_lsn ?
 		log->pending_oldest_lsn : log->oldest_lsn;
 	clean = log->pending_checkpoint_lsn && log->pending_clean;
 	ordered = log->pending_ordered_data;
-	marker_flags = publish ? NTFS_LOG_BATCH_COMMIT_RESTART_REQUIRED : 0;
-	marker_write_bytes = bdev_logical_block_size(log->vol->sb->s_bdev);
+	last_data_len = log->pending_last_data_len;
 	/* No merge state may outlive the mutable pages being detached below. */
 	ntfs_log_aggregate_reset(log);
-	/* Put the marker alone at the beginning of a page and within one sector. */
 	err = ntfs_log_seal_pending_page(log);
 	if (err)
 		goto out_abort;
-	/* Commit state is frozen into the same generation marker. */
-	bitmap_copy(batch_retired, log->retired_transaction_ids,
+	bitmap_copy(batch_committed, log->batch_committed_transaction_ids,
 			NTFS_LOG_TRANSACTION_SLOT_COUNT);
-	err = ntfs_log_append_batch_commit(log, batch_retired, marker_flags,
-			&marker_lsn);
-	if (err)
-		goto out_abort;
-	pending_lsn = marker_lsn;
-	pending_records = log->pending_records;
-	err = ntfs_log_seal_pending_page(log);
-	if (err)
-		goto out_abort;
-	if (WARN_ON_ONCE(list_empty(&log->sealed_pages))) {
+	if (WARN_ON_ONCE(list_empty(&log->sealed_pages) || !last_data_len)) {
 		err = -EIO;
 		goto out_abort;
 	}
-	marker_page = list_last_entry(&log->sealed_pages,
-			struct ntfs_log_sealed_page, list);
-	err = ntfs_log_build_incomplete_batch_page(log, marker_page,
-			marker_lsn, marker_write_bytes, &incomplete_marker);
-	if (err)
+	list_for_each_entry(page, &log->sealed_pages, list) {
+		tail_previous = tail_current;
+		tail_current = page;
+	}
+	if (WARN_ON_ONCE(!tail_current)) {
+		err = -EIO;
 		goto out_abort;
+	}
 
 	/* Freeze this batch. New appenders cannot modify any of its pages. */
 	log->pending_ordered_data = false;
@@ -2490,12 +2571,12 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 	list_splice_init(&log->sealed_pages, &pages);
 	log->sealed_bytes = 0;
 	log->pending_lsn = 0;
-	log->pending_first_lsn = 0;
 	log->pending_records = 0;
+	log->pending_last_data_len = 0;
 	log->flush_inflight = true;
 	mutex_unlock(&log->append_lock);
 
-	/* Only completed data BIOs can precede this generation's commit marker. */
+	/* Completed data writes must precede the log records they describe. */
 	err = ntfs_log_wait_ordered_io(&ordered_io);
 	if (err)
 		goto out_io;
@@ -2516,11 +2597,24 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 	 * PREFLUSH|FUA makes it durable with one device cache flush.
 	 */
 	list_for_each_entry(page, &pages, list) {
-		const void *data = page == marker_page ? incomplete_marker :
-			page->data;
+		if (page->has_terminal) {
+			bool buffered = log->pending_bdev_range_valid;
+			bool preflush = buffered || list_is_first(&page->list, &pages);
 
-		err = ntfs_log_raw_write(log, page->file_off, data,
-					log->layout.page_size, false);
+			/*
+			 * The first preflush orders any data writes, then consecutive
+			 * FUA writes keep terminal transaction records durable.
+			 */
+			if (buffered)
+				err = ntfs_log_sync_logfile_pages(log);
+			if (!err)
+				err = ntfs_log_raw_write_fua(log->vol,
+					log->layout.log_size, page->file_off,
+					page->data, log->layout.page_size, preflush);
+		} else {
+			err = ntfs_log_raw_write(log, page->file_off, page->data,
+						log->layout.page_size, false);
+		}
 		if (err)
 			goto out_io;
 	}
@@ -2531,49 +2625,30 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 	if (err)
 		goto out_io;
 	/*
-	 * A normal generation ends with the marker sector's PREFLUSH|FUA.  A
-	 * checkpoint generation instead writes its restart-required marker without
-	 * FUA, then uses the restart page's PREFLUSH|FUA as the single durability
-	 * barrier.  Recovery cannot accept that marker through an older restart,
-	 * so a crash before the final preflush never exposes reordered log data.
+	 * Native readers use current_lsn as the recovery bound. The PREFLUSH|FUA
+	 * restart-page write publishes the last standard NTFS client record only
+	 * after the preceding log pages are durable.
 	 */
-	phase_started = ktime_get_ns();
-	if (publish) {
-		err = ntfs_log_raw_write(log, marker_page->file_off,
-				marker_page->data, marker_write_bytes, true);
-		ntfs_log_recording_account(
-				NTFS_LOG_RECORDING_BATCH_MARKER_WRITE_NS,
-				ktime_get_ns() - phase_started);
-		if (err)
-			goto out_io;
-		phase_started = ktime_get_ns();
+	if (tail_previous)
+		err = ntfs_log_write_tail_copy(log, tail_previous, 2, false);
+	if (!err)
+		err = ntfs_log_write_tail_copy(log, tail_current, 3, true);
+	if (!err)
 		err = ntfs_log_publish_restart(log, pending_lsn, restart_lsn,
-				oldest_lsn, clean, false);
+				oldest_lsn, last_data_len, clean, false);
+	if (!err && checkpoint)
 		ntfs_log_recording_account(
-				NTFS_LOG_RECORDING_BATCH_MARKER_FLUSH_NS,
-				ktime_get_ns() - phase_started);
-		if (!err)
-			ntfs_log_recording_account(
-					NTFS_LOG_RECORDING_COMBINED_CHECKPOINT_FLUSH,
-					1);
-	} else {
-		err = ntfs_log_raw_write_fua(log->vol, log->layout.log_size,
-				marker_page->file_off, marker_page->data,
-				marker_write_bytes, true);
-		phase_started = ktime_get_ns() - phase_started;
+				NTFS_LOG_RECORDING_COMBINED_CHECKPOINT_FLUSH, 1);
+	if (!err)
 		ntfs_log_recording_account(
-				NTFS_LOG_RECORDING_RECORD_CACHE_FLUSH_NS,
-				phase_started);
-		ntfs_log_recording_account(
-				NTFS_LOG_RECORDING_BATCH_MARKER_FLUSH_NS,
-				phase_started);
-		ntfs_log_recording_account(NTFS_LOG_RECORDING_RESTART_SKIPPED, 1);
-	}
+			NTFS_LOG_RECORDING_BATCH_COMMITTED_TRANSACTION,
+			bitmap_weight(batch_committed,
+				NTFS_LOG_TRANSACTION_SLOT_COUNT));
 	if (err)
 		goto out_io;
 	if (ordered)
 		ntfs_log_recording_account(NTFS_LOG_RECORDING_ORDERED_FLUSH, 1);
-	/* The marker or restart commit block made the generation durable. */
+	/* The restart page made the generation durable. */
 	ntfs_log_recording_account(NTFS_LOG_RECORDING_RECORD_FLUSH, 1);
 	ntfs_log_recording_account(NTFS_LOG_RECORDING_FLUSHED_RECORD,
 			pending_records);
@@ -2586,18 +2661,16 @@ out_io:
 		err = -EROFS;
 		goto out_append;
 	}
-	bitmap_andnot(log->retired_transaction_ids,
-			log->retired_transaction_ids, batch_retired,
+	bitmap_andnot(log->batch_committed_transaction_ids,
+			log->batch_committed_transaction_ids, batch_committed,
 			NTFS_LOG_TRANSACTION_SLOT_COUNT);
-	if (publish) {
-		WRITE_ONCE(log->checkpoint_lsn, restart_lsn);
-		WRITE_ONCE(log->oldest_lsn, oldest_lsn);
-		log->layout.oldest_lsn = oldest_lsn;
-		log->layout.current_lsn = pending_lsn;
-	}
+	WRITE_ONCE(log->checkpoint_lsn, restart_lsn);
+	WRITE_ONCE(log->oldest_lsn, oldest_lsn);
+	log->layout.oldest_lsn = oldest_lsn;
+	log->layout.current_lsn = pending_lsn;
 	/* Home writeback may proceed only after replay can discover this LSN. */
 	WRITE_ONCE(log->durable_lsn, pending_lsn);
-	ntfs_log_promote_deferred(log, batch_retired);
+	ntfs_log_promote_deferred(log, batch_committed);
 	wake_up_all(&log->durable_wait);
 	if (flushed)
 		*flushed = true;
@@ -2608,7 +2681,6 @@ out_abort:
 out_append:
 	mutex_unlock(&log->append_lock);
 out_flush:
-	kfree(incomplete_marker);
 	ntfs_log_free_sealed_pages(&pages);
 	mutex_unlock(&log->flush_lock);
 	ntfs_log_recording_account(NTFS_LOG_RECORDING_FLUSH_NS,
@@ -2705,6 +2777,27 @@ static void ntfs_log_free_checkpoint_dumps(
 	ntfs_log_free_payload(&dumps->attr_names);
 	ntfs_log_free_payload(&dumps->transactions);
 	ntfs_log_free_payload(&dumps->dirty_pages);
+}
+
+/*
+ * Keep committed transactions in the recovery scan until their home metadata
+ * is stable.  A full home checkpoint can start after the old transactions;
+ * otherwise the checkpoint must retain the oldest committed transaction LSN.
+ * append_lock must be held.
+ */
+static void ntfs_log_set_checkpoint_start(struct ntfs_log *log,
+		struct ntfs_log_checkpoint_dumps *dumps, bool home_clean)
+{
+	if (home_clean) {
+		dumps->checkpoint_start = log->head_lsn;
+		return;
+	}
+
+	if (log->first_committed_lsn &&
+	    (!dumps->checkpoint_start ||
+	     ntfs_log_lsn_before_eq(&log->layout, log->first_committed_lsn,
+		     dumps->checkpoint_start)))
+		dumps->checkpoint_start = log->first_committed_lsn;
 }
 
 /* open_attr_lock must be held. */
@@ -3016,10 +3109,20 @@ static int ntfs_log_append_checkpoint_records(struct ntfs_log *log,
 		struct ntfs_log_checkpoint_dumps *dumps, u64 *checkpoint_lsn,
 		u64 *oldest_lsn)
 {
-	struct ntfs_log_checkpoint checkpoint;
+	struct ntfs_log_checkpoint_vista checkpoint = { };
+	struct ntfs_log_checkpoint *base = &checkpoint.checkpoint;
+	u64 checkpoint_start;
 	int err;
 
-	ntfs_log_build_empty_checkpoint(&checkpoint);
+	/*
+	 * A zero checkpoint start tells native NTFS that there is no log tail
+	 * to scan.  Keep the previous restart point when the checkpoint tables
+	 * have no older transaction or dirty-page LSN to anchor recovery.
+	 */
+	checkpoint_start = dumps->checkpoint_start ? dumps->checkpoint_start :
+		(log->checkpoint_lsn ? log->checkpoint_lsn : log->head_lsn);
+	ntfs_log_build_empty_checkpoint(base);
+	log->last_checkpoint_dump_lsn = 0;
 	err = ntfs_log_append_checkpoint_dump(log, OpenAttributeTableDump,
 			&dumps->open_attrs, &dumps->open_attrs_lsn);
 	if (err)
@@ -3037,26 +3140,29 @@ static int ntfs_log_append_checkpoint_records(struct ntfs_log *log,
 	if (err)
 		return err;
 
-	checkpoint.open_attr_table_lsn = cpu_to_le64(dumps->open_attrs_lsn);
-	checkpoint.attr_names_lsn = cpu_to_le64(dumps->attr_names_lsn);
-	checkpoint.dirty_pages_table_lsn =
+	base->open_attr_table_lsn = cpu_to_le64(dumps->open_attrs_lsn);
+	base->attr_names_lsn = cpu_to_le64(dumps->attr_names_lsn);
+	base->dirty_pages_table_lsn =
 			cpu_to_le64(dumps->dirty_pages_lsn);
-	checkpoint.transact_table_lsn = cpu_to_le64(dumps->transactions_lsn);
-	checkpoint.open_attr_len = cpu_to_le32(dumps->open_attrs.len);
-	checkpoint.attr_names_len = cpu_to_le32(dumps->attr_names.len);
-	checkpoint.dirty_pages_len = cpu_to_le32(dumps->dirty_pages.len);
-	checkpoint.transact_table_len = cpu_to_le32(dumps->transactions.len);
-	checkpoint.check_point_start = cpu_to_le64(dumps->checkpoint_start);
+	base->transact_table_lsn = cpu_to_le64(dumps->transactions_lsn);
+	base->open_attr_len = cpu_to_le32(dumps->open_attrs.len);
+	base->attr_names_len = cpu_to_le32(dumps->attr_names.len);
+	base->dirty_pages_len = cpu_to_le32(dumps->dirty_pages.len);
+	base->transact_table_len = cpu_to_le32(dumps->transactions.len);
+	base->check_point_start = cpu_to_le64(checkpoint_start);
 	dumps->oldest_lsn = dumps->open_attrs_lsn ? dumps->open_attrs_lsn :
 			dumps->attr_names_lsn;
 	if (!dumps->oldest_lsn)
 		dumps->oldest_lsn = dumps->dirty_pages_lsn;
 	if (!dumps->oldest_lsn)
 		dumps->oldest_lsn = dumps->transactions_lsn;
-	if (dumps->checkpoint_start && (!dumps->oldest_lsn ||
-	    ntfs_log_lsn_before_eq(&log->layout, dumps->checkpoint_start,
+	if (checkpoint_start && (!dumps->oldest_lsn ||
+	    ntfs_log_lsn_before_eq(&log->layout, checkpoint_start,
 		    dumps->oldest_lsn)))
-		dumps->oldest_lsn = dumps->checkpoint_start;
+		dumps->oldest_lsn = checkpoint_start;
+	checkpoint.previous_restart_lsn = cpu_to_le64(log->checkpoint_lsn);
+	checkpoint.bytes_per_cluster = cpu_to_le32(log->vol->cluster_size);
+	checkpoint.oldest_lsn = cpu_to_le64(dumps->oldest_lsn);
 	err = ntfs_log_append_record(log, NULL, 0,
 			le32_to_cpu(LFS_CLIENT_RESTART), 0,
 			&checkpoint, sizeof(checkpoint), false, checkpoint_lsn);
@@ -3102,7 +3208,7 @@ static int ntfs_log_checkpoint_space(struct ntfs_log *log,
 			return -EOVERFLOW;
 	}
 	if (check_add_overflow((u32)log->layout.record_header_len,
-		    (u32)sizeof(struct ntfs_log_checkpoint), &operation_header) ||
+		    (u32)sizeof(struct ntfs_log_checkpoint_vista), &operation_header) ||
 	    check_add_overflow(credits,
 		    DIV_ROUND_UP(operation_header, page_capacity), &credits) ||
 	    check_add_overflow(log->reserved_pages, credits, &required_pages))
@@ -3303,6 +3409,7 @@ static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 		if (err)
 			goto out_abort;
 	}
+	ntfs_log_set_checkpoint_start(log, &dumps, home_clean);
 	err = ntfs_log_checkpoint_space(log, &dumps);
 	if (err == -ENOSPC)
 		goto out_unlock;
@@ -3338,6 +3445,9 @@ static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 		lockdep_assert_held_write(&log->transaction_lock);
 		ntfs_log_clear_open_attrs(log);
 		ntfs_log_clear_dirty_pages(log);
+		bitmap_zero(log->retired_transaction_ids,
+				NTFS_LOG_TRANSACTION_SLOT_COUNT);
+		log->first_committed_lsn = 0;
 		log->growth_credits = 0;
 	}
 	log->checkpointed_home_generation =
@@ -3384,6 +3494,7 @@ static bool ntfs_log_skip_unchanged_checkpoint(struct ntfs_log *log)
 		!NVolErrors(log->vol) &&
 		log->checkpointed_generation_valid && !log->pending_lsn &&
 		!log->pending_checkpoint_lsn &&
+		!log->first_committed_lsn &&
 		!ntfs_log_has_deferred_free(log) &&
 		list_empty(&log->active_handles) &&
 		atomic64_read(&log->inode_writeback_generation) ==
@@ -3625,7 +3736,8 @@ static int ntfs_log_background_checkpoint(struct ntfs_log *log)
 		err = -EROFS;
 		goto out_unlock_append;
 	}
-	if (log->last_client_lsn == log->checkpoint_lsn && !log->pending_lsn) {
+	if (log->layout.current_lsn == log->checkpoint_lsn &&
+	    !log->pending_lsn) {
 		err = -EALREADY;
 		goto out_unlock_append;
 	}
@@ -3638,6 +3750,7 @@ static int ntfs_log_background_checkpoint(struct ntfs_log *log)
 	err = ntfs_log_build_dirty_page_dump(log, &dumps);
 	if (err)
 		goto out_unlock_append;
+	ntfs_log_set_checkpoint_start(log, &dumps, false);
 	err = ntfs_log_checkpoint_space(log, &dumps);
 	if (err)
 		goto out_unlock_append;
@@ -4759,7 +4872,7 @@ static int __ntfs_log_write_operation(struct ntfs_log_handle *handle,
 		goto out_unlock;
 	}
 	started = ntfs_log_task_cpu_time();
-	if (!packed && save_undo && undo_entry &&
+	if (journal_mft_fold && !packed && save_undo && undo_entry &&
 	    ntfs_log_aggregate_fold_mft_create(log, handle, operation,
 		    payload.len, &lsn)) {
 		ntfs_log_recording_account(
@@ -4825,6 +4938,21 @@ static int __ntfs_log_write_operation(struct ntfs_log_handle *handle,
 	aggregate_record = NULL;
 	/* A checkpoint may run before this caller returns from its flush. */
 	if (operation->redo_op == CommitTransaction) {
+		int index = ntfs_log_transaction_id_index(handle->transaction_id);
+
+		if (WARN_ON_ONCE(index < 0)) {
+			err = -EINVAL;
+			ntfs_log_abort_writer(log, err);
+			goto out_unlock;
+		}
+		set_bit(index, log->retired_transaction_ids);
+		set_bit(index, log->batch_committed_transaction_ids);
+		if (!log->first_committed_lsn ||
+		    ntfs_log_lsn_before_eq(&log->layout, handle->first_lsn,
+			    log->first_committed_lsn))
+			log->first_committed_lsn = handle->first_lsn;
+		if (handle->queue_deferred_free)
+			ntfs_log_defer_handle_frees(handle, index);
 		handle->commit_recorded = true;
 		ntfs_log_aggregate_commit_handle(handle);
 	} else if (operation->redo_op == ForgetTransaction) {
@@ -4837,9 +4965,7 @@ static int __ntfs_log_write_operation(struct ntfs_log_handle *handle,
 				ntfs_log_abort_writer(log, err);
 				goto out_unlock;
 			}
-			set_bit(index, log->retired_transaction_ids);
-			if (handle->queue_deferred_free)
-				ntfs_log_defer_handle_frees(handle, index);
+			set_bit(index, log->batch_committed_transaction_ids);
 		}
 	}
 	if (!packed)
@@ -5223,6 +5349,7 @@ static struct ntfs_log_handle *__ntfs_log_begin(struct ntfs_volume *vol,
 	u32 reserved = 0;
 	bool reclaimed = false;
 	bool id_retried = false;
+	bool checkpoint_id_retried = false;
 	bool reuse_growth;
 	int err;
 
@@ -5422,6 +5549,7 @@ retry:
 	if (err == -ENOSPC && nowait) {
 		if (log->pending_lsn)
 			mod_delayed_work(system_long_wq, &log->flush_work, 0);
+		ntfs_log_request_checkpoint(log);
 		err = -EAGAIN;
 		goto out_unlock;
 	}
@@ -5462,6 +5590,32 @@ retry:
 			"Journal flush after transaction ID exhaustion failed (error %d).",
 			err);
 		goto out_free;
+	}
+	if (err == -ENOSPC && !parent) {
+		if (writeback || nowait || ntfs_log_in_workqueue()) {
+			ntfs_log_request_checkpoint(log);
+			err = -EAGAIN;
+			goto out_unlock;
+		}
+		if (!checkpoint_id_retried) {
+			checkpoint_id_retried = true;
+			mutex_unlock(&log->append_lock);
+			up_read(&log->transaction_lock);
+			if (handle->admitted) {
+				up_read(&log->admission_lock);
+				handle->admitted = false;
+			}
+			up_read(&vol->journal_lock);
+			if (!mount_locked)
+				down_read(&vol->sb->s_umount);
+			err = ntfs_log_checkpoint_reason(vol, false,
+					NTFS_LOG_RECORDING_SPACE_CHECKPOINT, NULL);
+			if (!mount_locked)
+				up_read(&vol->sb->s_umount);
+			if (!err)
+				goto retry;
+			goto out_free;
+		}
 	}
 	if (err) {
 		ntfs_error(vol->sb,
@@ -6506,14 +6660,27 @@ static int ntfs_log_mft_operation(struct ntfs_log_handle *handle, u64 mft_no,
 int ntfs_log_mft_record_initialize(struct ntfs_log_handle *handle, u64 mft_no,
 		const struct mft_record *record, u64 *lsn_out)
 {
+	u32 bytes_in_use;
+	u32 record_size;
+
 	if (!handle || !handle->log || !record)
 		return -EINVAL;
-	if (handle->log->vol->mft_record_size > U16_MAX)
+	record_size = handle->log->vol->mft_record_size;
+	if (record_size > U16_MAX)
 		return -E2BIG;
+	/*
+	 * InitializeFileRecordSegment carries a complete MFT segment image.
+	 * Validate the used attribute area, but preserve the full record size in
+	 * the redo payload so replay sees the same image as the home MFT record.
+	 */
+	bytes_in_use = le32_to_cpu(record->bytes_in_use);
+	if (record->magic != magic_FILE || bytes_in_use <
+	    le16_to_cpu(record->attrs_offset) + sizeof(__le32) ||
+	    bytes_in_use > record_size || !IS_ALIGNED(bytes_in_use, 8))
+		return -EINVAL;
 
 	return ntfs_log_mft_operation(handle, mft_no, 0, 0,
-			InitializeFileRecordSegment, record,
-			handle->log->vol->mft_record_size,
+			InitializeFileRecordSegment, record, record_size,
 			DeallocateFileRecordSegment, NULL, 0, lsn_out);
 }
 
@@ -7472,9 +7639,12 @@ static int __ntfs_log_commit(struct ntfs_log_handle *handle)
 		!handle->log->async_commit ||
 		(handle->log->vol->sb->s_flags & (SB_SYNCHRONOUS | SB_DIRSYNC));
 	handle->queue_deferred_free = !wait_durable && handle->has_deferred_free;
-	err = ntfs_log_write_marker(handle, CommitTransaction, false);
-	if (!err)
-		err = ntfs_log_write_marker(handle, ForgetTransaction, wait_durable);
+	/*
+	 * Commit makes the transaction redoable.  Keep it that way until a home
+	 * checkpoint is durable; Forget here would let another NTFS reader drop
+	 * metadata that has not reached the volume yet.
+	 */
+	err = ntfs_log_write_marker(handle, CommitTransaction, wait_durable);
 	if (err) {
 		ntfs_error(handle->log->vol->sb,
 			"Journal commit failed (transaction %u, first LSN 0x%llx, last LSN 0x%llx, error %d).",
@@ -7631,11 +7801,9 @@ int ntfs_log_abort(struct ntfs_log_handle *handle)
 /* Quick formats leave old record LSNs behind in unallocated clusters. */
 static u64 ntfs_log_fresh_lsn(const struct ntfs_logfile_layout *layout)
 {
-	u64 seq = get_random_u64() & ((1ULL << (layout->seq_num_bits - 1)) - 1);
+	/* Match LFS initialization: leave the first two sequence values unused. */
+	u64 seq = 2;
 
-	/* Keep the initial LSN positive and leave room for subsequent wraps. */
-	if (!seq)
-		seq = 1;
 	return ntfs_byte_off_to_lsn(layout,
 			layout->first_page + layout->data_off, seq);
 }
@@ -7781,6 +7949,7 @@ int ntfs_log_start(struct ntfs_volume *vol,
 	u32 i;
 	int err;
 
+
 	if (!vol || !vol->logfile_ino)
 		return -EINVAL;
 	down_read(&vol->journal_lock);
@@ -7801,9 +7970,17 @@ int ntfs_log_start(struct ntfs_volume *vol,
 		kfree(log);
 		return -ENOMEM;
 	}
+	log->batch_committed_transaction_ids = bitmap_zalloc(
+			NTFS_LOG_TRANSACTION_SLOT_COUNT, GFP_NOFS);
+	if (!log->batch_committed_transaction_ids) {
+		bitmap_free(log->retired_transaction_ids);
+		kfree(log);
+		return -ENOMEM;
+	}
 	log->aggregate_hash = kcalloc(NTFS_LOG_AGGREGATE_HASH_SIZE,
 			sizeof(*log->aggregate_hash), GFP_NOFS);
 	if (!log->aggregate_hash) {
+		bitmap_free(log->batch_committed_transaction_ids);
 		bitmap_free(log->retired_transaction_ids);
 		kfree(log);
 		return -ENOMEM;
@@ -7874,11 +8051,19 @@ int ntfs_log_start(struct ntfs_volume *vol,
 				&log->layout);
 		if (!err) {
 			log->head_lsn = ntfs_log_fresh_lsn(&log->layout);
-			log->restart_log_open_count = 1;
+			log->restart_log_open_count = get_random_u32() + 1;
 		}
 	}
 	if (err)
 		goto out_free;
+	if (rp) {
+		err = ntfs_log_restore_tail_copies(log);
+		if (err)
+			goto out_free;
+		err = ntfs_log_restore_client_chain(log);
+		if (err)
+			goto out_free;
+	}
 	/*
 	 * The size trigger controls memory/I/O batch size, not durability age.
 	 * queue_delayed_work() below still keeps the first transaction's
@@ -7915,6 +8100,7 @@ out_free:
 	ntfs_log_free_sealed_pages(&log->sealed_pages);
 	kvfree(log->pending_page);
 	kfree(log->aggregate_hash);
+	bitmap_free(log->batch_committed_transaction_ids);
 	bitmap_free(log->retired_transaction_ids);
 	kfree(log);
 	return err;
@@ -8073,6 +8259,7 @@ static int __ntfs_log_stop(struct ntfs_volume *vol, bool clean, bool clear_dirty
 	ntfs_log_free_sealed_pages(&log->sealed_pages);
 	kvfree(log->pending_page);
 	kfree(log->aggregate_hash);
+	bitmap_free(log->batch_committed_transaction_ids);
 	bitmap_free(log->retired_transaction_ids);
 	kfree(log);
 	return err;

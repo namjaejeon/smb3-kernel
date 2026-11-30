@@ -1402,11 +1402,12 @@ static int ntfs_redo_apply_attr_names_dump(struct ntfs_redo_env *env,
 		u16 name_bytes;
 		int err;
 
-		if (bytes - off < sizeof(*ane))
-			return -EINVAL;
+		if (bytes - off < sizeof(*ane) || !ane->off) {
+			if (memchr_inv((const u8 *)buf + off, 0, bytes - off))
+				return -EINVAL;
+			break;
+		}
 		offset = le16_to_cpu(ane->off);
-		if (!offset)
-			return -EINVAL;
 
 		name_bytes = le16_to_cpu(ane->name_bytes);
 		off += sizeof(*ane);
@@ -1420,9 +1421,10 @@ static int ntfs_redo_apply_attr_names_dump(struct ntfs_redo_env *env,
 		entry = ntfs_redo_find_open_attr(env, offset);
 		if (!entry)
 			return -EUCLEAN;
-		if (!entry->expects_name ||
-		    entry->expected_name_len != name_bytes / sizeof(__le16) ||
-		    entry->name)
+		/* Windows leaves the name fields in the open-attribute entry zero. */
+		if (entry->name ||
+		    (entry->expects_name &&
+		     entry->expected_name_len != name_bytes / sizeof(__le16)))
 			return -EINVAL;
 
 		err = ntfs_redo_set_open_attr_name(entry, ane->name, name_bytes);
@@ -1714,7 +1716,7 @@ static int ntfs_redo_track_transaction(struct ntfs_redo_env *env,
 	u64 lsn = le64_to_cpu(hdr->this_lsn);
 	u16 op = le16_to_cpu(lrh->redo_op);
 
-	/* A v2 batch bitmap replaces both Commit and Forget records. */
+	/* A v2 batch bitmap retires committed slots after the durable batch. */
 	batch = ntfs_log_batch_commit_payload(lrh,
 			le32_to_cpu(hdr->client_data_len));
 	if (batch) {
@@ -3766,6 +3768,45 @@ static bool ntfs_redo_index_mst_valid(const struct index_block *ib, u32 bytes)
 }
 
 /*
+ * Windows can log the complete used portion of a newly allocated INDX block
+ * without logging its unused tail.  Treat that as a complete logical image
+ * only when the header and all bytes through index_length are present.
+ */
+static bool ntfs_redo_index_partial_image(const struct index_block *ib,
+		u32 data_len, u32 bytes_per_index, u16 record_off)
+{
+	u32 index_off = offsetof(struct index_block, index);
+	u32 allocated;
+	u32 used;
+	u32 entries;
+	u16 usa_ofs;
+	u16 usa_count;
+
+	if (record_off || data_len >= bytes_per_index ||
+	    data_len < index_off + sizeof(ib->index) ||
+	    ib->magic != magic_INDX)
+		return false;
+
+	usa_ofs = le16_to_cpu(ib->usa_ofs);
+	usa_count = le16_to_cpu(ib->usa_count);
+	if (!IS_ALIGNED(bytes_per_index, NTFS_BLOCK_SIZE) ||
+	    usa_count != 1 + (bytes_per_index >> NTFS_BLOCK_SIZE_BITS) ||
+	    usa_ofs < sizeof(struct ntfs_record) ||
+	    usa_ofs + usa_count * sizeof(__le16) > data_len)
+		return false;
+
+	allocated = le32_to_cpu(ib->index.allocated_size);
+	used = le32_to_cpu(ib->index.index_length);
+	entries = le32_to_cpu(ib->index.entries_offset);
+	if (allocated > bytes_per_index - index_off || used > allocated ||
+	    entries < sizeof(ib->index) || entries > used ||
+	    index_off + used > data_len)
+		return false;
+
+	return true;
+}
+
+/*
  * Replay UpdateNonresidentValue either into a generic stream byte range or,
  * for INDX buffers, through an MST-fixed temporary buffer.
  */
@@ -3804,6 +3845,10 @@ static int ntfs_redo_apply_nonresident_value(struct ntfs_volume *vol,
 		bool full_image = data_len == entry->bytes_per_index &&
 			data_len >= sizeof(*ib) &&
 			((const struct index_block *)data)->magic == magic_INDX;
+		bool partial_image = ntfs_redo_index_partial_image(
+				(const struct index_block *)data, data_len,
+				entry->bytes_per_index, record_off);
+		bool logged_image = full_image || partial_image;
 		bool valid_image;
 
 		buffer = kmalloc(bytes, GFP_NOFS);
@@ -3822,10 +3867,11 @@ static int ntfs_redo_apply_nonresident_value(struct ntfs_volume *vol,
 		/*
 		 * Full images also initialize newly allocated clusters, whose
 		 * previous contents need not have valid magic or MST protection.
-		 * Partial changes still require a valid, deprotected old image.
+		 * A partial logged image is accepted only when it contains the whole
+		 * used index, so its unused tail can be initialized to zero as well.
 		 */
 		valid_image = ntfs_redo_index_mst_valid(ib, entry->bytes_per_index);
-		if (!full_image &&
+		if (!logged_image &&
 		    (post_read_mst_fixup((struct ntfs_record *)ib,
 				entry->bytes_per_index) ||
 		     !ntfs_is_indx_recordp(&ib->magic))) {
@@ -3833,6 +3879,8 @@ static int ntfs_redo_apply_nonresident_value(struct ntfs_volume *vol,
 			kfree(buffer);
 			goto out_close;
 		}
+		if (logged_image)
+			memset(buffer + record_off, 0, entry->bytes_per_index);
 		if (valid_image && replay_lsn &&
 		    replay_lsn <= le64_to_cpu(ib->lsn) &&
 		    le64_to_cpu(ib->lsn) <= entry->env->layout.current_lsn) {
@@ -3948,6 +3996,10 @@ static int ntfs_redo_load_restart(struct ntfs_volume *vol,
 	       (unsigned long long)lsn);
 	if (!lsn)
 		return 0;
+
+	err = ntfs_log_load_tail_copies(vol->logfile_ino, &env->layout);
+	if (err)
+		return err;
 
 	err = ntfs_log_read_client_record(vol->logfile_ino, &env->layout, lsn,
 			&hdr, &payload, &payload_len);
@@ -4372,6 +4424,7 @@ static int ntfs_redo_validate_record(struct ntfs_volume *vol,
 static int ntfs_redo_apply_zero_end_of_file_record(struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u16 data_len)
 {
+	struct ntfs_inode *ni;
 	struct inode *vi;
 	struct mft_record *mrec;
 	u64 mft_no;
@@ -4389,14 +4442,20 @@ static int ntfs_redo_apply_zero_end_of_file_record(struct ntfs_volume *vol,
 	    data_len != vol->mft_record_size - zero_off)
 		return -EINVAL;
 
-	vi = ntfs_iget(vol->sb, mft_no);
-	if (IS_ERR(vi))
-		return PTR_ERR(vi);
+	/*
+	 * This record can describe a newly-created file whose $DATA attribute
+	 * has not yet been replayed.  ntfs_iget() parses the full inode and
+	 * rejects that intermediate on-disk state, but this opcode only edits
+	 * bytes in the MFT record itself.
+	 */
+	ni = ntfs_redo_get_mft_record_inode(vol, mft_no, &vi);
+	if (IS_ERR(ni))
+		return PTR_ERR(ni);
 
-	mrec = map_mft_record(NTFS_I(vi));
+	mrec = map_mft_record(ni);
 	if (IS_ERR(mrec)) {
 		err = PTR_ERR(mrec);
-		goto out_iput;
+		goto out_put;
 	}
 	if (replay_lsn && replay_lsn <= le64_to_cpu(mrec->lsn)) {
 		err = 0;
@@ -4406,16 +4465,16 @@ static int ntfs_redo_apply_zero_end_of_file_record(struct ntfs_volume *vol,
 		mrec->lsn = cpu_to_le64(replay_lsn);
 
 	memset((u8 *)mrec + zero_off, 0, data_len);
-	err = ntfs_prepare_mft_record_write(NTFS_I(vi));
+	err = ntfs_prepare_mft_record_write(ni);
 	if (err)
 		goto out_unmap;
 
-	mark_mft_record_dirty(NTFS_I(vi));
-	err = write_mft_record(NTFS_I(vi), mrec, 1);
+	mark_mft_record_dirty(ni);
+	err = write_mft_record(ni, mrec, 1);
 out_unmap:
-	unmap_mft_record(NTFS_I(vi));
-out_iput:
-	iput(vi);
+	unmap_mft_record(ni);
+out_put:
+	ntfs_redo_put_mft_record_inode(ni, vi);
 	return err;
 }
 
@@ -5864,7 +5923,7 @@ static int ntfs_log_replay_run_analysis(struct ntfs_volume *vol,
 	const struct restart_area *ra;
 	const struct log_client_record *client_array;
 	const struct log_client_record *client_record;
-	struct ntfs_logfile_layout layout;
+	struct ntfs_logfile_layout layout = { };
 	struct ntfs_lfs_record_hdr hdr;
 	struct ntfs_log_checkpoint *checkpoint;
 	struct ntfs_log_restart_table *restart_table;
@@ -5937,20 +5996,17 @@ static int ntfs_log_replay_run_analysis(struct ntfs_volume *vol,
 	if (!lsn)
 		return 0;
 
+
+	err = ntfs_log_load_tail_copies(vol->logfile_ino, &layout);
+	if (err)
+		return err;
+
 	err = ntfs_log_read_client_record(vol->logfile_ino, &layout, lsn, &hdr,
 			&payload, &payload_len);
 	if (err) {
-		/*
-		 * The client restart record could not be read.  This normally
-		 * means its LSN sits past the durable tail of the log (the
-		 * page that would hold it was never written), so the most
-		 * recent checkpoint is not on disk and the journal cannot be
-		 * replayed.  Propagate the error so the caller leaves the
-		 * volume flagged dirty for an external repair tool.
-		 */
 		ntfs_error(vol->sb,
-			"LogFile restart record (lsn 0x%llx) is not present in the durable log; $LogFile cannot be replayed.",
-			(unsigned long long)lsn);
+			"Cannot read LogFile client restart record at LSN 0x%llx (error %d).",
+			(unsigned long long)lsn, err);
 		return err;
 	}
 
@@ -6797,6 +6853,10 @@ static bool ntfs_restart_record_is_durable(struct inode *log_vi,
 	lsn = le64_to_cpu(client_record->client_restart_lsn);
 	if (!lsn)
 		return true;
+
+	err = ntfs_log_load_tail_copies(log_vi, &layout);
+	if (err)
+		return false;
 
 	err = ntfs_log_read_client_record(log_vi, &layout, lsn, &hdr,
 			&payload, &payload_len);

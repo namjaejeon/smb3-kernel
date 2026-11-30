@@ -30,15 +30,14 @@ static bool ntfs_log_read_layout_valid(const struct ntfs_logfile_layout *layout)
 	return true;
 }
 
-static int ntfs_log_read_page(struct inode *log_vi,
+static int ntfs_log_read_rcrd(struct inode *log_vi,
 		const struct ntfs_logfile_layout *layout, u64 page_off, void *page)
 {
 	struct ntfs_record_page_hdr *hdr = page;
 	u32 usa_off, usa_count, usa_end;
 	s64 got;
 
-	if (page_off < layout->first_page || page_off >= layout->log_size ||
-	    page_off > S64_MAX)
+	if (page_off > S64_MAX || page_off > layout->log_size - layout->page_size)
 		return -EINVAL;
 	got = ntfs_inode_mapping_pread(log_vi, page_off, layout->page_size, page);
 	if (got != layout->page_size)
@@ -55,6 +54,90 @@ static int ntfs_log_read_page(struct inode *log_vi,
 	    post_read_mst_fixup((struct ntfs_record *)page, layout->page_size))
 		return -EINVAL;
 	return 0;
+}
+
+int ntfs_log_load_tail_copies(struct inode *log_vi,
+		struct ntfs_logfile_layout *layout)
+{
+	struct ntfs_record_page_hdr *page;
+	unsigned int i;
+	int err = 0;
+
+	if (!ntfs_log_read_layout_valid(layout))
+		return -EINVAL;
+	memset(layout->tail_copies, 0, sizeof(layout->tail_copies));
+	if (layout->first_page != NTFS_LOG_V1_FIRST_PAGE * (u64)layout->page_size)
+		return 0;
+
+	page = kmalloc(layout->page_size, GFP_NOFS);
+	if (!page)
+		return -ENOMEM;
+
+	/* LFS 1.x keeps two copies of partial pages after the restart pages. */
+	for (i = 0; i < NTFS_LOG_V1_TAIL_COPIES; i++) {
+		u64 off = (2ULL + i) * layout->page_size;
+		u64 file_off, lsn, end_off;
+		u16 next_off;
+
+		err = ntfs_log_read_rcrd(log_vi, layout, off, page);
+		if (err == -EINVAL) {
+			err = 0;
+			continue;
+		}
+		if (err)
+			break;
+
+		/* On a tail copy the usual page LSN field holds its ring offset. */
+		file_off = le64_to_cpu(page->rhdr.lsn);
+		lsn = le64_to_cpu(page->record_hdr.last_end_lsn);
+		next_off = le16_to_cpu(page->record_hdr.next_record_off);
+		if (file_off < layout->first_page ||
+		    file_off > layout->log_size - layout->page_size ||
+		    !IS_ALIGNED(file_off, layout->page_size) ||
+		    !(page->rflags & LOG_PAGE_LOG_RECORD_END) ||
+		    next_off <= layout->data_off || next_off > layout->page_size ||
+		    !lsn || lsn < layout->oldest_lsn ||
+		    ntfs_lsn_to_byte_off(layout, lsn, &end_off) ||
+		    (end_off & ~((u64)layout->page_mask)) != file_off)
+			continue;
+
+		layout->tail_copies[i].file_off = file_off;
+		layout->tail_copies[i].last_end_lsn = lsn;
+	}
+	kfree(page);
+	return err;
+}
+
+static int ntfs_log_read_page(struct inode *log_vi,
+		const struct ntfs_logfile_layout *layout, u64 page_off, void *buf)
+{
+	struct ntfs_record_page_hdr *page = buf;
+	u64 best_lsn, copy_off = 0;
+	unsigned int i;
+	int err;
+
+	if (page_off < layout->first_page)
+		return -EINVAL;
+	err = ntfs_log_read_rcrd(log_vi, layout, page_off, page);
+	if (err && err != -EINVAL)
+		return err;
+
+	best_lsn = err ? 0 : le64_to_cpu(page->record_hdr.last_end_lsn);
+	for (i = 0; i < NTFS_LOG_V1_TAIL_COPIES; i++) {
+		const struct ntfs_log_tail_copy *copy = &layout->tail_copies[i];
+
+		if (copy->file_off != page_off || copy->last_end_lsn <= best_lsn)
+			continue;
+		best_lsn = copy->last_end_lsn;
+		copy_off = (2ULL + i) * layout->page_size;
+	}
+	if (!copy_off)
+		return err;
+
+	err = ntfs_log_read_rcrd(log_vi, layout, copy_off, page);
+	if (!err)
+		page->rhdr.lsn = page->record_hdr.last_end_lsn;
+	return err;
 }
 
 static int ntfs_log_record_position(const struct ntfs_logfile_layout *layout,
@@ -275,7 +358,6 @@ int ntfs_log_checkpoint_dump_data(const struct ntfs_lfs_record_hdr *hdr,
 	if (le16_to_cpu(lrh->redo_op) != expected_op ||
 	    le16_to_cpu(lrh->undo_op) != Noop ||
 	    le16_to_cpu(lrh->undo_len) ||
-	    le16_to_cpu(lrh->undo_off) != redo_off ||
 	    le16_to_cpu(lrh->lcns_follow) ||
 	    actual_len < expected_len ||
 	    (actual_len != expected_len &&

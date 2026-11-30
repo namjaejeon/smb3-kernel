@@ -98,6 +98,7 @@ struct restart_page_header {
  * gcc: Force enum bit width to 16.
  */
 enum {
+	RESTART_SINGLE_PAGE_IO	= cpu_to_le16(0x0001),
 	RESTART_VOLUME_IS_CLEAN	= cpu_to_le16(0x0002),
 	RESTART_SPACE_FILLER	= cpu_to_le16(0xffff),
 } __packed;
@@ -134,9 +135,10 @@ enum {
  *   should be 0, i.e. the first (and only) client record is in use.  On
  *   WinXP and presumably later, the logfile is always open, even on clean
  *   shutdown so this should always be 0.
- * @flags: Flags modifying LFS behaviour.  On Win2k and presumably earlier
- *   this is always 0.  On WinXP and presumably later, if the logfile was
- *   shutdown cleanly, the second bit, RESTART_VOLUME_IS_CLEAN, is set.
+ * @flags: Flags modifying LFS behaviour.  RESTART_SINGLE_PAGE_IO indicates
+ *   that log pages are written with single-page I/O.  On WinXP and presumably
+ *   later, if the logfile was shutdown cleanly, the second bit,
+ *   RESTART_VOLUME_IS_CLEAN, is set.
  *   This bit is cleared when the volume is mounted by WinXP and set when
  *   the volume is dismounted, thus if the logfile is dirty, this bit is
  *   clear.  Thus we don't need to check the Windows version to determine
