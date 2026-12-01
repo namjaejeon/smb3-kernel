@@ -1082,6 +1082,31 @@ static int ntfs_zero_append_gap(struct inode *vi, loff_t start, loff_t end)
 			ntfs_seek_iomap_next, &ntfs_iomap_folio_ops, NULL);
 }
 
+/*
+ * Write zeroes through the page cache into new gap clusters of a delayed
+ * append.  Writeback then allocates them like the appended data instead of
+ * leaving holes that would fragment the runlist into alternating extents.
+ */
+static int ntfs_fill_append_gap(struct kiocb *iocb, loff_t start, loff_t end)
+{
+	struct kiocb kiocb;
+	struct iov_iter iter;
+	struct bio_vec bv;
+	ssize_t ret;
+
+	if (WARN_ON_ONCE(end - start > PAGE_SIZE))
+		return -EIO;
+	bvec_set_page(&bv, ZERO_PAGE(0), end - start, 0);
+	iov_iter_bvec(&iter, ITER_SOURCE, &bv, 1, end - start);
+	init_sync_kiocb(&kiocb, iocb->ki_filp);
+	kiocb.ki_pos = start;
+	ret = iomap_file_buffered_write(&kiocb, &iter, ntfs_write_iomap_next,
+			&ntfs_iomap_folio_ops, NULL);
+	if (ret < 0)
+		return ret;
+	return ret == end - start ? 0 : -ENOSPC;
+}
+
 struct ntfs_ordered_append_undo {
 	struct inode *vi;
 	loff_t old_size;
@@ -1393,9 +1418,10 @@ static ssize_t ntfs_buffered_gap_append(struct kiocb *iocb,
 }
 
 /*
- * Extend an eligible buffered append, including a small gap, with holes.
- * Iomap reserves or allocates the new clusters as space permits. A physical
- * partial-EOF cluster must still be zeroed before initialized size is published.
+ * Extend an eligible buffered append, including a gap within the EOF page,
+ * with holes.  Iomap reserves or allocates the new clusters as space permits.
+ * A physical partial-EOF cluster must still be zeroed before initialized size
+ * is published.
  */
 static bool ntfs_begin_delalloc_append(struct ntfs_inode *ni,
 		unsigned int ki_flags, loff_t pos, loff_t end,
@@ -1417,7 +1443,7 @@ static bool ntfs_begin_delalloc_append(struct ntfs_inode *ni,
 	    old_size != i_size_read(vi) || end <= pos || NInoEverMapped(ni))
 		return false;
 	if (pos > old_size &&
-	    (!NInoNonResident(ni) || pos - old_size >= vol->cluster_size ||
+	    (!NInoNonResident(ni) ||
 	     (old_size >> PAGE_SHIFT) != ((pos - 1) >> PAGE_SHIFT)))
 		return false;
 
@@ -1501,7 +1527,7 @@ ssize_t ntfs_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	ssize_t count;
 	loff_t pos, end, physical_tail;
 	int err;
-	loff_t old_data_size, old_init_size;
+	loff_t old_data_size, old_init_size, old_alloc_size;
 	bool append_gap, retry_regular, ordered_append = false;
 	bool delalloc_append;
 	bool empty_buffered_write;
@@ -1561,6 +1587,7 @@ retry:
 
 	old_data_size = ni->data_size;
 	old_init_size = ni->initialized_size;
+	old_alloc_size = ni->allocated_size;
 	append_gap = pos > old_data_size &&
 		pos - old_data_size < vol->cluster_size &&
 		(old_data_size >> PAGE_SHIFT) == ((pos - 1) >> PAGE_SHIFT) &&
@@ -1686,6 +1713,12 @@ retry:
 			iocb->ki_pos += ret;
 		}
 		goto out;
+	}
+
+	if (delalloc_append && NInoNonResident(ni) && pos > old_alloc_size) {
+		ret = ntfs_fill_append_gap(iocb, old_alloc_size, pos);
+		if (ret < 0)
+			goto out;
 	}
 
 	if (NInoNonResident(ni) && iocb->ki_flags & IOCB_DIRECT)
