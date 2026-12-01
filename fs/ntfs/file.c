@@ -1444,7 +1444,9 @@ static bool ntfs_begin_delalloc_append(struct ntfs_inode *ni,
 		return false;
 	if (pos > old_size &&
 	    (!NInoNonResident(ni) ||
-	     (old_size >> PAGE_SHIFT) != ((pos - 1) >> PAGE_SHIFT)))
+	     (old_size >> PAGE_SHIFT) != ((pos - 1) >> PAGE_SHIFT) ||
+	     (pos - old_size >= vol->cluster_size &&
+	      PAGE_ALIGNED(old_size))))
 		return false;
 
 	if (NInoNonResident(ni)) {
