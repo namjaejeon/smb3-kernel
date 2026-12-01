@@ -1938,9 +1938,15 @@ static int ntfs_redo_seed_stream_runlist(
 {
 	struct ntfs_redo_dirty_page *dirty_page;
 	struct ntfs_inode *ni = NTFS_I(stream_vi);
-	struct runlist_element *merged;
+	struct runlist_element *rl = NULL;
+	struct xarray map;
+	unsigned long vcn, nr = 0;
+	void *val;
+	s64 next_vcn = 0;
 	u64 max_size = 0;
 	unsigned long flags;
+	int count = 0;
+	int err = 0;
 
 	if (!open_attr->env || !NInoNonResident(ni))
 		return 0;
@@ -1956,12 +1962,14 @@ static int ntfs_redo_seed_stream_runlist(
 	if (ni->mft_no == FILE_MFT)
 		return 0;
 
-	down_write(&ni->runlist.lock);
-	kvfree(ni->runlist.rl);
-	ni->runlist.rl = NULL;
-	ni->runlist.count = 0;
-	ni->runlist.rl_hint = -1;
-
+	/*
+	 * Dirty-page ranges are tracked per log record, so entries can overlap
+	 * and, after clusters were reallocated, map one VCN to different LCNs.
+	 * Feeding them one by one to ntfs_runlists_merge() then fails with
+	 * "Run lists overlap" and aborts the whole replay.  Collect a single
+	 * VCN -> LCN map instead, letting the later (newer) entry win.
+	 */
+	xa_init(&map);
 	list_for_each_entry(dirty_page, &open_attr->env->dirty_pages, list) {
 		u32 i;
 
@@ -1969,43 +1977,65 @@ static int ntfs_redo_seed_stream_runlist(
 			continue;
 
 		for (i = 0; i < dirty_page->lcns_follow; i++) {
-			struct runlist_element *source;
-			s64 lcn;
-			s64 vcn;
-			u64 size;
+			u64 page_vcn = dirty_page->vcn + i;
+			u64 lcn = dirty_page->page_lcns[i];
 
-			if (!dirty_page->page_lcns[i])
+			if (!lcn)
 				continue;
-			vcn = dirty_page->vcn + i;
-			/* A larger bitmap update can overlap an earlier dirty range. */
-			lcn = ntfs_rl_vcn_to_lcn(ni->runlist.rl, vcn);
-			if (lcn >= 0 && (u64)lcn == dirty_page->page_lcns[i])
-				continue;
-			source = kmalloc_array(2, sizeof(*source), GFP_NOFS);
-			if (!source) {
-				up_write(&ni->runlist.lock);
-				return -ENOMEM;
+			if (page_vcn > ULONG_MAX || lcn > LONG_MAX ||
+			    page_vcn >= (u64)S64_MAX >> ni->vol->cluster_size_bits) {
+				err = -EINVAL;
+				goto out_map;
 			}
-			source[0].vcn = vcn;
-			source[0].lcn = dirty_page->page_lcns[i];
-			source[0].length = 1;
-			source[1].vcn = vcn + 1;
-			source[1].lcn = LCN_ENOENT;
-			source[1].length = 0;
-
-			merged = ntfs_runlists_merge(&ni->runlist, source, 2,
-					&ni->runlist.count);
-			if (IS_ERR(merged)) {
-				kfree(source);
-				up_write(&ni->runlist.lock);
-				return PTR_ERR(merged);
-			}
-			ni->runlist.rl = merged;
-			size = (u64)(vcn + 1) << ni->vol->cluster_size_bits;
-			if (size > max_size)
-				max_size = size;
+			if (!xa_load(&map, page_vcn))
+				nr++;
+			err = xa_err(xa_store(&map, page_vcn, xa_mk_value(lcn),
+					GFP_NOFS));
+			if (err)
+				goto out_map;
 		}
 	}
+
+	if (nr) {
+		/* One run per VCN at worst, plus gaps and the terminator. */
+		rl = kvcalloc(2 * nr + 1, sizeof(*rl), GFP_NOFS);
+		if (!rl) {
+			err = -ENOMEM;
+			goto out_map;
+		}
+		xa_for_each(&map, vcn, val) {
+			s64 lcn = xa_to_value(val);
+
+			if (count && rl[count - 1].lcn >= 0 &&
+			    rl[count - 1].vcn + rl[count - 1].length == vcn &&
+			    rl[count - 1].lcn + rl[count - 1].length == lcn) {
+				rl[count - 1].length++;
+				next_vcn++;
+				continue;
+			}
+			if (next_vcn < vcn) {
+				rl[count].vcn = next_vcn;
+				rl[count].lcn = LCN_RL_NOT_MAPPED;
+				rl[count].length = vcn - next_vcn;
+				count++;
+			}
+			rl[count].vcn = vcn;
+			rl[count].lcn = lcn;
+			rl[count].length = 1;
+			count++;
+			next_vcn = vcn + 1;
+		}
+		rl[count].vcn = next_vcn;
+		rl[count].lcn = LCN_ENOENT;
+		rl[count].length = 0;
+		count++;
+		max_size = (u64)next_vcn << ni->vol->cluster_size_bits;
+	}
+
+	down_write(&ni->runlist.lock);
+	kvfree(ni->runlist.rl);
+	ni->runlist.rl = rl;
+	ni->runlist.count = count;
 	ni->runlist.rl_hint = -1;
 	up_write(&ni->runlist.lock);
 	NInoClearFullyMapped(ni);
@@ -2023,7 +2053,9 @@ static int ntfs_redo_seed_stream_runlist(
 			i_size_write(stream_vi, max_size);
 	}
 
-	return 0;
+out_map:
+	xa_destroy(&map);
+	return err;
 }
 
 static int ntfs_redo_open_stream(struct ntfs_volume *vol,
