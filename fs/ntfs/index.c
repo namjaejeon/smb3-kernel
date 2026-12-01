@@ -4346,13 +4346,18 @@ static int ntfs_index_root_replace_transacted(
 		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
 		struct index_root *new_root, u32 new_root_len);
 
-/* A resident root has a hard size limit, even in an otherwise empty extent. */
+/*
+ * A resident root has a hard size limit, even in an otherwise empty extent.
+ * Move all entries of @expanded into a new child block and leave the root
+ * with only an end entry pointing to it.  A leaf root becomes a node root.
+ */
 static int ntfs_index_root_raise_transacted(struct ntfs_log_handle *handle,
 		struct ntfs_index_context *icx, struct index_root *expanded)
 {
 	struct index_block *child;
 	struct index_entry *end;
 	u32 entries_len, child_off, root_len;
+	bool leaf = (expanded->index.flags & NODE_MASK) == SMALL_INDEX;
 	s64 vcn;
 	int err;
 
@@ -4360,7 +4365,10 @@ static int ntfs_index_root_raise_transacted(struct ntfs_log_handle *handle,
 		return -EOPNOTSUPP;
 	entries_len = le32_to_cpu(expanded->index.index_length) -
 		le32_to_cpu(expanded->index.entries_offset);
-	child = ntfs_ib_alloc(0, icx->block_size, INDEX_NODE);
+	/* A leaf end entry grows by a VCN below; it must not be the only one. */
+	if (leaf && entries_len < 2 * sizeof(struct index_entry_header))
+		return -EIO;
+	child = ntfs_ib_alloc(0, icx->block_size, leaf ? LEAF_NODE : INDEX_NODE);
 	if (!child)
 		return -ENOMEM;
 	child_off = le32_to_cpu(child->index.entries_offset);
@@ -4382,6 +4390,12 @@ static int ntfs_index_root_raise_transacted(struct ntfs_log_handle *handle,
 	/* The new root contains only an end entry pointing to the old level. */
 	ntfs_ir_nill(expanded);
 	end = ntfs_ie_get_first(&expanded->index);
+	if (leaf) {
+		end->flags |= INDEX_ENTRY_NODE;
+		end->length = cpu_to_le16(sizeof(struct index_entry_header) +
+				sizeof(s64));
+		expanded->index.flags = LARGE_INDEX;
+	}
 	ntfs_ie_set_vcn(end, vcn);
 	expanded->index.index_length = cpu_to_le32(
 		le32_to_cpu(expanded->index.entries_offset) +
@@ -5467,6 +5481,67 @@ static int ntfs_index_root_move_transacted(struct ntfs_log_handle *handle,
 	return ntfs_index_root_context_refresh(icx);
 }
 
+/*
+ * Push a full leaf root down into the index allocation that a previous
+ * collapse (or another implementation) left behind.  The initial reparent
+ * below only handles an index that has no allocation attributes yet.
+ */
+static int ntfs_index_leaf_root_raise_transacted(
+		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
+		struct index_entry *new_entry)
+{
+	struct index_root *old_root = icx->ir;
+	struct index_root *expanded;
+	struct attr_record *attr = icx->actx->attr;
+	u32 entry_len = le16_to_cpu(new_entry->length);
+	u32 entries_off = le32_to_cpu(old_root->index.entries_offset);
+	u32 index_len = le32_to_cpu(old_root->index.index_length);
+	u32 old_root_len = le32_to_cpu(attr->data.resident.value_length);
+	ptrdiff_t entry_pos;
+	int err;
+
+	if ((old_root->index.flags & NODE_MASK) != SMALL_INDEX)
+		return -EOPNOTSUPP;
+	entry_pos = (u8 *)icx->entry - (u8 *)ntfs_ie_get_first(&old_root->index);
+	if (entries_off > index_len || entry_pos < 0 ||
+	    entry_pos > index_len - entries_off ||
+	    old_root_len < offsetof(struct index_root, index) + index_len)
+		return -EIO;
+
+	expanded = kzalloc(old_root_len + entry_len, GFP_NOFS);
+	if (!expanded)
+		return -ENOMEM;
+	memcpy(expanded, old_root, old_root_len);
+	ntfs_ie_insert(&expanded->index, new_entry,
+			(struct index_entry *)((u8 *)ntfs_ie_get_first(&expanded->index) +
+				entry_pos));
+	expanded->index.allocated_size = expanded->index.index_length;
+
+	err = ntfs_index_state_register_home_undo(handle, icx->idx_ni);
+	if (err)
+		goto out;
+	if (!icx->ia_ni) {
+		icx->ia_ni = ntfs_ia_open(icx, icx->idx_ni);
+		if (!icx->ia_ni) {
+			err = -ENOENT;
+			goto out;
+		}
+	}
+	err = ntfs_index_inode_state_register_home_undo(handle, icx->ia_ni);
+	if (err)
+		goto out;
+	err = ntfs_index_root_raise_transacted(handle, icx, expanded);
+	if (!err)
+		NInoSetIndexAllocPresent(icx->idx_ni);
+out:
+	if (err && err != -ENOSPC)
+		ntfs_error(icx->idx_ni->vol->sb,
+			   "Index root push-down into existing allocation failed for inode %llu (error %d).",
+			   (unsigned long long)icx->idx_ni->mft_no, err);
+	kfree(expanded);
+	return err;
+}
+
 static int ntfs_index_root_reparent_transacted(
 		struct ntfs_log_handle *handle, struct ntfs_index_context *icx,
 		struct index_entry *new_entry, struct mft_record *mrec,
@@ -5490,17 +5565,23 @@ static int ntfs_index_root_reparent_transacted(
 	ptrdiff_t record_pos;
 	u16 entry_len;
 	u16 value_off;
+	bool has_alloc, has_bitmap;
 	int err;
 
 	if (!old_root || !icx->entry || !icx->actx ||
 	    icx->block_size < NTFS_BLOCK_SIZE ||
 	    icx->block_size > U16_MAX ||
-	    !is_power_of_2(icx->block_size) ||
-	    ntfs_attr_exist(icx->idx_ni, AT_INDEX_ALLOCATION, icx->name,
-			icx->name_len) ||
-	    ntfs_attr_exist(icx->idx_ni, AT_BITMAP, icx->name,
-			icx->name_len))
+	    !is_power_of_2(icx->block_size))
 		return -EOPNOTSUPP;
+	has_alloc = ntfs_attr_exist(icx->idx_ni, AT_INDEX_ALLOCATION,
+			icx->name, icx->name_len);
+	has_bitmap = ntfs_attr_exist(icx->idx_ni, AT_BITMAP, icx->name,
+			icx->name_len);
+	if (has_alloc != has_bitmap)
+		return -EOPNOTSUPP;
+	if (has_alloc)
+		return ntfs_index_leaf_root_raise_transacted(handle, icx,
+				new_entry);
 
 	entry_len = le16_to_cpu(new_entry->length);
 	entries_off = le32_to_cpu(old_root->index.entries_offset);
