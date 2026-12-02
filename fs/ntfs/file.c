@@ -1419,7 +1419,9 @@ static ssize_t ntfs_buffered_gap_append(struct kiocb *iocb,
 
 /*
  * Extend an eligible buffered append, including a gap within the EOF page,
- * with holes.  Iomap reserves or allocates the new clusters as space permits.
+ * with holes.  A gap that contains a whole cluster is left to the regular
+ * path so that the cluster stays a hole.  Iomap reserves or allocates the
+ * new clusters as space permits.
  * A physical partial-EOF cluster must still be zeroed before initialized size
  * is published.
  */
@@ -1445,8 +1447,7 @@ static bool ntfs_begin_delalloc_append(struct ntfs_inode *ni,
 	if (pos > old_size &&
 	    (!NInoNonResident(ni) ||
 	     (old_size >> PAGE_SHIFT) != ((pos - 1) >> PAGE_SHIFT) ||
-	     (pos - old_size >= vol->cluster_size &&
-	      PAGE_ALIGNED(old_size))))
+	     round_up(old_size, vol->cluster_size) + vol->cluster_size <= pos))
 		return false;
 
 	if (NInoNonResident(ni)) {
