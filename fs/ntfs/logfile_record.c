@@ -1769,15 +1769,7 @@ static int ntfs_log_seal_pending_page(struct ntfs_log *log)
 	if (!log->pending_page)
 		return 0;
 	page = log->pending_page;
-	/*
-	 * Once sealed, this page will never receive another record.  The normal
-	 * page LSN points at the next record slot, so leave the last-record LSN
-	 * sentinel here to make replay advance directly to the next RCRD page
-	 * instead of interpreting the unused remainder as a record.
-	 */
-	if (log->pending_page_records)
-		((struct ntfs_record_page_hdr *)page)->rhdr.lsn =
-			((struct ntfs_record_page_hdr *)page)->record_hdr.last_end_lsn;
+	/* Keep the next-record LSN; native NTFS uses it to scan this page. */
 	err = pre_write_mst_fixup((struct ntfs_record *)page,
 			log->layout.page_size);
 	if (err)
