@@ -480,20 +480,38 @@ retry_remap:
 	return lcn;
 }
 
+/*
+ * A partially mapped runlist ends in an LCN_RL_NOT_MAPPED terminator rather
+ * than LCN_ENOENT.  Return that terminator for a @vcn past the last mapped
+ * run so that callers map the extent holding @vcn instead of treating it as
+ * being beyond the end of the attribute.
+ */
+static struct runlist_element *ntfs_rl_find_past_end(struct runlist *runlist,
+		const s64 vcn)
+{
+	struct runlist_element *end = &runlist->rl[runlist->count - 1];
+
+	if (end->lcn == LCN_RL_NOT_MAPPED && vcn >= end->vcn)
+		return end;
+	return ERR_PTR(-ENOENT);
+}
+
 struct runlist_element *__ntfs_attr_find_vcn_nolock(struct runlist *runlist, const s64 vcn)
 {
 	size_t lower_idx, upper_idx, idx;
 	struct runlist_element *run;
 	int rh = runlist->rl_hint;
 
-	if (runlist->count <= 1)
+	if (!runlist->rl || !runlist->count)
 		return ERR_PTR(-ENOENT);
+	if (runlist->count == 1)
+		return ntfs_rl_find_past_end(runlist, vcn);
 
 	if (runlist->count - 1 > rh && runlist->rl[rh].vcn <= vcn) {
 		if (vcn < runlist->rl[rh].vcn + runlist->rl[rh].length)
 			return &runlist->rl[rh];
 		if (runlist->count - 2 == rh)
-			return ERR_PTR(-ENOENT);
+			return ntfs_rl_find_past_end(runlist, vcn);
 
 		lower_idx = rh + 1;
 	} else {
@@ -514,7 +532,7 @@ struct runlist_element *__ntfs_attr_find_vcn_nolock(struct runlist *runlist, con
 		return run;
 	}
 	if (vcn >= run->vcn + run->length)
-		return ERR_PTR(-ENOENT);
+		return ntfs_rl_find_past_end(runlist, vcn);
 
 	upper_idx = runlist->count - 2;
 
