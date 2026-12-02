@@ -6,6 +6,7 @@
  */
 
 #include <linux/blkdev.h>
+#include <linux/buffer_head.h>
 
 #include "ntfs.h"
 
@@ -69,6 +70,39 @@ int ntfs_bdev_read(struct block_device *bdev, char *data, loff_t start, size_t s
 	if ((op & REQ_OP_MASK) == REQ_OP_READ)
 		invalidate_kernel_vmap_range(data, size);
 	return error;
+}
+
+/*
+ * Dirty only the device blocks of @folio that overlap [@from, @from + @len).
+ *
+ * A block-device folio can cache several clusters.  Some of those clusters
+ * may have been rewritten since they were cached, through the page cache of
+ * the attribute that owns them, so their cached copy is stale.  Dirtying the
+ * whole folio would write that stale copy back over the newer contents.
+ */
+static void ntfs_bdev_dirty_range(struct folio *folio, size_t from,
+		size_t len)
+{
+#ifdef CONFIG_BUFFER_HEAD
+	struct buffer_head *head, *bh;
+	size_t bh_off = 0;
+
+	head = folio_buffers(folio);
+	if (!head)
+		head = create_empty_buffers(folio,
+				i_blocksize(folio->mapping->host), 0);
+	bh = head;
+	do {
+		if (bh_off < from + len && bh_off + bh->b_size > from) {
+			set_buffer_uptodate(bh);
+			mark_buffer_dirty(bh);
+		}
+		bh_off += bh->b_size;
+		bh = bh->b_this_page;
+	} while (bh != head);
+#else
+	folio_mark_dirty(folio);
+#endif
 }
 
 /*
@@ -139,7 +173,8 @@ copy:
 				src + buf_off, len);
 		buf_off += len;
 		folio_mark_uptodate(folio);
-		folio_mark_dirty(folio);
+		ntfs_bdev_dirty_range(folio, offset - folio_pos(folio) + from,
+				len);
 		folio_unlock(folio);
 		folio_put(folio);
 		if (idx == last)
