@@ -38,8 +38,11 @@ static void ntfs_report_write_enospc(struct inode *inode, const char *stage,
 }
 
 /*
- * iomap_zero_range is called for an area beyond the initialized size,
- * garbage values can be read, so zeroing out is needed.
+ * Partial blocks at the edges of a write beyond the initialized size may
+ * have been read from disk by __iomap_write_begin(), so their unwritten
+ * parts can hold garbage and need to be zeroed.  Leave the rest of the
+ * folio alone: an earlier iomap extent of the same write may already have
+ * copied data there before the initialized size is published.
  */
 static void ntfs_iomap_put_folio_non_resident(struct inode *inode, loff_t pos,
 					      unsigned int len, struct folio *folio)
@@ -48,44 +51,22 @@ static void ntfs_iomap_put_folio_non_resident(struct inode *inode, loff_t pos,
 	unsigned long sector_size = 1UL << inode->i_blkbits;
 	loff_t start_down, end_up, init;
 
-	start_down = round_down(pos, sector_size);
-	end_up = (pos + len - 1) | (sector_size - 1);
+	start_down = max_t(loff_t, round_down(pos, sector_size),
+			   folio_pos(folio));
+	end_up = min_t(loff_t, round_up(pos + len, sector_size),
+		       folio_next_pos(folio));
 	init = ni->initialized_size;
 
-	if (init >= start_down && init <= end_up) {
-		if (init < pos) {
-			loff_t offset = offset_in_folio(folio, pos + len);
+	if (init < end_up) {
+		loff_t head = max_t(loff_t, init, start_down);
+		loff_t tail = max_t(loff_t, init, pos + len);
 
-			if (offset == 0)
-				offset = folio_size(folio);
-			folio_zero_segments(folio,
-					    offset_in_folio(folio, init),
-					    offset_in_folio(folio, pos),
-					    offset,
-					    folio_size(folio));
-
-		} else  {
-			loff_t offset = max_t(loff_t, pos + len, init);
-
-			offset = offset_in_folio(folio, offset);
-			if (offset == 0)
-				offset = folio_size(folio);
-			folio_zero_segment(folio,
-					   offset,
-					   folio_size(folio));
-		}
-	} else if (init <= pos) {
-		loff_t offset = 0, offset2 = offset_in_folio(folio, pos + len);
-
-		if ((init >> folio_shift(folio)) == (pos >> folio_shift(folio)))
-			offset = offset_in_folio(folio, init);
-		if (offset2 == 0)
-			offset2 = folio_size(folio);
-		folio_zero_segments(folio,
-				    offset,
-				    offset_in_folio(folio, pos),
-				    offset2,
-				    folio_size(folio));
+		if (head < pos)
+			folio_zero_range(folio, offset_in_folio(folio, head),
+					 pos - head);
+		if (tail < end_up)
+			folio_zero_range(folio, offset_in_folio(folio, tail),
+					 end_up - tail);
 	}
 	folio_unlock(folio);
 	folio_put(folio);
