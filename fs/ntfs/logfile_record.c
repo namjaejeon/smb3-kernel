@@ -1631,13 +1631,14 @@ static int ntfs_log_reserve_pages(struct ntfs_log *log, u32 nr_pages,
 
 /* append_lock must be held. No page-cache access or I/O on the append path. */
 static int ntfs_log_queue_page(struct ntfs_log *log, u64 file_off,
-		const void *data)
+		const void *data, bool has_terminal)
 {
 	struct ntfs_log_sealed_page *page;
 
 	page = kvmalloc(sizeof(*page) + log->layout.page_size, GFP_NOFS);
 	if (!page)
 		return -ENOMEM;
+	page->has_terminal = has_terminal;
 	page->file_off = file_off;
 	memcpy(page->data, data, log->layout.page_size);
 	list_add_tail(&page->list, &log->sealed_pages);
@@ -1657,7 +1658,7 @@ static void ntfs_log_free_sealed_pages(struct list_head *pages)
 
 /* append_lock must be held. */
 static int ntfs_log_write_record_pages(struct ntfs_log *log, u64 lsn,
-		const struct ntfs_log_record_pages *pages)
+		const struct ntfs_log_record_pages *pages, bool terminal)
 {
 	u64 page_lsn = lsn;
 	u16 i;
@@ -1675,7 +1676,9 @@ static int ntfs_log_write_record_pages(struct ntfs_log *log, u64 lsn,
 		if (err)
 			return err;
 		file_off &= ~((u64)log->layout.page_mask);
-		err = ntfs_log_queue_page(log, file_off, page);
+		err = ntfs_log_queue_page(log, file_off, page,
+					  terminal &&
+					  i == pages->nr_pages - 1);
 		if (err)
 			return err;
 		err = ntfs_log_advance_lsn(&log->layout, page_lsn, 1,
@@ -1690,7 +1693,8 @@ static int ntfs_log_write_record_pages(struct ntfs_log *log, u64 lsn,
 
 /* append_lock must be held and page must still be deprotected. */
 static int ntfs_log_pack_record(struct ntfs_log *log,
-		const struct ntfs_log_record_desc *desc, u32 record_off)
+		const struct ntfs_log_record_desc *desc, u32 record_off,
+		bool terminal)
 {
 	struct ntfs_record_page_hdr *page = log->pending_page;
 	void *record = NULL;
@@ -1751,6 +1755,7 @@ static int ntfs_log_pack_record(struct ntfs_log *log,
 	page->rflags = LOG_PAGE_LOG_RECORD_END;
 	page->record_hdr.next_record_off = cpu_to_le16(next_record_off);
 	page->record_hdr.last_end_lsn = cpu_to_le64(desc->this_lsn);
+	log->pending_page_has_terminal |= terminal;
 	log->pending_page_records++;
 	err = 0;
 out:
@@ -1777,7 +1782,8 @@ static int ntfs_log_seal_pending_page(struct ntfs_log *log)
 	err = ntfs_log_resequence_mst(log, page, log->layout.page_size);
 	if (err)
 		return err;
-	err = ntfs_log_queue_page(log, log->pending_page_off, page);
+	err = ntfs_log_queue_page(log, log->pending_page_off, page,
+				  log->pending_page_has_terminal);
 	if (err)
 		return err;
 
@@ -1797,6 +1803,7 @@ static int ntfs_log_seal_pending_page(struct ntfs_log *log)
 	log->pending_page = NULL;
 	log->pending_page_off = 0;
 	log->pending_page_records = 0;
+	log->pending_page_has_terminal = false;
 	ntfs_log_recording_account(NTFS_LOG_RECORDING_PAGE, 1);
 	return 0;
 }
@@ -1939,6 +1946,7 @@ static int ntfs_log_append_record(struct ntfs_log *log,
 	u64 next_lsn;
 	u64 lsn;
 	u16 redo_op = Noop;
+	bool terminal_record;
 	int err;
 
 	if (!payload || !payload_len ||
@@ -1951,6 +1959,8 @@ static int ntfs_log_append_record(struct ntfs_log *log,
 	if (record_type == le32_to_cpu(LFS_CLIENT_RECORD) &&
 	    payload_len >= sizeof(struct ntfs_log_rec_hdr))
 		redo_op = le16_to_cpu(((struct ntfs_log_rec_hdr *)payload)->redo_op);
+	terminal_record = record_type == le32_to_cpu(LFS_CLIENT_RECORD) &&
+		(redo_op == CommitTransaction || redo_op == ForgetTransaction);
 	charged_pages = nr_pages32;
 	if (handle && handle->packed) {
 		struct ntfs_log_packed_append *packed = handle->packed;
@@ -2103,9 +2113,10 @@ static int ntfs_log_append_record(struct ntfs_log *log,
 				return -ENOMEM;
 			log->pending_page_off = byte_off &
 					~((u64)log->layout.page_mask);
+			log->pending_page_has_terminal = false;
 		}
 		err = ntfs_log_pack_record(log, &desc,
-				byte_off & log->layout.page_mask);
+				byte_off & log->layout.page_mask, terminal_record);
 		if (err)
 			return err;
 		if (packed)
@@ -2136,7 +2147,8 @@ static int ntfs_log_append_record(struct ntfs_log *log,
 	}
 	if (nr_pages32 > 1) {
 		log->head_lsn = next_lsn;
-		err = ntfs_log_write_record_pages(log, lsn, &pages);
+		err = ntfs_log_write_record_pages(log, lsn, &pages,
+						  terminal_record);
 		ntfs_log_free_record_pages(&pages);
 		if (err)
 			goto out_abort;
