@@ -2102,6 +2102,28 @@ static int ntfs_redo_open_stream(struct ntfs_volume *vol,
 	return 0;
 }
 
+/*
+ * Open the stream for a redo that reads and writes only through the log
+ * record's LCN array.  The stream may legitimately be gone: a directory's
+ * $INDEX_ALLOCATION can be removed (or be mid-rebuild) later in the log,
+ * and the base inode can have been deleted.  The clusters named by the
+ * record are still the ones to update, so continue without inodes instead
+ * of aborting the whole replay.
+ */
+static int ntfs_redo_open_lcn_stream(struct ntfs_volume *vol,
+				     const struct ntfs_redo_open_attr *entry,
+				     struct inode **base_vi,
+				     struct inode **stream_vi)
+{
+	int err = ntfs_redo_open_stream(vol, entry, base_vi, stream_vi);
+
+	if (err != -ENOENT)
+		return err;
+	*base_vi = NULL;
+	*stream_vi = NULL;
+	return 0;
+}
+
 /* Translate the log record's VCN + cluster offset pair into a byte address. */
 static inline u64 ntfs_redo_stream_base_pos(const struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh)
@@ -2208,7 +2230,7 @@ static int ntfs_redo_load_index_block(struct ntfs_volume *vol,
 	if (!covered_bytes || io_bytes > covered_bytes)
 		return -EINVAL;
 
-	err = ntfs_redo_open_stream(vol, entry, base_vi, stream_vi);
+	err = ntfs_redo_open_lcn_stream(vol, entry, base_vi, stream_vi);
 	if (err)
 		return err;
 
@@ -2257,11 +2279,11 @@ out_close:
 }
 
 /* Re-apply MST fixups and write the modified INDX buffer back to disk. */
-static int ntfs_redo_store_index_block(struct inode *stream_vi,
-		const struct ntfs_redo_open_attr *entry, const struct ntfs_log_rec_hdr *lrh,
-		u8 *buffer, u32 bytes)
+static int ntfs_redo_store_index_block(struct ntfs_volume *vol,
+				       const struct ntfs_redo_open_attr *entry,
+				       const struct ntfs_log_rec_hdr *lrh,
+				       u8 *buffer, u32 bytes)
 {
-	struct ntfs_volume *vol = NTFS_I(stream_vi)->vol;
 	u16 record_off = le16_to_cpu(lrh->record_off);
 
 	if (pre_write_mst_fixup((struct ntfs_record *)(buffer + record_off),
@@ -2916,7 +2938,7 @@ static int ntfs_redo_apply_add_index_entry_allocation(struct ntfs_volume *vol,
 		used_end - attr_off);
 	memcpy((u8 *)ib + attr_off, new_ie, new_len);
 	hdr->index_length = cpu_to_le32(used + new_len);
-	err = ntfs_redo_store_index_block(stream_vi, entry, lrh, buffer, bytes);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
 	iput(stream_vi);
@@ -2975,7 +2997,7 @@ static int ntfs_redo_apply_delete_index_entry_allocation(struct ntfs_volume *vol
 	memmove((u8 *)ib + attr_off, (u8 *)ib + attr_off + ie_len,
 		used_end - attr_off - ie_len);
 	hdr->index_length = cpu_to_le32(used - ie_len);
-	err = ntfs_redo_store_index_block(stream_vi, entry, lrh, buffer, bytes);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
 	iput(stream_vi);
@@ -3027,7 +3049,7 @@ static int ntfs_redo_apply_write_end_of_index_buffer(struct ntfs_volume *vol,
 	memcpy((u8 *)ib + attr_off, (const u8 *)lrh + data_off, data_len);
 	hdr->index_length = cpu_to_le32(data_len + attr_off -
 			offsetof(struct index_block, index));
-	err = ntfs_redo_store_index_block(stream_vi, entry, lrh, buffer, bytes);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
 	iput(stream_vi);
@@ -3072,7 +3094,7 @@ static int ntfs_redo_apply_bitmap_range(struct ntfs_volume *vol,
 		return -EINVAL;
 	}
 
-	err = ntfs_redo_open_stream(vol, entry, &base_vi, &stream_vi);
+	err = ntfs_redo_open_lcn_stream(vol, entry, &base_vi, &stream_vi);
 	if (err) {
 		return err;
 	}
@@ -3156,7 +3178,7 @@ static int ntfs_redo_apply_update_file_name_allocation(struct ntfs_volume *vol,
 	memcpy((u8 *)&ie->key.file_name +
 		offsetof(struct file_name_attr, creation_time),
 		(const u8 *)lrh + data_off, data_len);
-	err = ntfs_redo_store_index_block(stream_vi, entry, lrh, buffer, bytes);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
 	iput(stream_vi);
@@ -3203,7 +3225,7 @@ static int ntfs_redo_apply_set_index_entry_vcn_allocation(struct ntfs_volume *vo
 
 	memcpy((u8 *)ie + ie_len - sizeof(__le64), (const u8 *)lrh + data_off,
 		data_len);
-	err = ntfs_redo_store_index_block(stream_vi, entry, lrh, buffer, bytes);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
 	iput(stream_vi);
@@ -3251,7 +3273,7 @@ static int ntfs_redo_apply_update_record_data_allocation(struct ntfs_volume *vol
 	}
 
 	memcpy((u8 *)ie + payload_off, (const u8 *)lrh + data_off, data_len);
-	err = ntfs_redo_store_index_block(stream_vi, entry, lrh, buffer, bytes);
+	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
 	iput(stream_vi);
