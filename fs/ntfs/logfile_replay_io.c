@@ -314,7 +314,16 @@ int ntfs_log_next_lsn(struct inode *log_vi,
 	seq = lsn >> layout->file_data_bits;
 	if (end_off <= byte_off)
 		seq++;
-	if (lsn == le64_to_cpu(page->rhdr.lsn)) {
+	next_off = ALIGN(end_off, 8) - end_page;
+	/*
+	 * A sealed page keeps the LSN of its next free slot in the page LSN.
+	 * No record starts at or after next_record_off on such a page, so the
+	 * next record is on the following page.
+	 */
+	if (lsn == le64_to_cpu(page->rhdr.lsn) ||
+	    layout->page_size - next_off < layout->record_header_len ||
+	    ((page->rflags & LOG_PAGE_LOG_RECORD_END) &&
+	     next_off >= le16_to_cpu(page->record_hdr.next_record_off))) {
 		next_off = ntfs_next_page_off(layout, end_page);
 		if (next_off == layout->first_page)
 			seq++;
