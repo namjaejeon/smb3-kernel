@@ -2500,6 +2500,7 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 	LIST_HEAD(pages);
 	LIST_HEAD(ordered_io);
 	DECLARE_BITMAP(batch_committed, NTFS_LOG_TRANSACTION_SLOT_COUNT);
+	DECLARE_BITMAP(batch_forgotten, NTFS_LOG_TRANSACTION_SLOT_COUNT);
 	struct ntfs_log_sealed_page *page;
 	struct ntfs_log_sealed_page *tail_previous = NULL;
 	struct ntfs_log_sealed_page *tail_current = NULL;
@@ -2552,6 +2553,8 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 	if (err)
 		goto out_abort;
 	bitmap_copy(batch_committed, log->batch_committed_transaction_ids,
+			NTFS_LOG_TRANSACTION_SLOT_COUNT);
+	bitmap_copy(batch_forgotten, log->batch_forgotten_transaction_ids,
 			NTFS_LOG_TRANSACTION_SLOT_COUNT);
 	if (WARN_ON_ONCE(list_empty(&log->sealed_pages) || !last_data_len)) {
 		err = -EIO;
@@ -2667,6 +2670,12 @@ out_io:
 	}
 	bitmap_andnot(log->batch_committed_transaction_ids,
 			log->batch_committed_transaction_ids, batch_committed,
+			NTFS_LOG_TRANSACTION_SLOT_COUNT);
+	bitmap_andnot(log->batch_forgotten_transaction_ids,
+			log->batch_forgotten_transaction_ids, batch_forgotten,
+			NTFS_LOG_TRANSACTION_SLOT_COUNT);
+	bitmap_andnot(log->retired_transaction_ids,
+			log->retired_transaction_ids, batch_forgotten,
 			NTFS_LOG_TRANSACTION_SLOT_COUNT);
 	WRITE_ONCE(log->checkpoint_lsn, restart_lsn);
 	WRITE_ONCE(log->oldest_lsn, oldest_lsn);
@@ -2784,24 +2793,16 @@ static void ntfs_log_free_checkpoint_dumps(
 }
 
 /*
- * Keep committed transactions in the recovery scan until their home metadata
- * is stable.  A full home checkpoint can start after the old transactions;
- * otherwise the checkpoint must retain the oldest committed transaction LSN.
- * append_lock must be held.
+ * A full home checkpoint can start after every older record.  Otherwise the
+ * dirty-page and transaction dumps already hold the oldest LSN that redo or
+ * undo still needs, so committed and forgotten transactions do not pin the
+ * restart point.  append_lock must be held.
  */
 static void ntfs_log_set_checkpoint_start(struct ntfs_log *log,
 		struct ntfs_log_checkpoint_dumps *dumps, bool home_clean)
 {
-	if (home_clean) {
+	if (home_clean)
 		dumps->checkpoint_start = log->head_lsn;
-		return;
-	}
-
-	if (log->first_committed_lsn &&
-	    (!dumps->checkpoint_start ||
-	     ntfs_log_lsn_before_eq(&log->layout, log->first_committed_lsn,
-		     dumps->checkpoint_start)))
-		dumps->checkpoint_start = log->first_committed_lsn;
 }
 
 /* open_attr_lock must be held. */
@@ -3449,9 +3450,6 @@ static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 		lockdep_assert_held_write(&log->transaction_lock);
 		ntfs_log_clear_open_attrs(log);
 		ntfs_log_clear_dirty_pages(log);
-		bitmap_zero(log->retired_transaction_ids,
-				NTFS_LOG_TRANSACTION_SLOT_COUNT);
-		log->first_committed_lsn = 0;
 		log->growth_credits = 0;
 	}
 	log->checkpointed_home_generation =
@@ -3498,7 +3496,6 @@ static bool ntfs_log_skip_unchanged_checkpoint(struct ntfs_log *log)
 		!NVolErrors(log->vol) &&
 		log->checkpointed_generation_valid && !log->pending_lsn &&
 		!log->pending_checkpoint_lsn &&
-		!log->first_committed_lsn &&
 		!ntfs_log_has_deferred_free(log) &&
 		list_empty(&log->active_handles) &&
 		atomic64_read(&log->inode_writeback_generation) ==
@@ -3754,7 +3751,6 @@ static int ntfs_log_background_checkpoint(struct ntfs_log *log)
 	err = ntfs_log_build_dirty_page_dump(log, &dumps);
 	if (err)
 		goto out_unlock_append;
-	ntfs_log_set_checkpoint_start(log, &dumps, false);
 	err = ntfs_log_checkpoint_space(log, &dumps);
 	if (err)
 		goto out_unlock_append;
@@ -4949,12 +4945,7 @@ static int __ntfs_log_write_operation(struct ntfs_log_handle *handle,
 			ntfs_log_abort_writer(log, err);
 			goto out_unlock;
 		}
-		set_bit(index, log->retired_transaction_ids);
 		set_bit(index, log->batch_committed_transaction_ids);
-		if (!log->first_committed_lsn ||
-		    ntfs_log_lsn_before_eq(&log->layout, handle->first_lsn,
-			    log->first_committed_lsn))
-			log->first_committed_lsn = handle->first_lsn;
 		if (handle->queue_deferred_free)
 			ntfs_log_defer_handle_frees(handle, index);
 		handle->commit_recorded = true;
@@ -4969,7 +4960,9 @@ static int __ntfs_log_write_operation(struct ntfs_log_handle *handle,
 				ntfs_log_abort_writer(log, err);
 				goto out_unlock;
 			}
-			set_bit(index, log->batch_committed_transaction_ids);
+			/* The slot is reusable once this Forget is durable. */
+			set_bit(index, log->retired_transaction_ids);
+			set_bit(index, log->batch_forgotten_transaction_ids);
 		}
 	}
 	if (!packed)
@@ -5353,7 +5346,6 @@ static struct ntfs_log_handle *__ntfs_log_begin(struct ntfs_volume *vol,
 	u32 reserved = 0;
 	bool reclaimed = false;
 	bool id_retried = false;
-	bool checkpoint_id_retried = false;
 	bool reuse_growth;
 	int err;
 
@@ -5553,7 +5545,6 @@ retry:
 	if (err == -ENOSPC && nowait) {
 		if (log->pending_lsn)
 			mod_delayed_work(system_long_wq, &log->flush_work, 0);
-		ntfs_log_request_checkpoint(log);
 		err = -EAGAIN;
 		goto out_unlock;
 	}
@@ -5594,32 +5585,6 @@ retry:
 			"Journal flush after transaction ID exhaustion failed (error %d).",
 			err);
 		goto out_free;
-	}
-	if (err == -ENOSPC && !parent) {
-		if (writeback || nowait || ntfs_log_in_workqueue()) {
-			ntfs_log_request_checkpoint(log);
-			err = -EAGAIN;
-			goto out_unlock;
-		}
-		if (!checkpoint_id_retried) {
-			checkpoint_id_retried = true;
-			mutex_unlock(&log->append_lock);
-			up_read(&log->transaction_lock);
-			if (handle->admitted) {
-				up_read(&log->admission_lock);
-				handle->admitted = false;
-			}
-			up_read(&vol->journal_lock);
-			if (!mount_locked)
-				down_read(&vol->sb->s_umount);
-			err = ntfs_log_checkpoint_reason(vol, false,
-					NTFS_LOG_RECORDING_SPACE_CHECKPOINT, NULL);
-			if (!mount_locked)
-				up_read(&vol->sb->s_umount);
-			if (!err)
-				goto retry;
-			goto out_free;
-		}
 	}
 	if (err) {
 		ntfs_error(vol->sb,
@@ -7644,11 +7609,14 @@ static int __ntfs_log_commit(struct ntfs_log_handle *handle)
 		(handle->log->vol->sb->s_flags & (SB_SYNCHRONOUS | SB_DIRSYNC));
 	handle->queue_deferred_free = !wait_durable && handle->has_deferred_free;
 	/*
-	 * Commit makes the transaction redoable.  Keep it that way until a home
-	 * checkpoint is durable; Forget here would let another NTFS reader drop
-	 * metadata that has not reached the volume yet.
+	 * Forget only retires the transaction-table entry.  Redo of the
+	 * committed pages is still driven by the dirty page table, which keeps
+	 * their oldest LSN until a home checkpoint, so the ID can be reused once
+	 * the Forget record is durable.
 	 */
-	err = ntfs_log_write_marker(handle, CommitTransaction, wait_durable);
+	err = ntfs_log_write_marker(handle, CommitTransaction, false);
+	if (!err)
+		err = ntfs_log_write_marker(handle, ForgetTransaction, wait_durable);
 	if (err) {
 		ntfs_error(handle->log->vol->sb,
 			"Journal commit failed (transaction %u, first LSN 0x%llx, last LSN 0x%llx, error %d).",
@@ -7981,9 +7949,18 @@ int ntfs_log_start(struct ntfs_volume *vol,
 		kfree(log);
 		return -ENOMEM;
 	}
+	log->batch_forgotten_transaction_ids = bitmap_zalloc(
+			NTFS_LOG_TRANSACTION_SLOT_COUNT, GFP_NOFS);
+	if (!log->batch_forgotten_transaction_ids) {
+		bitmap_free(log->batch_committed_transaction_ids);
+		bitmap_free(log->retired_transaction_ids);
+		kfree(log);
+		return -ENOMEM;
+	}
 	log->aggregate_hash = kcalloc(NTFS_LOG_AGGREGATE_HASH_SIZE,
 			sizeof(*log->aggregate_hash), GFP_NOFS);
 	if (!log->aggregate_hash) {
+		bitmap_free(log->batch_forgotten_transaction_ids);
 		bitmap_free(log->batch_committed_transaction_ids);
 		bitmap_free(log->retired_transaction_ids);
 		kfree(log);
@@ -8104,6 +8081,7 @@ out_free:
 	ntfs_log_free_sealed_pages(&log->sealed_pages);
 	kvfree(log->pending_page);
 	kfree(log->aggregate_hash);
+	bitmap_free(log->batch_forgotten_transaction_ids);
 	bitmap_free(log->batch_committed_transaction_ids);
 	bitmap_free(log->retired_transaction_ids);
 	kfree(log);
@@ -8263,6 +8241,7 @@ static int __ntfs_log_stop(struct ntfs_volume *vol, bool clean, bool clear_dirty
 	ntfs_log_free_sealed_pages(&log->sealed_pages);
 	kvfree(log->pending_page);
 	kfree(log->aggregate_hash);
+	bitmap_free(log->batch_forgotten_transaction_ids);
 	bitmap_free(log->batch_committed_transaction_ids);
 	bitmap_free(log->retired_transaction_ids);
 	kfree(log);

@@ -255,8 +255,8 @@ loaded, for example ``modprobe ntfs journal_async_commit=N``.
 
 ``journal_async_commit``
   Batch journal flushes across buffered transactions when enabled (default
-  ``Y``). Each transaction records its commit and forget operations. A
-  private batch marker lets the driver find the durable end of the log.
+  ``Y``). Each transaction records its commit and forget operations, and
+  its transaction ID is reused once the batch holding the forget is durable.
   Setting this to ``N`` waits for each commit to reach stable storage.
   Explicit durability operations and synchronous mounts still wait when
   batching is enabled.

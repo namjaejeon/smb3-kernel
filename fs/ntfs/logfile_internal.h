@@ -769,8 +769,6 @@ struct ntfs_log {
 	u64 pending_lsn;
 	u64 oldest_lsn;
 	u64 checkpoint_lsn;
-	/* Earliest transaction still awaiting a home-metadata checkpoint. */
-	u64 first_committed_lsn;
 	/* Checkpoint appended but not yet published in a restart copy. */
 	u64 pending_checkpoint_lsn;
 	u64 pending_oldest_lsn;
@@ -792,10 +790,12 @@ struct ntfs_log {
 	u32 growth_credits;
 	u32 pending_records;
 	u32 pending_last_data_len;
-	/* Committed slots stay reserved until a home checkpoint is published. */
+	/* Forgotten slots stay reserved until their Forget record is durable. */
 	unsigned long *retired_transaction_ids;
-	/* Commit IDs in the next private batch marker, cleared after its flush. */
+	/* Commit IDs in the next flush batch, cleared after it is durable. */
 	unsigned long *batch_committed_transaction_ids;
+	/* Forget IDs in the next flush batch, released after it is durable. */
+	unsigned long *batch_forgotten_transaction_ids;
 	struct list_head sealed_pages;
 	struct list_head aggregate_records;
 	struct hlist_head *aggregate_hash;
