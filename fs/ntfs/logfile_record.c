@@ -1922,6 +1922,20 @@ static void ntfs_log_request_checkpoint(struct ntfs_log *log)
 		mod_delayed_work(system_long_wq, &log->reclaim_work, 0);
 }
 
+/*
+ * Open-attribute slots are only reclaimed by a checkpoint that finds every
+ * home location clean.  Start reclaiming once three quarters are in use so
+ * that the remaining slots cover transactions already in flight.
+ */
+static bool ntfs_log_open_attr_pressure(struct ntfs_log *log)
+{
+	u32 base = sizeof(struct ntfs_log_restart_table);
+	u32 limit = U16_MAX - sizeof(struct ntfs_open_attr_entry_disk);
+
+	return READ_ONCE(log->next_open_attr_slot) >
+		base + (limit - base) / 4 * 3;
+}
+
 /* append_lock must be held. */
 static int ntfs_log_append_record(struct ntfs_log *log,
 		struct ntfs_log_handle *handle, u32 transaction_id, u32 record_type,
@@ -5314,6 +5328,7 @@ static struct ntfs_log_handle *__ntfs_log_begin(struct ntfs_volume *vol,
 	u32 reserved = 0;
 	bool reclaimed = false;
 	bool id_retried = false;
+	unsigned int attr_reclaims = 0;
 	bool reuse_growth;
 	int err;
 
@@ -5399,6 +5414,35 @@ retry:
 			READ_ONCE(log->checkpoint_collecting)))) {
 		err = -EROFS;
 		goto out_unlock;
+	}
+	/*
+	 * Blocking producers here quiesces the volume, so the checkpoint can
+	 * find home clean and release the open-attribute table.  Bound the
+	 * retries so a stalled checkpoint falls back to the remaining slots.
+	 */
+	if (!parent && ntfs_log_open_attr_pressure(log)) {
+		if (writeback || nowait || ntfs_log_in_workqueue()) {
+			ntfs_log_request_checkpoint(log);
+		} else if (attr_reclaims < 8) {
+			attr_reclaims++;
+			mutex_unlock(&log->append_lock);
+			up_read(&log->transaction_lock);
+			if (handle->admitted) {
+				up_read(&log->admission_lock);
+				handle->admitted = false;
+			}
+			up_read(&vol->journal_lock);
+			if (!mount_locked)
+				down_read(&vol->sb->s_umount);
+			err = ntfs_log_checkpoint_reason(vol, false,
+							 NTFS_LOG_RECORDING_SPACE_CHECKPOINT,
+							 NULL);
+			if (!mount_locked)
+				up_read(&vol->sb->s_umount);
+			if (!err)
+				goto retry;
+			goto out_free;
+		}
 	}
 	err = ntfs_log_transaction_reservation(log, credits,
 					       full_reservation,
