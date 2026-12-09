@@ -337,7 +337,7 @@ static int ntfs_set_ea(struct ntfs_log_handle *handle, struct inode *inode,
 		__le16 *packed_ea_size)
 {
 	struct ntfs_inode *ni = NTFS_I(inode);
-	struct ea_information *old_info = NULL, info = {}, removed_info = {};
+	struct ea_information *old_info = NULL, info = {};
 	char *old_ea = NULL, *ea = NULL;
 	struct ea_attr *entry, *zero_tail = NULL;
 	s64 old_size = 0, info_size, offset = 0, entry_size = 0;
@@ -447,11 +447,6 @@ static int ntfs_set_ea(struct ntfs_log_handle *handle, struct inode *inode,
 		if (entry->flags & NEED_EA)
 			needed++;
 	}
-	if (handle && entry_size) {
-		removed_info.ea_length = cpu_to_le16(packed);
-		removed_info.need_ea_count = cpu_to_le16(needed);
-		removed_info.ea_query_length = cpu_to_le32(size);
-	}
 	if (!remove) {
 		entry = (struct ea_attr *)(ea + size);
 		entry->next_entry_offset = cpu_to_le32(add_size);
@@ -469,10 +464,7 @@ static int ntfs_set_ea(struct ntfs_log_handle *handle, struct inode *inode,
 	info.need_ea_count = cpu_to_le16(needed);
 	info.ea_query_length = cpu_to_le32(new_size);
 
-	/*
-	 * Journal EA information before creating the value and record a
-	 * removal before appending its replacement.
-	 */
+	/* Journal EA information before creating the value. */
 	if (handle && !exists) {
 		struct ea_information empty_info = {};
 
@@ -481,22 +473,24 @@ static int ntfs_set_ea(struct ntfs_log_handle *handle, struct inode *inode,
 		if (err)
 			goto out;
 	}
-	if (handle && entry_size) {
-		err = ntfs_write_ea(handle, ni, AT_EA_INFORMATION,
-				    (char *)&removed_info, 0,
-				    sizeof(removed_info), false);
-		if (!err)
-			err = ntfs_write_ea(handle, ni, AT_EA, ea, 0, size, true);
-		if (err)
-			goto out;
-		if (remove)
-			goto updated;
-	}
 
 	/* Link a zero-terminated old tail to the final EA list. */
 	if (zero_tail)
 		zero_tail->next_entry_offset = cpu_to_le32(zero_tail_size);
-	err = ntfs_ea_update_attr(handle, ni, AT_EA, ea, new_size);
+	if (handle && exists && new_size) {
+		/*
+		 * The list before the changed entry is unchanged.  Log only
+		 * the bytes from the first difference and resize to the end.
+		 */
+		u32 same = 0, cmp = min_t(s64, old_size, new_size);
+
+		while (same < cmp && old_ea[same] == ea[same])
+			same++;
+		err = ntfs_write_ea(handle, ni, AT_EA, ea + same, same,
+				    new_size - same, true);
+	} else {
+		err = ntfs_ea_update_attr(handle, ni, AT_EA, ea, new_size);
+	}
 	if (!err)
 		err = ntfs_ea_update_attr(handle, ni, AT_EA_INFORMATION,
 					  new_size || handle ? (char *)&info : NULL,
@@ -518,7 +512,6 @@ static int ntfs_set_ea(struct ntfs_log_handle *handle, struct inode *inode,
 	}
 	if (err)
 		goto out;
-updated:
 	size = new_size;
 	mark_mft_record_dirty(ni);
 done:
