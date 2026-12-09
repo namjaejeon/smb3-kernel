@@ -2690,6 +2690,7 @@ static void ntfs_log_clear_open_attrs(struct ntfs_log *log)
 
 	list_for_each_entry_safe(entry, next, &log->open_attrs, list) {
 		list_del(&entry->list);
+		hash_del(&entry->hash_node);
 		kfree(entry);
 	}
 	log->next_open_attr_slot = sizeof(struct ntfs_log_restart_table);
@@ -2702,8 +2703,14 @@ static void ntfs_log_clear_dirty_pages(struct ntfs_log *log)
 
 	list_for_each_entry_safe(entry, next, &log->dirty_pages, list) {
 		list_del(&entry->list);
+		hash_del(&entry->hash_node);
 		kfree(entry);
 	}
+}
+
+static inline u64 ntfs_log_dirty_page_key(u32 target_attr, u64 vcn)
+{
+	return (vcn << 16) ^ target_attr;
 }
 
 /* append_lock must be held. */
@@ -2713,10 +2720,13 @@ static int ntfs_log_track_dirty_page(struct ntfs_log *log,
 	struct ntfs_log_dirty_page *entry;
 	u64 transfer_len;
 	size_t size;
+	u64 key;
 
 	if (!operation->lcns_follow)
 		return 0;
-	list_for_each_entry(entry, &log->dirty_pages, list) {
+	key = ntfs_log_dirty_page_key(operation->target_attr,
+			operation->target_vcn);
+	hash_for_each_possible(log->dirty_page_hash, entry, hash_node, key) {
 		if (entry->target_attr != operation->target_attr ||
 		    entry->vcn != operation->target_vcn ||
 		    entry->lcns_follow != operation->lcns_follow)
@@ -2746,6 +2756,7 @@ static int ntfs_log_track_dirty_page(struct ntfs_log *log,
 			operation->lcns_follow * sizeof(*entry->page_lcns));
 	INIT_LIST_HEAD(&entry->list);
 	list_add_tail(&entry->list, &log->dirty_pages);
+	hash_add(log->dirty_page_hash, &entry->hash_node, key);
 	return 0;
 }
 
@@ -5786,13 +5797,19 @@ struct ntfs_log_handle *ntfs_log_begin_inode_writeback(struct ntfs_volume *vol,
 	return ntfs_log_begin_writeback_pinned(vol, credits, _RET_IP_, deferred_log);
 }
 
+static inline u64 ntfs_log_open_attr_key(u64 mref, u32 type)
+{
+	return mref ^ ((u64)type << 40);
+}
+
 static struct ntfs_log_open_attr *ntfs_log_find_open_attr(struct ntfs_log *log,
 		u64 mref, u32 type, u32 bytes_per_index, const __le16 *name,
 		u8 name_len, bool is_dirty_pages)
 {
 	struct ntfs_log_open_attr *entry;
 
-	list_for_each_entry(entry, &log->open_attrs, list) {
+	hash_for_each_possible(log->open_attr_hash, entry, hash_node,
+			ntfs_log_open_attr_key(mref, type)) {
 		if (entry->mref == mref && entry->type == type &&
 		    entry->bytes_per_index == bytes_per_index &&
 		    entry->name_len == name_len &&
@@ -5877,6 +5894,8 @@ int ntfs_log_open_attribute(struct ntfs_log_handle *handle, u64 mref,
 	INIT_LIST_HEAD(&entry->list);
 	entry->open_record_lsn = open_record_lsn;
 	list_add_tail(&entry->list, &log->open_attrs);
+	hash_add(log->open_attr_hash, &entry->hash_node,
+			ntfs_log_open_attr_key(mref, type));
 	log->next_open_attr_slot += sizeof(struct ntfs_open_attr_entry_disk);
 	*target_attr = slot;
 out_unlock:
@@ -7945,20 +7964,20 @@ int ntfs_log_start(struct ntfs_volume *vol,
 	if (err)
 		return err;
 
-	log = kzalloc(sizeof(*log), GFP_NOFS);
+	log = kvzalloc_obj(*log, GFP_NOFS);
 	if (!log)
 		return -ENOMEM;
 	log->retired_transaction_ids = bitmap_zalloc(
 			NTFS_LOG_TRANSACTION_SLOT_COUNT, GFP_NOFS);
 	if (!log->retired_transaction_ids) {
-		kfree(log);
+		kvfree(log);
 		return -ENOMEM;
 	}
 	log->batch_committed_transaction_ids = bitmap_zalloc(
 			NTFS_LOG_TRANSACTION_SLOT_COUNT, GFP_NOFS);
 	if (!log->batch_committed_transaction_ids) {
 		bitmap_free(log->retired_transaction_ids);
-		kfree(log);
+		kvfree(log);
 		return -ENOMEM;
 	}
 	log->batch_forgotten_transaction_ids = bitmap_zalloc(
@@ -7966,7 +7985,7 @@ int ntfs_log_start(struct ntfs_volume *vol,
 	if (!log->batch_forgotten_transaction_ids) {
 		bitmap_free(log->batch_committed_transaction_ids);
 		bitmap_free(log->retired_transaction_ids);
-		kfree(log);
+		kvfree(log);
 		return -ENOMEM;
 	}
 	log->aggregate_hash = kcalloc(NTFS_LOG_AGGREGATE_HASH_SIZE,
@@ -7975,7 +7994,7 @@ int ntfs_log_start(struct ntfs_volume *vol,
 		bitmap_free(log->batch_forgotten_transaction_ids);
 		bitmap_free(log->batch_committed_transaction_ids);
 		bitmap_free(log->retired_transaction_ids);
-		kfree(log);
+		kvfree(log);
 		return -ENOMEM;
 	}
 	log->vol = vol;
@@ -8011,6 +8030,8 @@ int ntfs_log_start(struct ntfs_volume *vol,
 	INIT_LIST_HEAD(&log->open_attrs);
 	INIT_LIST_HEAD(&log->active_handles);
 	INIT_LIST_HEAD(&log->dirty_pages);
+	hash_init(log->open_attr_hash);
+	hash_init(log->dirty_page_hash);
 	INIT_LIST_HEAD(&log->sealed_pages);
 	INIT_LIST_HEAD(&log->aggregate_records);
 	err = ntfs_log_alloc_deferred_workqueues(log);
@@ -8096,7 +8117,7 @@ out_free:
 	bitmap_free(log->batch_forgotten_transaction_ids);
 	bitmap_free(log->batch_committed_transaction_ids);
 	bitmap_free(log->retired_transaction_ids);
-	kfree(log);
+	kvfree(log);
 	return err;
 }
 
@@ -8256,7 +8277,7 @@ static int __ntfs_log_stop(struct ntfs_volume *vol, bool clean, bool clear_dirty
 	bitmap_free(log->batch_forgotten_transaction_ids);
 	bitmap_free(log->batch_committed_transaction_ids);
 	bitmap_free(log->retired_transaction_ids);
-	kfree(log);
+	kvfree(log);
 	return err;
 }
 

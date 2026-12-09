@@ -7,6 +7,7 @@
 #define _LINUX_NTFS_LOGFILE_INTERNAL_H
 
 #include <linux/bitmap.h>
+#include <linux/hashtable.h>
 #include <linux/kernel.h>
 #include <linux/jump_label.h>
 #include <linux/list.h>
@@ -599,6 +600,7 @@ struct ntfs_log_payload {
 
 struct ntfs_log_open_attr {
 	struct list_head list;
+	struct hlist_node hash_node;
 	u64 mref;
 	u32 type;
 	u32 bytes_per_index;
@@ -678,8 +680,12 @@ struct ntfs_log_aggregate_record {
 	u64 page_lcns[];
 };
 
+#define NTFS_LOG_OPEN_ATTR_HASH_BITS	8
+#define NTFS_LOG_DIRTY_PAGE_HASH_BITS	10
+
 struct ntfs_log_dirty_page {
 	struct list_head list;
+	struct hlist_node hash_node;
 	u32 target_attr;
 	u32 transfer_len;
 	u16 lcns_follow;
@@ -812,6 +818,9 @@ struct ntfs_log {
 	struct list_head open_attrs;
 	struct list_head active_handles;
 	struct list_head dirty_pages;
+	/* Lookup indexes for open_attrs and dirty_pages; the lists keep order. */
+	DECLARE_HASHTABLE(open_attr_hash, NTFS_LOG_OPEN_ATTR_HASH_BITS);
+	DECLARE_HASHTABLE(dirty_page_hash, NTFS_LOG_DIRTY_PAGE_HASH_BITS);
 	bool running;
 	bool aborted;
 	bool stopping;
