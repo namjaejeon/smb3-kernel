@@ -341,7 +341,7 @@ static int ntfs_set_ea(struct ntfs_log_handle *handle, struct inode *inode,
 	char *old_ea = NULL, *ea = NULL;
 	struct ea_attr *entry, *zero_tail = NULL;
 	s64 old_size = 0, info_size, offset = 0, entry_size = 0;
-	u32 size = 0, new_size, next, zero_tail_size = 0;
+	u32 size = 0, new_size, next, zero_tail_size = 0, changed;
 	size_t add_size;
 	int err, info_err, ea_err, packed = 0, needed = 0;
 	bool exists, remove = !value;
@@ -434,6 +434,7 @@ static int ntfs_set_ea(struct ntfs_log_handle *handle, struct inode *inode,
 			       size - offset - entry_size);
 	}
 	size -= entry_size;
+	changed = offset;
 
 	for (offset = 0; offset < size; offset += next) {
 		entry = (struct ea_attr *)(ea + offset);
@@ -481,8 +482,13 @@ static int ntfs_set_ea(struct ntfs_log_handle *handle, struct inode *inode,
 		/*
 		 * The list before the changed entry is unchanged.  Log only
 		 * the bytes from the first difference and resize to the end.
+		 * Everything below @changed was copied verbatim except a
+		 * relinked zero-terminated tail, so start comparing there.
 		 */
-		u32 same = 0, cmp = min_t(s64, old_size, new_size);
+		u32 same = changed, cmp = min_t(s64, old_size, new_size);
+
+		if (zero_tail)
+			same = min_t(u32, same, (u8 *)zero_tail - (u8 *)ea);
 
 		while (same < cmp && old_ea[same] == ea[same])
 			same++;
