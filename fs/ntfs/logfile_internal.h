@@ -186,6 +186,11 @@ enum ntfs_log_recording_stat {
 	NTFS_LOG_RECORDING_DEFERRED_RELEASE,
 	NTFS_LOG_RECORDING_DEFERRED_FALLBACK,
 	NTFS_LOG_RECORDING_DEFERRED_PRESSURE,
+	NTFS_LOG_RECORDING_CHECKPOINT_DPT_PRUNED,
+	NTFS_LOG_RECORDING_CHECKPOINT_DPT_ADVANCED,
+	NTFS_LOG_RECORDING_CHECKPOINT_DPT_PINNED,
+	NTFS_LOG_RECORDING_CHECKPOINT_MARK_FAILURES,
+	NTFS_LOG_RECORDING_OPEN_ATTR_RELEASES,
 	NTFS_LOG_RECORDING_STAT_COUNT,
 };
 
@@ -605,11 +610,21 @@ struct ntfs_log_open_attr {
 	u32 type;
 	u32 bytes_per_index;
 	u64 open_record_lsn;
+	/* Newest record naming this slot. */
+	u64 last_lsn;
+	/* Checkpoint writeback deferred the whole stream in this generation. */
+	u64 pin_gen;
 	u16 slot;
 	u8 name_len;
 	bool is_dirty_pages;
+	/* Omitted from the checkpoint being written; freed once it is durable. */
+	bool releasing;
 	__le16 name[];
 };
+
+#define NTFS_LOG_OPEN_ATTR_SLOTS \
+	((U16_MAX - sizeof(struct ntfs_log_restart_table)) / \
+	 sizeof(struct ntfs_open_attr_entry_disk))
 
 struct ntfs_log_home_undo {
 	struct list_head list;
@@ -621,6 +636,8 @@ struct ntfs_log_home_undo {
 	u64 deferred_units;
 	size_t deferred_bytes;
 	u32 deferred_slot;
+	/* Queue order, compared with a checkpoint's dirty-page watermark. */
+	u64 deferred_seq;
 	enum ntfs_log_deferred_kind deferred_kind;
 	bool deferred;
 	bool embedded;
@@ -692,6 +709,11 @@ struct ntfs_log_dirty_page {
 	u64 vcn;
 	u64 oldest_lsn;
 	u64 latest_lsn;
+	/* First LSN logged for this page after watermark @mark_gen. */
+	u64 post_lsn;
+	u64 mark_gen;
+	/* Checkpoint writeback deferred this page in generation @pin_gen. */
+	u64 pin_gen;
 	u64 page_lcns[];
 };
 
@@ -788,7 +810,9 @@ struct ntfs_log {
 	u32 restart_log_open_count;
 	u16 restart_slot;
 	u16 usa_seq;
+	/* One past the highest allocated open-attribute slot. */
 	u16 next_open_attr_slot;
+	u16 open_attr_count;
 	u32 next_transaction_id;
 	u32 reserved_pages;
 	/* Shared slack spent. Fully charged when no ordinary begin funded it. */
@@ -821,6 +845,26 @@ struct ntfs_log {
 	/* Lookup indexes for open_attrs and dirty_pages; the lists keep order. */
 	DECLARE_HASHTABLE(open_attr_hash, NTFS_LOG_OPEN_ATTR_HASH_BITS);
 	DECLARE_HASHTABLE(dirty_page_hash, NTFS_LOG_DIRTY_PAGE_HASH_BITS);
+	/*
+	 * Slot lookup for open_attrs.  Changes need open_attr_lock and
+	 * append_lock, or exclusive transaction_lock and append_lock.
+	 */
+	struct ntfs_log_open_attr *open_attr_slots[NTFS_LOG_OPEN_ATTR_SLOTS];
+	DECLARE_BITMAP(open_attr_slot_map, NTFS_LOG_OPEN_ATTR_SLOTS);
+	u16 dirty_page_max_lcns;
+	/*
+	 * Dirty-page watermark of a checkpoint writeback pass.  Every page dirty
+	 * at the mark is either written home by that pass or pinned by a
+	 * deferral hook, so unpinned entries can drop records older than the
+	 * mark.  Protected by append_lock.
+	 */
+	u64 dpt_mark_gen;
+	u64 deferred_seq;
+	u64 deferred_mark_seq;
+	int dpt_mark_unranged;
+	bool dpt_marking;
+	bool dpt_mark_failed;
+	bool deferred_drained;
 	bool running;
 	bool aborted;
 	bool stopping;

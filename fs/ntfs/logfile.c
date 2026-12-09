@@ -202,6 +202,12 @@ static const char * const ntfs_log_recording_stat_names[] = {
 	[NTFS_LOG_RECORDING_DEFERRED_RELEASE] = "deferred_releases",
 	[NTFS_LOG_RECORDING_DEFERRED_FALLBACK] = "deferred_fallbacks",
 	[NTFS_LOG_RECORDING_DEFERRED_PRESSURE] = "deferred_pressure_drains",
+	[NTFS_LOG_RECORDING_CHECKPOINT_DPT_PRUNED] = "checkpoint_dpt_pruned",
+	[NTFS_LOG_RECORDING_CHECKPOINT_DPT_ADVANCED] = "checkpoint_dpt_advanced",
+	[NTFS_LOG_RECORDING_CHECKPOINT_DPT_PINNED] = "checkpoint_dpt_pinned",
+	[NTFS_LOG_RECORDING_CHECKPOINT_MARK_FAILURES] =
+			"checkpoint_mark_failures",
+	[NTFS_LOG_RECORDING_OPEN_ATTR_RELEASES] = "open_attr_releases",
 };
 
 static const char * const ntfs_log_operation_names[NTFS_LOG_REPLAY_OPCODE_COUNT] = {

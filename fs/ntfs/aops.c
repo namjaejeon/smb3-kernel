@@ -269,6 +269,7 @@ static int ntfs_writepages(struct address_space *mapping,
 	bool need_iput = false;
 	bool bitmap_locked = false;
 	bool metadata_deferred = false;
+	bool ranges_noted = false;
 	bool check_wal = NInoAttr(ni) || inode == ni->vol->lcnbmp_ino;
 	bool ordered_wb_user = false;
 	int ret;
@@ -352,7 +353,12 @@ static int ntfs_writepages(struct address_space *mapping,
 		int error = 0;
 		int first_error = 0;
 
+		ranges_noted = true;
 		while ((folio = writeback_iter(mapping, wbc, folio, &error))) {
+			loff_t pos = folio_pos(folio);
+			size_t len = folio_size(folio);
+			bool redirtied = false;
+
 			/* A metadata writer may have advanced the WAL since entry. */
 			error = check_wal ?
 				ntfs_log_writeback_inode(inode, false) : 0;
@@ -361,6 +367,7 @@ static int ntfs_writepages(struct address_space *mapping,
 			if (error) {
 				folio_redirty_for_writepage(wbc, folio);
 				iomap_dirty_folio(mapping, folio);
+				redirtied = true;
 				if (error == -EAGAIN) {
 					deferred = true;
 					metadata_deferred = ntfs_wpc.metadata;
@@ -372,6 +379,7 @@ static int ntfs_writepages(struct address_space *mapping,
 				if (error == -EAGAIN) {
 					folio_redirty_for_writepage(wbc, folio);
 					iomap_dirty_folio(mapping, folio);
+					redirtied = true;
 					deferred = true;
 					metadata_deferred = ntfs_wpc.metadata;
 				}
@@ -379,6 +387,9 @@ static int ntfs_writepages(struct address_space *mapping,
 			if (error && error != -EAGAIN && !first_error)
 				first_error = error;
 			folio_unlock(folio);
+			if (redirtied)
+				ntfs_log_note_home_deferred(inode, pos,
+						pos + len - 1);
 		}
 		if (wpc->wb_ctx) {
 			int submit_err;
@@ -410,8 +421,12 @@ out_bitmap:
 		if (ret != -EAGAIN && ret != -ENOMEM)
 			NVolSetErrors(ni->vol);
 	}
-	if (metadata_deferred)
+	if (metadata_deferred) {
 		ntfs_log_inode_writeback_deferred(ni->vol);
+		/* Writeback stopped before visiting the dirty folios. */
+		if (!ranges_noted)
+			ntfs_log_note_home_deferred(inode, 0, LLONG_MAX);
+	}
 	if (need_iput)
 		iput(inode);
 	return ret;

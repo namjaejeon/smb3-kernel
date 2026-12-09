@@ -269,6 +269,8 @@ int ntfs_log_start(struct ntfs_volume *vol,
 int ntfs_log_mount_checkpoint(struct ntfs_volume *vol);
 int ntfs_log_checkpoint(struct ntfs_volume *vol, bool clean);
 void ntfs_log_inode_writeback_deferred(struct ntfs_volume *vol);
+void ntfs_log_note_home_deferred(struct inode *vi, loff_t start, loff_t end);
+void ntfs_log_note_mft_deferred(struct ntfs_volume *vol, u64 mft_no);
 /*
  * Space-pressure checkpoint with s_umount pinning and thaw wait. Call without
  * metadata/folio/invalidate/s_umount locks or sb_start_pagefault protection.

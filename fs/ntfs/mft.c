@@ -5858,6 +5858,8 @@ static int ntfs_write_mft_block(struct folio *folio, struct writeback_control *w
 	submit_bio(parent);
 	ntfs_release_mft_write_refs(locked_nis, nr_locked_nis, ref_inos,
 				    nr_ref_inos);
+	if (defer || redirty)
+		ntfs_log_note_home_deferred(vi, folio_byte, folio_end - 1);
 
 	return 0;
 
@@ -5875,6 +5877,8 @@ out_noio:
 	folio_unlock(folio);
 	ntfs_release_mft_write_refs(locked_nis, nr_locked_nis, ref_inos,
 				    nr_ref_inos);
+	if (redirty || defer || err == -ENOMEM)
+		ntfs_log_note_home_deferred(vi, folio_byte, folio_end - 1);
 	if (err == -ENOMEM || (defer && !err))
 		return 0;
 	return err;

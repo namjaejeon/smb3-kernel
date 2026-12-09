@@ -5274,6 +5274,19 @@ int ntfs_get_block_mft_record(struct ntfs_inode *mft_ni, struct ntfs_inode *ni)
  *
  * Return 0 on success and -errno on error.
  */
+/* Keep the journal history of MFT records whose home write was deferred. */
+static void ntfs_inode_note_home_deferred(struct ntfs_inode *ni)
+{
+	int i;
+
+	ntfs_log_note_mft_deferred(ni->vol, ni->mft_no);
+	mutex_lock(&ni->extent_lock);
+	for (i = 0; i < ni->nr_extents; i++)
+		ntfs_log_note_mft_deferred(ni->vol,
+				ni->ext.extent_ntfs_inos[i]->mft_no);
+	mutex_unlock(&ni->extent_lock);
+}
+
 int __ntfs_write_inode(struct inode *vi, int sync)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
@@ -5446,6 +5459,8 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 		goto err_out;
 	if (deferred_log) {
 		__mark_mft_record_dirty(ni);
+		if (home_deferred)
+			ntfs_inode_note_home_deferred(ni);
 		ntfs_log_end_inode_writeback(deferred_log, home_deferred);
 		if (need_iput)
 			iput(vi);
@@ -5462,6 +5477,7 @@ err_out:
 	/* Requeue the VFS inode even when its private MFT record stayed dirty. */
 	if (err == -ENOMEM || err == -EAGAIN) {
 		__mark_mft_record_dirty(ni);
+		ntfs_inode_note_home_deferred(ni);
 		if (deferred_log)
 			ntfs_log_end_inode_writeback(deferred_log, true);
 		else

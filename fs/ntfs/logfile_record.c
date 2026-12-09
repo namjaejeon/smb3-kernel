@@ -1923,17 +1923,52 @@ static void ntfs_log_request_checkpoint(struct ntfs_log *log)
 }
 
 /*
- * Open-attribute slots are only reclaimed by a checkpoint that finds every
- * home location clean.  Start reclaiming once three quarters are in use so
- * that the remaining slots cover transactions already in flight.
+ * Open-attribute slots are reclaimed by checkpoints once no retained record
+ * or dirty page names them.  Start reclaiming once three quarters are in use
+ * so that the remaining slots cover transactions already in flight.
  */
 static bool ntfs_log_open_attr_pressure(struct ntfs_log *log)
 {
-	u32 base = sizeof(struct ntfs_log_restart_table);
-	u32 limit = U16_MAX - sizeof(struct ntfs_open_attr_entry_disk);
+	return READ_ONCE(log->open_attr_count) >
+		NTFS_LOG_OPEN_ATTR_SLOTS / 4 * 3;
+}
 
-	return READ_ONCE(log->next_open_attr_slot) >
-		base + (limit - base) / 4 * 3;
+static inline u32 ntfs_log_open_attr_index(u16 slot)
+{
+	return (slot - sizeof(struct ntfs_log_restart_table)) /
+		sizeof(struct ntfs_open_attr_entry_disk);
+}
+
+static inline u16 ntfs_log_open_attr_slot(u32 index)
+{
+	return sizeof(struct ntfs_log_restart_table) +
+		index * sizeof(struct ntfs_open_attr_entry_disk);
+}
+
+/* append_lock must be held. */
+static struct ntfs_log_open_attr *ntfs_log_open_attr_by_slot(
+		struct ntfs_log *log, u16 slot)
+{
+	u32 index;
+
+	if (slot < sizeof(struct ntfs_log_restart_table) ||
+	    (slot - sizeof(struct ntfs_log_restart_table)) %
+	    sizeof(struct ntfs_open_attr_entry_disk))
+		return NULL;
+	index = ntfs_log_open_attr_index(slot);
+	if (index >= NTFS_LOG_OPEN_ATTR_SLOTS)
+		return NULL;
+	return log->open_attr_slots[index];
+}
+
+static void ntfs_log_update_open_attr_end(struct ntfs_log *log)
+{
+	unsigned long last = find_last_bit(log->open_attr_slot_map,
+			NTFS_LOG_OPEN_ATTR_SLOTS);
+
+	log->next_open_attr_slot = last < NTFS_LOG_OPEN_ATTR_SLOTS ?
+		ntfs_log_open_attr_slot(last + 1) :
+		sizeof(struct ntfs_log_restart_table);
 }
 
 /* append_lock must be held. */
@@ -2693,7 +2728,45 @@ static void ntfs_log_clear_open_attrs(struct ntfs_log *log)
 		hash_del(&entry->hash_node);
 		kfree(entry);
 	}
+	memset(log->open_attr_slots, 0, sizeof(log->open_attr_slots));
+	bitmap_zero(log->open_attr_slot_map, NTFS_LOG_OPEN_ATTR_SLOTS);
+	log->open_attr_count = 0;
 	log->next_open_attr_slot = sizeof(struct ntfs_log_restart_table);
+}
+
+/*
+ * Release slots omitted from a durable checkpoint, or keep them when that
+ * checkpoint failed.  Exclusive transaction_lock and append_lock must be held.
+ */
+static void ntfs_log_finish_open_attr_release(struct ntfs_log *log,
+		bool release)
+{
+	struct ntfs_log_open_attr *entry;
+	struct ntfs_log_open_attr *next;
+	u32 released = 0;
+
+	list_for_each_entry_safe(entry, next, &log->open_attrs, list) {
+		u32 index;
+
+		if (!entry->releasing)
+			continue;
+		entry->releasing = false;
+		if (!release)
+			continue;
+		index = ntfs_log_open_attr_index(entry->slot);
+		list_del(&entry->list);
+		hash_del(&entry->hash_node);
+		log->open_attr_slots[index] = NULL;
+		clear_bit(index, log->open_attr_slot_map);
+		log->open_attr_count--;
+		kfree(entry);
+		released++;
+	}
+	if (released) {
+		ntfs_log_update_open_attr_end(log);
+		ntfs_log_recording_account(NTFS_LOG_RECORDING_OPEN_ATTR_RELEASES,
+				released);
+	}
 }
 
 static void ntfs_log_clear_dirty_pages(struct ntfs_log *log)
@@ -2706,6 +2779,11 @@ static void ntfs_log_clear_dirty_pages(struct ntfs_log *log)
 		hash_del(&entry->hash_node);
 		kfree(entry);
 	}
+}
+
+static inline u64 ntfs_log_open_attr_key(u64 mref, u32 type)
+{
+	return mref ^ ((u64)type << 40);
 }
 
 static inline u64 ntfs_log_dirty_page_key(u32 target_attr, u64 vcn)
@@ -2734,6 +2812,10 @@ static int ntfs_log_track_dirty_page(struct ntfs_log *log,
 		memcpy(entry->page_lcns, operation->page_lcns,
 				operation->lcns_follow * sizeof(*entry->page_lcns));
 		entry->latest_lsn = lsn;
+		if (entry->mark_gen != log->dpt_mark_gen) {
+			entry->mark_gen = log->dpt_mark_gen;
+			entry->post_lsn = lsn;
+		}
 		return 0;
 	}
 
@@ -2752,11 +2834,15 @@ static int ntfs_log_track_dirty_page(struct ntfs_log *log,
 	entry->vcn = operation->target_vcn;
 	entry->oldest_lsn = lsn;
 	entry->latest_lsn = lsn;
+	entry->post_lsn = lsn;
+	entry->mark_gen = log->dpt_mark_gen;
 	memcpy(entry->page_lcns, operation->page_lcns,
 			operation->lcns_follow * sizeof(*entry->page_lcns));
 	INIT_LIST_HEAD(&entry->list);
 	list_add_tail(&entry->list, &log->dirty_pages);
 	hash_add(log->dirty_page_hash, &entry->hash_node, key);
+	log->dirty_page_max_lcns = max(log->dirty_page_max_lcns,
+			entry->lcns_follow);
 	return 0;
 }
 
@@ -2798,25 +2884,40 @@ static void ntfs_log_set_checkpoint_start(struct ntfs_log *log,
 		dumps->checkpoint_start = log->head_lsn;
 }
 
-/* open_attr_lock must be held. */
+/*
+ * Slots being released by this checkpoint become holes on the table's free
+ * list.  Exclusive transaction_lock and append_lock must be held.
+ */
 static int ntfs_log_build_open_attr_dumps(struct ntfs_log *log,
 		struct ntfs_log_checkpoint_dumps *dumps)
 {
+	const u32 first = sizeof(struct ntfs_log_restart_table);
+	const u32 stride = sizeof(struct ntfs_open_attr_entry_disk);
 	struct ntfs_log_restart_table *table;
 	struct ntfs_log_open_attr *entry;
 	u32 names_len = 0;
 	u32 table_len;
 	u32 names_off = 0;
-	u16 expected_slot;
+	u32 max_slot = 0;
+	u32 prev_free = 0;
+	u32 slot;
 	u16 total = 0;
+	u16 used;
 	void *names = NULL;
 	void *data;
 
 	list_for_each_entry(entry, &log->open_attrs, list) {
 		u32 entry_len;
 
+		if (entry->releasing)
+			continue;
 		if (total == U16_MAX)
 			return -E2BIG;
+		if (entry->slot < first || (entry->slot - first) % stride ||
+		    entry->slot >= log->next_open_attr_slot ||
+		    ntfs_log_open_attr_by_slot(log, entry->slot) != entry)
+			return -EUCLEAN;
+		max_slot = max_t(u32, max_slot, entry->slot);
 		if (entry->name_len &&
 		    check_add_overflow((u32)sizeof(struct ntfs_attr_name_entry),
 			    (u32)(entry->name_len + 1) * sizeof(__le16),
@@ -2830,8 +2931,10 @@ static int ntfs_log_build_open_attr_dumps(struct ntfs_log *log,
 	if (!total)
 		return 0;
 
-	table_len = sizeof(*table) +
-			total * sizeof(struct ntfs_open_attr_entry_disk);
+	used = (max_slot - first) / stride + 1;
+	table_len = first + (u32)used * stride;
+	if (table_len > U16_MAX)
+		return -E2BIG;
 	data = kvzalloc(table_len, GFP_NOFS);
 	if (!data)
 		return -ENOMEM;
@@ -2844,19 +2947,15 @@ static int ntfs_log_build_open_attr_dumps(struct ntfs_log *log,
 	}
 
 	table = data;
-	table->size = cpu_to_le16(sizeof(struct ntfs_open_attr_entry_disk));
-	table->used = cpu_to_le16(total);
+	table->size = cpu_to_le16(stride);
+	table->used = cpu_to_le16(used);
 	table->total = cpu_to_le16(total);
-	table->free_goal = cpu_to_le32(sizeof(*table));
-	expected_slot = sizeof(*table);
+	table->free_goal = cpu_to_le32(first);
 	list_for_each_entry(entry, &log->open_attrs, list) {
 		struct ntfs_open_attr_entry_disk *disk;
 
-		if (entry->slot != expected_slot) {
-			kvfree(names);
-			kvfree(data);
-			return -EUCLEAN;
-		}
+		if (entry->releasing)
+			continue;
 		disk = (void *)((u8 *)data + entry->slot);
 		disk->next = RESTART_ENTRY_ALLOCATED_LE;
 		disk->bytes_per_index = cpu_to_le32(entry->bytes_per_index);
@@ -2866,7 +2965,6 @@ static int ntfs_log_build_open_attr_dumps(struct ntfs_log *log,
 		disk->name_len = entry->name_len;
 		disk->mref = cpu_to_le64(entry->mref);
 		disk->open_record_lsn = cpu_to_le64(entry->open_record_lsn);
-		expected_slot += sizeof(*disk);
 
 		if (entry->name_len) {
 			struct ntfs_attr_name_entry *name_entry;
@@ -2880,11 +2978,24 @@ static int ntfs_log_build_open_attr_dumps(struct ntfs_log *log,
 					sizeof(__le16);
 		}
 	}
-	if (expected_slot != log->next_open_attr_slot || names_off != names_len) {
+	if (names_off != names_len) {
 		kvfree(names);
 		kvfree(data);
 		return -EUCLEAN;
 	}
+	for (slot = first; slot <= max_slot; slot += stride) {
+		__le32 *next = (void *)((u8 *)data + slot);
+
+		if (*next == RESTART_ENTRY_ALLOCATED_LE)
+			continue;
+		if (!table->first_free)
+			table->first_free = cpu_to_le32(slot);
+		if (prev_free)
+			*(__le32 *)((u8 *)data + prev_free) = cpu_to_le32(slot);
+		prev_free = slot;
+	}
+	if (prev_free)
+		table->last_free = cpu_to_le32(prev_free);
 
 	dumps->open_attrs.data = data;
 	dumps->open_attrs.len = table_len;
@@ -3215,6 +3326,233 @@ static int ntfs_log_checkpoint_space(struct ntfs_log *log,
 			&ignored_next);
 }
 
+/* Wider deferred ranges pin the whole stream rather than scan its pages. */
+#define NTFS_LOG_PIN_RANGE_VCNS	1024
+
+/*
+ * Start a dirty-page watermark at the WAL tail that the following writeback
+ * pass installs at home.  The exclusive transaction_lock keeps transactions
+ * from straddling it.  append_lock must be held.
+ */
+static void ntfs_log_mark_dirty_pages(struct ntfs_log *log)
+{
+	log->dpt_mark_gen++;
+	log->dpt_marking = true;
+	log->dpt_mark_failed = false;
+	log->deferred_drained = false;
+	log->deferred_mark_seq = log->deferred_seq;
+	log->dpt_mark_unranged =
+		atomic_read(&log->vol->journal_unranged_defers);
+}
+
+/*
+ * A deferred free logged before the mark changes its bitmap page only when
+ * applied after commit.  Apply those before the writeback pass.  An entry
+ * the worker picks up later invalidates the mark.
+ */
+static void ntfs_log_drain_marked_frees(struct ntfs_log *log)
+{
+	unsigned int kind;
+
+	mutex_lock(&log->append_lock);
+	log->deferred_drained = true;
+	mutex_unlock(&log->append_lock);
+	for (kind = 0; kind < NTFS_LOG_DEFERRED_KINDS; kind++)
+		flush_work(&log->deferred[kind].work);
+}
+
+/* append_lock must be held. */
+static bool ntfs_log_dirty_page_mark_valid(struct ntfs_log *log)
+{
+	unsigned int kind;
+
+	if (!log->dpt_marking || log->dpt_mark_failed ||
+	    !log->deferred_drained ||
+	    atomic_read(&log->vol->journal_unranged_defers) !=
+			log->dpt_mark_unranged)
+		return false;
+	for (kind = 0; kind < NTFS_LOG_DEFERRED_KINDS; kind++) {
+		struct ntfs_log_deferred_queue *queue = &log->deferred[kind];
+		struct ntfs_log_home_undo *entry;
+
+		list_for_each_entry(entry, &queue->pending, list)
+			if (entry->deferred_seq <= log->deferred_mark_seq)
+				return false;
+		list_for_each_entry(entry, &queue->ready, list)
+			if (entry->deferred_seq <= log->deferred_mark_seq)
+				return false;
+	}
+	return true;
+}
+
+/*
+ * The marked writeback pass installed every page that was dirty at the mark
+ * unless a deferral hook pinned it.  Drop pages not logged since the mark and
+ * start the others at their first post-mark record.  Exclusive
+ * transaction_lock and append_lock must be held.
+ */
+static void ntfs_log_prune_dirty_pages(struct ntfs_log *log)
+{
+	DECLARE_BITMAP(pinned, NTFS_LOG_OPEN_ATTR_SLOTS);
+	struct ntfs_log_dirty_page *entry;
+	struct ntfs_log_dirty_page *next;
+	struct ntfs_log_open_attr *attr;
+	u64 gen = log->dpt_mark_gen;
+	u32 pruned = 0;
+	u32 advanced = 0;
+	u32 kept = 0;
+
+	bitmap_zero(pinned, NTFS_LOG_OPEN_ATTR_SLOTS);
+	list_for_each_entry(attr, &log->open_attrs, list)
+		if (attr->pin_gen == gen)
+			__set_bit(ntfs_log_open_attr_index(attr->slot), pinned);
+	list_for_each_entry_safe(entry, next, &log->dirty_pages, list) {
+		attr = ntfs_log_open_attr_by_slot(log, entry->target_attr);
+		if (!attr || entry->pin_gen == gen ||
+		    test_bit(ntfs_log_open_attr_index(attr->slot), pinned)) {
+			kept++;
+			continue;
+		}
+		if (entry->mark_gen != gen) {
+			list_del(&entry->list);
+			hash_del(&entry->hash_node);
+			kfree(entry);
+			pruned++;
+			continue;
+		}
+		if (entry->oldest_lsn != entry->post_lsn) {
+			entry->oldest_lsn = entry->post_lsn;
+			advanced++;
+		}
+	}
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_CHECKPOINT_DPT_PRUNED,
+			pruned);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_CHECKPOINT_DPT_ADVANCED,
+			advanced);
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_CHECKPOINT_DPT_PINNED,
+			kept);
+}
+
+/*
+ * Omit slots that neither a dirty page nor a record at or after
+ * @checkpoint_start names.  Locks as for ntfs_log_prune_dirty_pages().
+ */
+static void ntfs_log_select_open_attr_release(struct ntfs_log *log,
+		u64 checkpoint_start)
+{
+	DECLARE_BITMAP(referenced, NTFS_LOG_OPEN_ATTR_SLOTS);
+	struct ntfs_log_dirty_page *page;
+	struct ntfs_log_open_attr *attr;
+
+	bitmap_zero(referenced, NTFS_LOG_OPEN_ATTR_SLOTS);
+	list_for_each_entry(page, &log->dirty_pages, list) {
+		attr = ntfs_log_open_attr_by_slot(log, page->target_attr);
+		if (attr)
+			__set_bit(ntfs_log_open_attr_index(attr->slot),
+					referenced);
+	}
+	list_for_each_entry(attr, &log->open_attrs, list) {
+		if (test_bit(ntfs_log_open_attr_index(attr->slot), referenced) ||
+		    attr->pin_gen == log->dpt_mark_gen ||
+		    ntfs_log_lsn_before_eq(&log->layout, checkpoint_start,
+				attr->last_lsn))
+			continue;
+		attr->releasing = true;
+	}
+}
+
+/* append_lock must be held. */
+static void ntfs_log_pin_dirty_range(struct ntfs_log *log,
+		struct ntfs_log_open_attr *attr, loff_t start, loff_t end)
+{
+	unsigned int bits = log->vol->cluster_size_bits;
+	struct ntfs_log_dirty_page *entry;
+	u64 first, last, vcn;
+
+	if (start < 0 || end < start) {
+		attr->pin_gen = log->dpt_mark_gen;
+		return;
+	}
+	first = (u64)start >> bits;
+	last = (u64)end >> bits;
+	if (last - first + log->dirty_page_max_lcns > NTFS_LOG_PIN_RANGE_VCNS) {
+		attr->pin_gen = log->dpt_mark_gen;
+		return;
+	}
+	/* An entry starting before @start can still span into it. */
+	vcn = first > log->dirty_page_max_lcns ?
+		first - log->dirty_page_max_lcns : 0;
+	for (; vcn <= last; vcn++) {
+		hash_for_each_possible(log->dirty_page_hash, entry, hash_node,
+				ntfs_log_dirty_page_key(attr->slot, vcn)) {
+			if (entry->target_attr == attr->slot &&
+			    entry->vcn == vcn &&
+			    vcn + entry->lcns_follow > first)
+				entry->pin_gen = log->dpt_mark_gen;
+		}
+	}
+}
+
+/**
+ * ntfs_log_note_home_deferred - report journaled home data left dirty
+ * @vi:		inode whose mapping holds the home data
+ * @start:	first byte left dirty
+ * @end:	last byte left dirty, inclusive
+ *
+ * A checkpoint may drop records for pages its writeback pass installed at
+ * home.  Writeback that leaves a range dirty while such a pass runs must
+ * report it so that the pages keep their records.
+ */
+void ntfs_log_note_home_deferred(struct inode *vi, loff_t start, loff_t end)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_volume *vol = ni->vol;
+	struct ntfs_log_open_attr *attr;
+	struct ntfs_inode *base_ni;
+	struct ntfs_log *log;
+	u64 mref;
+	u32 type;
+
+	/* Callers may hold metadata locks that a journal_lock writer awaits. */
+	if (!down_read_trylock(&vol->journal_lock)) {
+		atomic_inc(&vol->journal_unranged_defers);
+		return;
+	}
+	log = vol->journal;
+	if (!log || !READ_ONCE(log->dpt_marking))
+		goto out;
+	base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
+	if (!base_ni) {
+		atomic_inc(&vol->journal_unranged_defers);
+		goto out;
+	}
+	mref = MK_MREF(base_ni->mft_no, base_ni->seq_no);
+	type = le32_to_cpu(ni->type);
+	mutex_lock(&log->append_lock);
+	if (log->dpt_marking) {
+		hash_for_each_possible(log->open_attr_hash, attr, hash_node,
+				ntfs_log_open_attr_key(mref, type)) {
+			if (attr->mref != mref || attr->type != type ||
+			    attr->name_len != ni->name_len ||
+			    (ni->name_len && memcmp(attr->name, ni->name,
+				    ni->name_len * sizeof(__le16))))
+				continue;
+			ntfs_log_pin_dirty_range(log, attr, start, end);
+		}
+	}
+	mutex_unlock(&log->append_lock);
+out:
+	up_read(&vol->journal_lock);
+}
+
+void ntfs_log_note_mft_deferred(struct ntfs_volume *vol, u64 mft_no)
+{
+	loff_t start = (loff_t)mft_no << vol->mft_record_size_bits;
+
+	ntfs_log_note_home_deferred(vol->mft_ino, start,
+			start + vol->mft_record_size - 1);
+}
+
 static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 		bool allow_stopping, bool *clean_published)
 {
@@ -3229,9 +3567,10 @@ static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 	u64 cpu_started;
 	bool collect_home = !allow_stopping || clean;
 	bool home_clean = false;
+	bool mark_valid = false;
 	bool publish_clean;
 	unsigned int passes = 0;
-	int err, mft_err;
+	int err, mft_err = 0;
 
 	if (clean_published)
 		*clean_published = false;
@@ -3305,6 +3644,7 @@ static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 				mutex_unlock(&log->append_lock);
 				goto out_transaction;
 			}
+			ntfs_log_mark_dirty_pages(log);
 			mutex_unlock(&log->append_lock);
 			if (commit_lsn) {
 				err = ntfs_log_flush_group(log, commit_lsn, false, NULL);
@@ -3319,6 +3659,7 @@ static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 			commit_lsn = ktime_get_ns();
 			cpu_started = ntfs_log_task_cpu_time();
 			up_write(&log->admission_lock);
+			ntfs_log_drain_marked_frees(log);
 			sync_inodes_sb(vol->sb);
 			mft_err = filemap_write_and_wait(vol->mft_ino->i_mapping);
 			down_write(&log->admission_lock);
@@ -3354,8 +3695,11 @@ static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 				atomic64_read(&log->home_generation) &&
 				writeback_pass_generation ==
 				atomic64_read(&log->home_writeback_generation);
+			mark_valid = !home_clean && !mft_err &&
+				ntfs_log_dirty_page_mark_valid(log);
 			mutex_unlock(&log->append_lock);
-			if (home_clean || ++passes == 3)
+			/* Pruning reclaims the log without waiting for a clean home. */
+			if (home_clean || ++passes == 3 || (mark_valid && !clean))
 				break;
 			up_write(&log->transaction_lock);
 			cond_resched();
@@ -3401,12 +3745,26 @@ static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 	}
 	if (!home_clean) {
 		/* transaction_lock excludes open-attribute and dirty-page updates. */
-		err = ntfs_log_build_open_attr_dumps(log, &dumps);
+		mark_valid = !mft_err && ntfs_log_dirty_page_mark_valid(log);
+		if (mark_valid)
+			ntfs_log_prune_dirty_pages(log);
+		else if (log->dpt_marking)
+			ntfs_log_recording_account(
+				NTFS_LOG_RECORDING_CHECKPOINT_MARK_FAILURES, 1);
+		err = ntfs_log_build_dirty_page_dump(log, &dumps);
+		if (!err && mark_valid) {
+			/* Nothing older than the mark is needed by redo. */
+			if (!dumps.checkpoint_start)
+				dumps.checkpoint_start = log->head_lsn;
+			ntfs_log_select_open_attr_release(log,
+					dumps.checkpoint_start);
+		}
 		if (!err)
-			err = ntfs_log_build_dirty_page_dump(log, &dumps);
+			err = ntfs_log_build_open_attr_dumps(log, &dumps);
 		if (err)
 			goto out_abort;
 	}
+	log->dpt_marking = false;
 	ntfs_log_set_checkpoint_start(log, &dumps, home_clean);
 	err = ntfs_log_checkpoint_space(log, &dumps);
 	if (err == -ENOSPC)
@@ -3444,6 +3802,8 @@ static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 		ntfs_log_clear_open_attrs(log);
 		ntfs_log_clear_dirty_pages(log);
 		log->growth_credits = 0;
+	} else {
+		ntfs_log_finish_open_attr_release(log, true);
 	}
 	log->checkpointed_home_generation =
 			atomic64_read(&log->home_generation);
@@ -3461,12 +3821,16 @@ static int __ntfs_log_checkpoint(struct ntfs_log *log, bool clean,
 out_abort:
 	ntfs_log_abort_writer(log, err);
 out_unlock:
+	ntfs_log_finish_open_attr_release(log, false);
 	mutex_unlock(&log->append_lock);
 out_transaction:
 	WRITE_ONCE(log->checkpoint_collecting, false);
 	up_write(&log->transaction_lock);
 out_checkpoint:
 	WRITE_ONCE(log->checkpoint_collecting, false);
+	mutex_lock(&log->append_lock);
+	log->dpt_marking = false;
+	mutex_unlock(&log->append_lock);
 	up_write(&log->admission_lock);
 	ntfs_log_free_checkpoint_dumps(&dumps);
 	return err;
@@ -3870,6 +4234,7 @@ static void ntfs_log_defer_handle_frees(struct ntfs_log_handle *handle,
 			continue;
 		queue = &log->deferred[entry->deferred_kind];
 		entry->deferred_slot = slot;
+		entry->deferred_seq = ++log->deferred_seq;
 		list_move_tail(&entry->list, &queue->pending);
 		queue->queued++;
 		queue->queued_units += entry->deferred_units;
@@ -3922,6 +4287,10 @@ static void ntfs_log_deferred_work(struct work_struct *work)
 		list_del_init(&entry->list);
 		apply = log->running && !log->aborted &&
 			!NVolShutdown(log->vol);
+		/* Its bitmap page may now change after the marked writeback. */
+		if (log->dpt_marking && log->deferred_drained &&
+		    entry->deferred_seq <= log->deferred_mark_seq)
+			log->dpt_mark_failed = true;
 		mutex_unlock(&log->append_lock);
 
 		if (apply)
@@ -4902,6 +5271,13 @@ static int __ntfs_log_write_operation(struct ntfs_log_handle *handle,
 		ntfs_log_abort_writer(log, err);
 		goto out_unlock;
 	}
+	if (operation->target_attr) {
+		struct ntfs_log_open_attr *attr;
+
+		attr = ntfs_log_open_attr_by_slot(log, operation->target_attr);
+		if (attr)
+			attr->last_lsn = lsn;
+	}
 	/* OOM/overflow in optional tracking must leave no stale ordering tail. */
 	if (ntfs_log_aggregate_trackable(operation) && !aggregate_record) {
 		ntfs_log_recording_account(
@@ -5797,11 +6173,6 @@ struct ntfs_log_handle *ntfs_log_begin_inode_writeback(struct ntfs_volume *vol,
 	return ntfs_log_begin_writeback_pinned(vol, credits, _RET_IP_, deferred_log);
 }
 
-static inline u64 ntfs_log_open_attr_key(u64 mref, u32 type)
-{
-	return mref ^ ((u64)type << 40);
-}
-
 static struct ntfs_log_open_attr *ntfs_log_find_open_attr(struct ntfs_log *log,
 		u64 mref, u32 type, u32 bytes_per_index, const __le16 *name,
 		u8 name_len, bool is_dirty_pages)
@@ -5831,6 +6202,7 @@ int ntfs_log_open_attribute(struct ntfs_log_handle *handle, u64 mref,
 	struct ntfs_log *log;
 	size_t size;
 	u64 open_record_lsn;
+	unsigned long index;
 	u16 slot;
 	int err;
 
@@ -5849,8 +6221,10 @@ int ntfs_log_open_attribute(struct ntfs_log_handle *handle, u64 mref,
 		goto out_unlock;
 	}
 
-	slot = log->next_open_attr_slot;
-	if (slot > U16_MAX - sizeof(struct ntfs_open_attr_entry_disk)) {
+	/* Released slots are reused; the restart table keeps them as holes. */
+	index = find_first_zero_bit(log->open_attr_slot_map,
+			NTFS_LOG_OPEN_ATTR_SLOTS);
+	if (index >= NTFS_LOG_OPEN_ATTR_SLOTS) {
 		if (log->vol && log->vol->sb)
 			ntfs_error(log->vol->sb, "Journal open attribute table exhausted.");
 		err = -ENOSPC;
@@ -5864,6 +6238,7 @@ int ntfs_log_open_attribute(struct ntfs_log_handle *handle, u64 mref,
 	}
 	entry->mref = mref;
 	entry->type = type;
+	slot = ntfs_log_open_attr_slot(index);
 	entry->bytes_per_index = bytes_per_index;
 	entry->slot = slot;
 	entry->name_len = name_len;
@@ -5893,10 +6268,19 @@ int ntfs_log_open_attribute(struct ntfs_log_handle *handle, u64 mref,
 
 	INIT_LIST_HEAD(&entry->list);
 	entry->open_record_lsn = open_record_lsn;
+	entry->last_lsn = open_record_lsn;
+	/* Writeback deferral hooks look entries up under append_lock only. */
+	mutex_lock(&log->append_lock);
 	list_add_tail(&entry->list, &log->open_attrs);
 	hash_add(log->open_attr_hash, &entry->hash_node,
 			ntfs_log_open_attr_key(mref, type));
-	log->next_open_attr_slot += sizeof(struct ntfs_open_attr_entry_disk);
+	log->open_attr_slots[index] = entry;
+	set_bit(index, log->open_attr_slot_map);
+	log->open_attr_count++;
+	if (slot >= log->next_open_attr_slot)
+		log->next_open_attr_slot = slot +
+				sizeof(struct ntfs_open_attr_entry_disk);
+	mutex_unlock(&log->append_lock);
 	*target_attr = slot;
 out_unlock:
 	mutex_unlock(&log->open_attr_lock);

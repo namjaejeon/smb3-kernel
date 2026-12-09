@@ -176,6 +176,8 @@ struct ntfs_volume {
 	struct ntfs_log *journal;
 	/* Durable tail discovered beyond the last published restart area. */
 	u64 journal_recovery_lsn;
+	/* Home writeback deferrals that could not reach @journal to pin pages. */
+	atomic_t journal_unranged_defers;
 	struct inode *lcnbmp_ino;
 	struct rw_semaphore lcnbmp_lock;
 	struct mutex volume_label_lock;
