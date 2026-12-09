@@ -208,6 +208,7 @@ static const char * const ntfs_log_recording_stat_names[] = {
 	[NTFS_LOG_RECORDING_CHECKPOINT_MARK_FAILURES] =
 			"checkpoint_mark_failures",
 	[NTFS_LOG_RECORDING_OPEN_ATTR_RELEASES] = "open_attr_releases",
+	[NTFS_LOG_RECORDING_DATASYNC_FAST_FLUSHES] = "datasync_fast_flushes",
 };
 
 static const char * const ntfs_log_operation_names[NTFS_LOG_REPLAY_OPCODE_COUNT] = {

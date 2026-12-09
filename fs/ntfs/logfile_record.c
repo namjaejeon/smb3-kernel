@@ -757,6 +757,21 @@ int ntfs_log_fsync(struct ntfs_volume *vol)
 	return blkdev_issue_flush(vol->sb->s_bdev);
 }
 
+/**
+ * ntfs_log_datasync_flush - flush data I/O covered by durable metadata
+ * @vol: volume being synchronized
+ *
+ * Used by fdatasync when ntfs_log_inode_metadata_durable() found nothing to
+ * log.  Only the completed data I/O still needs a device cache flush.
+ *
+ * Return: 0 on success or a negative error.
+ */
+int ntfs_log_datasync_flush(struct ntfs_volume *vol)
+{
+	ntfs_log_recording_account(NTFS_LOG_RECORDING_DATASYNC_FAST_FLUSHES, 1);
+	return blkdev_issue_flush(vol->sb->s_bdev);
+}
+
 static void ntfs_log_flush_work(struct work_struct *work)
 {
 	struct ntfs_log *log = container_of(to_delayed_work(work),
@@ -1374,6 +1389,103 @@ out:
 	return err;
 }
 
+/* Remember an MFT record changed by @handle; called by the handle owner. */
+static void ntfs_log_handle_touch_mft(struct ntfs_log_handle *handle,
+		u64 mft_no)
+{
+	u8 i;
+
+	if (handle->touched_mft_overflow)
+		return;
+	for (i = 0; i < handle->nr_touched_mft; i++)
+		if (handle->touched_mft[i] == mft_no)
+			return;
+	if (handle->nr_touched_mft == NTFS_LOG_HANDLE_TOUCHED_MFT) {
+		handle->touched_mft_overflow = true;
+		return;
+	}
+	handle->touched_mft[handle->nr_touched_mft++] = mft_no;
+}
+
+static void ntfs_log_raise_lsn(struct ntfs_log *log, u64 *slot, u64 lsn)
+{
+	if (!*slot || ntfs_log_lsn_before_eq(&log->layout, *slot, lsn))
+		*slot = lsn;
+}
+
+static u64 *ntfs_log_mft_commit_slot(struct ntfs_log *log, u64 mft_no)
+{
+	return &log->mft_commit_lsn[mft_no % NTFS_LOG_MFT_COMMIT_SLOTS];
+}
+
+static void ntfs_log_note_mft_commit(struct ntfs_log *log, u64 mft_no,
+		u64 lsn)
+{
+	spin_lock(&log->mft_commit_lock);
+	ntfs_log_raise_lsn(log, ntfs_log_mft_commit_slot(log, mft_no), lsn);
+	spin_unlock(&log->mft_commit_lock);
+}
+
+/* Publish the MFT records of a committed transaction for fdatasync. */
+static void ntfs_log_publish_mft_commit(struct ntfs_log_handle *handle)
+{
+	struct ntfs_log *log = handle->log;
+	u64 lsn = handle->prev_lsn;
+	u8 i;
+
+	if (!lsn || (!handle->nr_touched_mft && !handle->touched_mft_overflow))
+		return;
+	spin_lock(&log->mft_commit_lock);
+	if (handle->touched_mft_overflow)
+		ntfs_log_raise_lsn(log, &log->mft_commit_overflow_lsn, lsn);
+	for (i = 0; i < handle->nr_touched_mft; i++)
+		ntfs_log_raise_lsn(log, ntfs_log_mft_commit_slot(log,
+				handle->touched_mft[i]), lsn);
+	spin_unlock(&log->mft_commit_lock);
+}
+
+/**
+ * ntfs_log_inode_metadata_durable - check committed MFT changes of an inode
+ * @vi:	base inode
+ *
+ * Return true if every committed journal transaction that changed the base
+ * or an extent MFT record of @vi is durable in the log.  Transactions that
+ * touched too many records are treated as touching every inode.
+ */
+bool ntfs_log_inode_metadata_durable(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_volume *vol = ni->vol;
+	struct ntfs_log *log;
+	bool durable = false;
+	u64 lsn;
+	int i;
+
+	down_read(&vol->journal_lock);
+	log = vol->journal;
+	if (!log || log->aborted)
+		goto out;
+	spin_lock(&log->mft_commit_lock);
+	lsn = log->mft_commit_overflow_lsn;
+	ntfs_log_raise_lsn(log, &lsn, *ntfs_log_mft_commit_slot(log,
+			ni->mft_no));
+	spin_unlock(&log->mft_commit_lock);
+	mutex_lock(&ni->extent_lock);
+	if (ni->nr_extents > 0) {
+		spin_lock(&log->mft_commit_lock);
+		for (i = 0; i < ni->nr_extents; i++)
+			ntfs_log_raise_lsn(log, &lsn,
+					*ntfs_log_mft_commit_slot(log,
+					ni->ext.extent_ntfs_inos[i]->mft_no));
+		spin_unlock(&log->mft_commit_lock);
+	}
+	mutex_unlock(&ni->extent_lock);
+	durable = ntfs_log_lsn_reached(log, lsn);
+out:
+	up_read(&vol->journal_lock);
+	return durable;
+}
+
 int ntfs_log_track_inode(struct ntfs_log_handle *handle, struct inode *vi,
 		u64 required_lsn)
 {
@@ -1387,6 +1499,8 @@ int ntfs_log_track_inode(struct ntfs_log_handle *handle, struct inode *vi,
 	if (!ni->vol || ni->vol != handle->log->vol)
 		return -EXDEV;
 
+	/* Attribute inodes share the base inode's MFT number. */
+	ntfs_log_handle_touch_mft(handle, ni->mft_no);
 	spin_lock_irqsave(&ni->journal_lsn_lock, flags);
 	current_lsn = ni->journal_lsn;
 	if (!current_lsn || ntfs_log_lsn_before_eq(&handle->log->layout,
@@ -7146,6 +7260,8 @@ static int ntfs_log_mft_operation_common(struct ntfs_log_handle *handle,
 	operation.undo_data = undo_data;
 	operation.undo_len = undo_len;
 	err = ntfs_log_write_operation(handle, &operation, lsn_out);
+	if (!err)
+		ntfs_log_handle_touch_mft(handle, mft_no);
 out:
 	if (page_lcns != &single_lcn)
 		kfree(page_lcns);
@@ -7630,6 +7746,8 @@ static int __ntfs_log_mft_attribute_sizes_coalesce(struct ntfs_log *log, u64 mft
 		    ntfs_log_aggregate_coalesce_sizes(log, tail, &operation,
 				current_lsn, lsn_out)) {
 			atomic64_inc(&log->home_generation);
+			/* The committed tail becomes durable with this batch. */
+			ntfs_log_note_mft_commit(log, mft_no, log->pending_lsn);
 			ntfs_log_recording_account(NTFS_LOG_RECORDING_SIZE_COALESCE, 1);
 			if (old_pairs)
 				ntfs_log_recording_account(
@@ -8100,6 +8218,8 @@ static int ntfs_log_finish_transaction(struct ntfs_log_handle *handle,
 		list_del_init(&handle->active_list);
 		handle->active = false;
 	}
+	if (handle->committed)
+		ntfs_log_publish_mft_commit(handle);
 	has_home_undo = !list_empty(&handle->home_undo_entries);
 	list_for_each_entry(home_entry, &handle->home_undo_entries, list)
 		ntfs_log_unreserve_deferred(log, home_entry);
@@ -8509,6 +8629,7 @@ int ntfs_log_start(struct ntfs_volume *vol,
 	mutex_init(&log->flush_lock);
 	mutex_init(&log->open_attr_lock);
 	mutex_init(&log->checkpoint_lock);
+	spin_lock_init(&log->mft_commit_lock);
 	INIT_DELAYED_WORK(&log->checkpoint_work, ntfs_log_checkpoint_work);
 	INIT_DELAYED_WORK(&log->reclaim_work, ntfs_log_reclaim_work);
 	INIT_DELAYED_WORK(&log->flush_work, ntfs_log_flush_work);

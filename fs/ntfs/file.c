@@ -402,9 +402,11 @@ static int ntfs_fsync_write_inode(struct inode *vi)
  * Data integrity sync of a file to disk.  Used for fsync, fdatasync, and msync
  * system calls.  This function is inspired by fs/buffer.c::file_fsync().
  *
- * With a journal, publish the inode metadata (also for fdatasync), then make
- * the WAL and file data durable.  Recovery covers the parent indices and
- * allocation bitmaps without writing their home inodes here.
+ * With a journal, publish the inode metadata, then make the WAL and file
+ * data durable.  fdatasync of a non-resident attribute skips timestamp-only
+ * metadata and the log flush when its committed MFT changes are durable.
+ * Recovery covers the parent indices and allocation bitmaps without writing
+ * their home inodes here.
  *
  * Without a journal:
  * If @datasync is false, write the mft record and all associated extent mft
@@ -550,6 +552,17 @@ int ntfs_file_fsync(struct file *filp, loff_t start, loff_t end,
 	}
 
 	if (vol->journal) {
+		/*
+		 * fdatasync needs no timestamps.  If every committed change to
+		 * the MFT records is already durable, only the data I/O
+		 * completed above still needs a device cache flush.
+		 */
+		if (datasync && non_resident && !ret &&
+		    ntfs_inode_file_attributes_synced(vi)) {
+			if (ntfs_log_inode_metadata_durable(vi))
+				return ntfs_log_datasync_flush(vol);
+			goto out;
+		}
 		/* Log inode changes after attribute writeback and defer home I/O. */
 		err = ntfs_fsync_write_inode(vi);
 	} else {

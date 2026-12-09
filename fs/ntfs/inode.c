@@ -5227,6 +5227,46 @@ out:
 	return err;
 }
 
+/*
+ * ntfs_inode_file_attributes_synced - check $STANDARD_INFORMATION flags
+ * @vi:	base inode
+ *
+ * fdatasync may leave timestamps to later inode writeback, but not file
+ * attribute flags such as FILE_ATTR_SPARSE_FILE that describe the data.
+ *
+ * Return true if the on-record flags match the in-memory flags.
+ */
+bool ntfs_inode_file_attributes_synced(struct inode *vi)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_attr_search_ctx *ctx;
+	struct standard_information *si;
+	bool synced = false;
+	u16 value_off;
+
+	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		goto out;
+	if (ntfs_attr_lookup(AT_STANDARD_INFORMATION, NULL, 0, CASE_SENSITIVE,
+			0, NULL, 0, ctx) || ctx->attr->non_resident)
+		goto put;
+	value_off = le16_to_cpu(ctx->attr->data.resident.value_offset);
+	if (value_off > le32_to_cpu(ctx->attr->length) ||
+	    le32_to_cpu(ctx->attr->length) - value_off <
+	    offsetof(struct standard_information, ver) ||
+	    le32_to_cpu(ctx->attr->data.resident.value_length) <
+	    offsetof(struct standard_information, ver))
+		goto put;
+	si = (struct standard_information *)((u8 *)ctx->attr + value_off);
+	synced = si->file_attributes == ni->flags;
+put:
+	ntfs_attr_put_search_ctx(ctx);
+out:
+	mutex_unlock(&ni->mrec_lock);
+	return synced;
+}
+
 int ntfs_get_block_mft_record(struct ntfs_inode *mft_ni, struct ntfs_inode *ni)
 {
 	s64 vcn;

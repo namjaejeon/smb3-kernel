@@ -191,6 +191,7 @@ enum ntfs_log_recording_stat {
 	NTFS_LOG_RECORDING_CHECKPOINT_DPT_PINNED,
 	NTFS_LOG_RECORDING_CHECKPOINT_MARK_FAILURES,
 	NTFS_LOG_RECORDING_OPEN_ATTR_RELEASES,
+	NTFS_LOG_RECORDING_DATASYNC_FAST_FLUSHES,
 	NTFS_LOG_RECORDING_STAT_COUNT,
 };
 
@@ -677,6 +678,10 @@ struct ntfs_log_packed_append {
 #define NTFS_LOG_AGGREGATE_HASH_BITS	8
 #define NTFS_LOG_AGGREGATE_HASH_SIZE	(1U << NTFS_LOG_AGGREGATE_HASH_BITS)
 
+/* Per-transaction and per-volume tracking of changed MFT records. */
+#define NTFS_LOG_HANDLE_TOUCHED_MFT	8
+#define NTFS_LOG_MFT_COMMIT_SLOTS	512
+
 /*
  * One overwrite-like operation that is still mutable in the current flush
  * batch.  The hash contains only the newest record for each exact target.
@@ -752,6 +757,10 @@ struct ntfs_log_handle {
 	struct ntfs_log_home_undo buffered_home_undo;
 	u64 home_undo_buffer[NTFS_LOG_HOME_UNDO_BUFFER_BYTES / sizeof(u64)];
 	bool home_undo_buffer_used;
+	/* MFT records changed by this transaction, published on commit. */
+	u64 touched_mft[NTFS_LOG_HANDLE_TOUCHED_MFT];
+	u8 nr_touched_mft;
+	bool touched_mft_overflow;
 };
 
 /* Immutable, MST-protected page owned by append or by one flush batch. */
@@ -828,6 +837,14 @@ struct ntfs_log {
 	struct list_head sealed_pages;
 	struct list_head aggregate_records;
 	struct hlist_head *aggregate_hash;
+	/*
+	 * Highest LSN that commits a change to any MFT record hashed to a
+	 * slot.  Collisions only make fdatasync flush more than needed.
+	 */
+	spinlock_t mft_commit_lock;
+	u64 mft_commit_lsn[NTFS_LOG_MFT_COMMIT_SLOTS];
+	/* Commit LSN of transactions that touched too many records. */
+	u64 mft_commit_overflow_lsn;
 	size_t aggregate_bytes;
 	size_t aggregate_limit;
 	u64 sealed_bytes;
