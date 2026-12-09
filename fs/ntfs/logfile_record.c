@@ -125,9 +125,21 @@ static int ntfs_log_prepare_record_buffer(
 		void **record_out, u32 *record_bytes_out)
 {
 	struct ntfs_lfs_record_hdr *hdr;
+	const struct ntfs_log_rec_hdr *lrh;
 	void *record;
 	u32 record_bytes;
 	u16 flags = desc->flags;
+
+	if (desc->record_type == le32_to_cpu(LFS_CLIENT_RECORD) &&
+	    desc->payload &&
+	    desc->payload_len >= sizeof(*lrh)) {
+		lrh = desc->payload;
+		if (!le16_to_cpu(lrh->redo_len))
+			flags |= le16_to_cpu(LOG_RECORD_REDO_NOT_INLINE);
+		if (!le16_to_cpu(lrh->undo_len) &&
+		    le16_to_cpu(lrh->undo_op) != CompensationLogRecord)
+			flags |= le16_to_cpu(LOG_RECORD_UNDO_NOT_INLINE);
+	}
 
 	if (check_add_overflow((u32)layout->record_header_len,
 			desc->payload_len, &record_bytes))
@@ -1875,6 +1887,7 @@ out:
 /* Seal a batch-local page so no durable RCRD page is ever modified again. */
 static int ntfs_log_seal_pending_page(struct ntfs_log *log)
 {
+	struct ntfs_record_page_hdr *rcrd;
 	u64 head_off;
 	u64 next_lsn;
 	void *page;
@@ -1883,7 +1896,9 @@ static int ntfs_log_seal_pending_page(struct ntfs_log *log)
 	if (!log->pending_page)
 		return 0;
 	page = log->pending_page;
-	/* Keep the next-record LSN; native NTFS uses it to scan this page. */
+	rcrd = page;
+	/* The next slot is empty once this page is sealed. */
+	rcrd->rhdr.lsn = rcrd->record_hdr.last_end_lsn;
 	err = pre_write_mst_fixup((struct ntfs_record *)page,
 			log->layout.page_size);
 	if (err)
