@@ -4639,8 +4639,9 @@ int ntfs_attr_pwrite_log_credits(struct ntfs_volume *vol, u32 bytes,
 	return ntfs_log_mft_attribute_credits(vol, bytes, bytes);
 }
 
-int ntfs_attr_pwrite_transacted(struct ntfs_log_handle *handle,
-		struct ntfs_inode *ni, u64 pos, const u8 *value, u32 bytes)
+static int __ntfs_attr_pwrite_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, u64 pos, const u8 *value, u32 bytes,
+		bool log_data)
 {
 	struct ntfs_attr_search_ctx *ctx = NULL;
 	struct ntfs_inode *base_ni;
@@ -4690,11 +4691,11 @@ int ntfs_attr_pwrite_transacted(struct ntfs_log_handle *handle,
 		if (err)
 			goto out;
 		err = 0;
-		if (old_bytes)
+		if (old_bytes && log_data)
 			err = ntfs_log_nonresident_value_update(handle, VFS_I(ni),
 					pos, old_value, value, old_bytes,
 					&operation_lsn);
-		if (!err && old_bytes < bytes)
+		if (!err && old_bytes < bytes && log_data)
 			err = ntfs_log_nonresident_value_update(handle, VFS_I(ni),
 					pos + old_bytes, NULL, value + old_bytes,
 					bytes - old_bytes, &operation_lsn);
@@ -4771,6 +4772,26 @@ out:
 		ntfs_attr_put_search_ctx(ctx);
 	kvfree(old_value);
 	return err;
+}
+
+int ntfs_attr_pwrite_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, u64 pos, const u8 *value, u32 bytes)
+{
+	return __ntfs_attr_pwrite_transacted(handle, ni, pos, value, bytes,
+			true);
+}
+
+/*
+ * Like ntfs_attr_pwrite_transacted(), but a nonresident value is updated only
+ * in the page cache.  Abort still restores the old bytes, but crash recovery
+ * neither redoes nor undoes them.  The caller must order any newly allocated
+ * clusters before the metadata that exposes them.
+ */
+int ntfs_attr_pwrite_unlogged_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, u64 pos, const u8 *value, u32 bytes)
+{
+	return __ntfs_attr_pwrite_transacted(handle, ni, pos, value, bytes,
+			false);
 }
 
 int ntfs_resident_attr_update_transacted(struct ntfs_log_handle *handle,

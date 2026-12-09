@@ -22,6 +22,34 @@
 
 #define NTFS_EA_JOURNAL_MAX_BYTES	(256 * 1024U)
 
+static int ntfs_ea_write_new_clusters(struct ntfs_log_handle *handle,
+		struct inode *ea_vi, s64 start)
+{
+	struct ntfs_inode *ea_ni = NTFS_I(ea_vi);
+	s64 bytes = ea_ni->allocated_size - start;
+	s64 valid = min(ea_ni->data_size, ea_ni->allocated_size) - start;
+	s64 read;
+	u8 *buf;
+	int err;
+
+	if (bytes <= 0 || bytes > NTFS_EA_JOURNAL_MAX_BYTES)
+		return -EIO;
+	buf = kvzalloc(bytes, GFP_NOFS);
+	if (!buf)
+		return -ENOMEM;
+	if (valid > 0) {
+		read = ntfs_inode_attr_pread(ea_vi, start, valid, buf);
+		if (read != valid) {
+			err = read < 0 ? read : -EIO;
+			goto out;
+		}
+	}
+	err = ntfs_log_ordered_bdev_write(handle, ea_vi, start, buf, bytes);
+out:
+	kvfree(buf);
+	return err;
+}
+
 static int ntfs_write_ea(struct ntfs_log_handle *handle,
 		struct ntfs_inode *ni, __le32 type, char *value, s64 ea_off,
 		s64 ea_size, bool need_truncate)
@@ -35,6 +63,7 @@ static int ntfs_write_ea(struct ntfs_log_handle *handle,
 		return PTR_ERR(ea_vi);
 	if (handle) {
 		struct ntfs_inode *ea_ni = NTFS_I(ea_vi);
+		s64 old_alloc = 0;
 		u64 old_clusters;
 		u64 target_clusters;
 		u64 resize_clusters;
@@ -74,6 +103,7 @@ static int ntfs_write_ea(struct ntfs_log_handle *handle,
 				err = -EOPNOTSUPP;
 				goto out;
 			}
+			old_alloc = ea_ni->allocated_size;
 			old_clusters = ea_ni->allocated_size >>
 					ea_ni->vol->cluster_size_bits;
 			target_clusters = DIV_ROUND_UP_ULL(target_size,
@@ -112,8 +142,21 @@ static int ntfs_write_ea(struct ntfs_log_handle *handle,
 			err = 0;
 			goto out;
 		}
-		err = ntfs_attr_pwrite_transacted(handle, ea_ni, ea_off, value,
-				ea_size);
+		if (!NInoNonResident(ea_ni)) {
+			err = ntfs_attr_pwrite_transacted(handle, ea_ni, ea_off,
+					value, ea_size);
+			goto out;
+		}
+		/*
+		 * Like Windows, do not journal the EA list itself: rewriting it
+		 * in the log for every xattr change costs far more than the
+		 * metadata.  Only clusters allocated here need ordering, so the
+		 * committed size never exposes their stale contents.
+		 */
+		err = ntfs_attr_pwrite_unlogged_transacted(handle, ea_ni, ea_off,
+				value, ea_size);
+		if (!err && ea_ni->allocated_size > old_alloc)
+			err = ntfs_ea_write_new_clusters(handle, ea_vi, old_alloc);
 		goto out;
 	}
 
@@ -566,7 +609,7 @@ static int ntfs_ea_update_log_credits(struct ntfs_volume *vol)
 	if (extra < 0 || check_add_overflow(credits, extra, &credits))
 		return extra < 0 ? extra : -EOVERFLOW;
 	extra = ntfs_attr_pwrite_log_credits(vol,
-			NTFS_EA_JOURNAL_MAX_BYTES, true);
+			min_t(u32, vol->mft_record_size, U16_MAX), false);
 	if (extra < 0 || check_add_overflow(credits, extra, &credits))
 		return extra < 0 ? extra : -EOVERFLOW;
 	extra = ntfs_log_nonresident_value_update_credits(vol, PAGE_SIZE, true);

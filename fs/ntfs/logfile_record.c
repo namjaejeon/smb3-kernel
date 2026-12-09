@@ -7,6 +7,7 @@
  * lifecycle and the semantic record helpers used by metadata mutation paths.
  */
 
+#include <linux/bio.h>
 #include <linux/blkdev.h>
 #include <linux/delay.h>
 #include <linux/iomap.h>
@@ -1135,6 +1136,126 @@ int ntfs_log_ordered_io_submit(struct ntfs_log_handle *handle,
 		if (wait_err)
 			err = wait_err;
 	}
+	return err;
+}
+
+static void ntfs_ordered_bio_end_io(struct bio *bio)
+{
+	struct ntfs_ordered_io *ordered = bio->bi_private;
+	struct folio_iter fi;
+
+	if (bio->bi_status)
+		atomic_cmpxchg(&ordered->error, 0,
+				blk_status_to_errno(bio->bi_status));
+	bio_for_each_folio_all(fi, bio)
+		folio_put(fi.folio);
+	bio_put(bio);
+	ntfs_ordered_io_complete(ordered);
+}
+
+static void ntfs_ordered_bio_submit(struct ntfs_ordered_io *ordered,
+		struct bio *bio)
+{
+	if (!bio->bi_iter.bi_size) {
+		bio_put(bio);
+		return;
+	}
+	atomic_inc(&ordered->pending);
+	submit_bio(bio);
+}
+
+/*
+ * Write @bytes from @buf to the clusters backing @vi at @pos without waiting.
+ * The data is copied, so the caller may reuse @buf on return.  The next log
+ * flush waits for the writes and flushes the device cache before any log
+ * page, so later records of this transaction cannot become stable first.
+ * Aborted allocations stay reserved until their CLR is durable, which also
+ * happens only after these writes complete.
+ */
+int ntfs_log_ordered_bdev_write(struct ntfs_log_handle *handle,
+		struct inode *vi, s64 pos, const u8 *buf, u32 bytes)
+{
+	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_volume *vol = ni->vol;
+	struct block_device *bdev = vol->sb->s_bdev;
+	struct ntfs_ordered_io *ordered;
+	struct bio *bio = NULL;
+	unsigned int nr_vecs;
+	loff_t next_dev_off = -1;
+	u32 done = 0;
+	int err = 0;
+
+	if (!NInoNonResident(ni) || pos < 0 || !bytes ||
+	    (pos & vol->cluster_size_mask) || (bytes & vol->cluster_size_mask))
+		return -EINVAL;
+	ordered = ntfs_log_ordered_io_begin(handle, vi);
+	if (IS_ERR(ordered))
+		return PTR_ERR(ordered);
+	nr_vecs = bio_max_segs(DIV_ROUND_UP(bytes,
+			min_t(u32, PAGE_SIZE, vol->cluster_size)));
+
+	down_read(&ni->runlist.lock);
+	while (done < bytes) {
+		s64 lcn = ntfs_attr_vcn_to_lcn_nolock(ni,
+				(pos + done) >> vol->cluster_size_bits, false);
+		u32 left = vol->cluster_size;
+		loff_t dev_off;
+
+		if (lcn < 0) {
+			err = -EIO;
+			break;
+		}
+		dev_off = lcn << vol->cluster_size_bits;
+		while (left) {
+			u32 len = min_t(u32, left, PAGE_SIZE);
+			struct page *page;
+
+			if (bio && (dev_off != next_dev_off ||
+				    bio->bi_vcnt >= bio->bi_max_vecs)) {
+				ntfs_ordered_bio_submit(ordered, bio);
+				bio = NULL;
+			}
+			if (!bio) {
+				bio = bio_alloc(bdev, nr_vecs, REQ_OP_WRITE,
+						GFP_NOFS);
+				bio->bi_iter.bi_sector = dev_off >> SECTOR_SHIFT;
+				bio->bi_private = ordered;
+				bio->bi_end_io = ntfs_ordered_bio_end_io;
+			}
+			page = alloc_page(GFP_NOFS);
+			if (!page) {
+				err = -ENOMEM;
+				goto out_unlock;
+			}
+			memcpy(page_address(page), buf + done, len);
+			__bio_add_page(bio, page, len, 0);
+			done += len;
+			left -= len;
+			dev_off += len;
+			next_dev_off = dev_off;
+		}
+	}
+out_unlock:
+	up_read(&ni->runlist.lock);
+	if (bio)
+		ntfs_ordered_bio_submit(ordered, bio);
+	ntfs_ordered_io_complete(ordered);
+	if (!err) {
+		struct ntfs_log *log = handle->log;
+
+		mutex_lock(&log->append_lock);
+		if (!log->running || log->aborted) {
+			err = -EROFS;
+		} else {
+			list_add_tail(&ordered->list, &log->pending_ordered_io);
+			log->pending_ordered_data = true;
+		}
+		mutex_unlock(&log->append_lock);
+		if (!err)
+			return 0;
+	}
+	ntfs_ordered_io_wait(ordered);
+	kfree(ordered);
 	return err;
 }
 

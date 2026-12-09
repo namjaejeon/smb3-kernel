@@ -498,6 +498,8 @@ struct ntfs_ordered_io *ntfs_log_ordered_io_begin(
 int ntfs_log_ordered_io_submit(struct ntfs_log_handle *handle,
 		struct inode *inode, loff_t start, loff_t end,
 		struct ntfs_ordered_io *ordered);
+int ntfs_log_ordered_bdev_write(struct ntfs_log_handle *handle,
+		struct inode *vi, s64 pos, const u8 *buf, u32 bytes);
 int ntfs_log_ordered_io_cancel(struct ntfs_ordered_io *ordered,
 		struct inode *inode, loff_t start, loff_t end);
 int ntfs_log_ordered_writeback_submit(struct ntfs_ordered_io *ordered,

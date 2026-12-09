@@ -211,6 +211,8 @@ int ntfs_attr_pwrite_log_credits(struct ntfs_volume *vol, u32 bytes,
 		bool nonresident);
 int ntfs_attr_pwrite_transacted(struct ntfs_log_handle *handle,
 		struct ntfs_inode *ni, u64 pos, const u8 *value, u32 bytes);
+int ntfs_attr_pwrite_unlogged_transacted(struct ntfs_log_handle *handle,
+		struct ntfs_inode *ni, u64 pos, const u8 *value, u32 bytes);
 int ntfs_attr_value_snapshot_undo(struct ntfs_log_handle *handle,
 		struct ntfs_inode *ni, u64 pos, u32 bytes);
 /* Caller holds the base MFT-record mutex. */
