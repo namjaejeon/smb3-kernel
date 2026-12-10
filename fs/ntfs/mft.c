@@ -68,6 +68,8 @@ struct ntfs_mft_locked_record {
 
 static int ntfs_mft_record_format(const struct ntfs_volume *vol,
 		const s64 mft_no);
+static int ntfs_mft_record_layout(const struct ntfs_volume *vol,
+		const s64 mft_no, struct mft_record *m);
 static int ntfs_mft_record_format_transacted(struct ntfs_log_handle *handle,
 					     const struct ntfs_volume *vol,
 					     s64 mft_no);
@@ -296,8 +298,15 @@ static int ntfs_mft_alloc_home_restore(void *data)
 	if (IS_ERR(m)) {
 		err = PTR_ERR(m);
 	} else {
-		memcpy(m, undo->record, undo->vol->mft_record_size);
-		err = ntfs_prepare_mft_record_write(undo->ni);
+		/* A newly extended $MFT may have had a zeroed old record. */
+		if (memchr_inv(undo->record, 0, undo->vol->mft_record_size)) {
+			memcpy(m, undo->record, undo->vol->mft_record_size);
+		} else {
+			err = ntfs_mft_record_layout(undo->vol,
+						 undo->mft_no, m);
+		}
+		if (!err)
+			err = ntfs_prepare_mft_record_write(undo->ni);
 		if (!err) {
 			NInoSetDirty(undo->ni);
 			err = write_mft_record(undo->ni, m, 1);
