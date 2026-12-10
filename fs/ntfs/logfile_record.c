@@ -2750,8 +2750,9 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 	/*
 	 * Ordered data is already stable, and home writeback waits for
 	 * durable_lsn.  Write the log pages and tail copies through the page
-	 * cache; the restart page's PREFLUSH|FUA then makes the whole generation
-	 * durable with one device cache flush.  Replay validates each page, so
+	 * cache, then make the whole generation durable with one device cache
+	 * flush: either the restart page's PREFLUSH|FUA or, when no restart
+	 * state changes, a plain cache flush.  Replay validates each page, so
 	 * an unpublished tail that reaches the media early is either complete
 	 * or ignored.
 	 */
@@ -2771,9 +2772,28 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 			ktime_get_ns() - phase_started);
 	if (err)
 		goto out_io;
-	/* Native readers use current_lsn as the recovery bound. */
-	err = ntfs_log_publish_restart(log, pending_lsn, restart_lsn,
-			oldest_lsn, last_data_len, clean, false);
+	/*
+	 * Like Windows LFS, publish the restart area only when its checkpoint
+	 * state changes.  Recovery starts at the checkpoint and scans forward
+	 * through valid records (using the tail copies for the last pages) to
+	 * find the log end, so current_lsn in the restart area is only a lower
+	 * bound.  Rewriting it on every flush costs a second cache flush on
+	 * devices without FUA support.
+	 */
+	if (!checkpoint && log->restart_slot_valid &&
+	    oldest_lsn == log->oldest_lsn) {
+		phase_started = ktime_get_ns();
+		err = blkdev_issue_flush(log->vol->sb->s_bdev);
+		ntfs_log_recording_account(
+				NTFS_LOG_RECORDING_RECORD_CACHE_FLUSH_NS,
+				ktime_get_ns() - phase_started);
+		if (!err)
+			ntfs_log_recording_account(
+					NTFS_LOG_RECORDING_RESTART_SKIPPED, 1);
+	} else {
+		err = ntfs_log_publish_restart(log, pending_lsn, restart_lsn,
+				oldest_lsn, last_data_len, clean, false);
+	}
 	if (!err && checkpoint)
 		ntfs_log_recording_account(
 				NTFS_LOG_RECORDING_COMBINED_CHECKPOINT_FLUSH, 1);
@@ -2786,7 +2806,7 @@ static int ntfs_log_flush_group(struct ntfs_log *log, u64 required_lsn,
 		goto out_io;
 	if (ordered)
 		ntfs_log_recording_account(NTFS_LOG_RECORDING_ORDERED_FLUSH, 1);
-	/* The restart page made the generation durable. */
+	/* The restart page or cache flush made the generation durable. */
 	ntfs_log_recording_account(NTFS_LOG_RECORDING_RECORD_FLUSH, 1);
 	ntfs_log_recording_account(NTFS_LOG_RECORDING_FLUSHED_RECORD,
 			pending_records);
