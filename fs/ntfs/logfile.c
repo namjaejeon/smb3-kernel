@@ -2375,8 +2375,18 @@ static int ntfs_redo_get_root_index_entry(struct attr_record *attr,
 	return 0;
 }
 
-/* Commit one modified MFT record that contains an INDEX_ROOT update. */
-static int ntfs_redo_write_index_root(struct ntfs_inode *ni,
+/*
+ * Commit one MFT record modified by redo or undo.
+ *
+ * A replay can touch the same records thousands of times, so writing each
+ * update synchronously makes mount time proportional to the number of log
+ * records.  Records opened through a temporary extent inode are only staged
+ * in the $MFT page cache; ntfs_redo_flush_mft() writes them back once when
+ * the pass ends.  An inode pinned in icache during mount is written directly
+ * because $MFT folio writeback leaves dirty in-core inodes to inode
+ * writeback.
+ */
+static int ntfs_redo_commit_mft_record(struct ntfs_inode *ni,
 		struct mft_record *mrec)
 {
 	int err;
@@ -2386,7 +2396,35 @@ static int ntfs_redo_write_index_root(struct ntfs_inode *ni,
 		return err;
 
 	mark_mft_record_dirty(ni);
-	return write_mft_record(ni, mrec, 1);
+	if (ni->nr_extents >= 0)
+		return write_mft_record(ni, mrec, 1);
+
+	mutex_lock(&ni->mrec_lock);
+	err = ntfs_stage_mft_record(ni, mrec);
+	mutex_unlock(&ni->mrec_lock);
+	if (!err)
+		NInoClearDirty(ni);
+	return err;
+}
+
+/* Write back the MFT records staged by ntfs_redo_commit_mft_record(). */
+static int ntfs_redo_flush_mft(struct ntfs_volume *vol)
+{
+	int err;
+
+	err = filemap_write_and_wait(vol->mft_ino->i_mapping);
+	if (err)
+		ntfs_error(vol->sb,
+			"Failed to write MFT records after log replay (%d).",
+			-err);
+	return err;
+}
+
+/* Commit one modified MFT record that contains an INDEX_ROOT update. */
+static int ntfs_redo_write_index_root(struct ntfs_inode *ni,
+		struct mft_record *mrec)
+{
+	return ntfs_redo_commit_mft_record(ni, mrec);
 }
 
 /* Insert a resident index entry into INDEX_ROOT at the offset named by attr_off. */
@@ -3286,13 +3324,7 @@ static int ntfs_redo_apply_set_new_sizes(struct ntfs_volume *vol,
 	state.data_size = le64_to_cpu(attr->data.non_resident.data_size);
 	state.initialized_size = le64_to_cpu(attr->data.non_resident.initialized_size);
 
-	err = ntfs_prepare_mft_record_write(ni);
-	if (err) {
-		goto out_unmap;
-	}
-
-	mark_mft_record_dirty(ni);
-	err = write_mft_record(ni, mrec, 1);
+	err = ntfs_redo_commit_mft_record(ni, mrec);
 	if (!err)
 		err = ntfs_redo_refresh_stream(vol, mft_no, mrec, attr, &state);
 out_unmap:
@@ -3482,12 +3514,7 @@ static int ntfs_redo_apply_mapping_pairs(struct ntfs_volume *vol,
 	state.data_size = le64_to_cpu(attr->data.non_resident.data_size);
 	state.initialized_size = le64_to_cpu(attr->data.non_resident.initialized_size);
 
-	err = ntfs_prepare_mft_record_write(ni);
-	if (err)
-		goto out_unmap;
-
-	mark_mft_record_dirty(ni);
-	err = write_mft_record(ni, mrec, 1);
+	err = ntfs_redo_commit_mft_record(ni, mrec);
 	if (!err && mft_no == FILE_MFT && attr->type == AT_DATA &&
 	    !attr->name_length)
 		err = ntfs_redo_refresh_mft_runlist(ni, attr);
@@ -4225,12 +4252,7 @@ static int ntfs_redo_apply_zero_end_of_file_record(struct ntfs_volume *vol,
 		mrec->lsn = cpu_to_le64(replay_lsn);
 
 	memset((u8 *)mrec + zero_off, 0, data_len);
-	err = ntfs_prepare_mft_record_write(ni);
-	if (err)
-		goto out_unmap;
-
-	mark_mft_record_dirty(ni);
-	err = write_mft_record(ni, mrec, 1);
+	err = ntfs_redo_commit_mft_record(ni, mrec);
 out_unmap:
 	unmap_mft_record(ni);
 out_put:
@@ -4503,13 +4525,7 @@ static int ntfs_redo_apply_mft_record(struct ntfs_volume *vol,
 	if (replay_lsn)
 		mrec->lsn = cpu_to_le64(replay_lsn);
 
-	err = ntfs_prepare_mft_record_write(ni);
-	if (err) {
-		goto out_unmap;
-	}
-
-	mark_mft_record_dirty(ni);
-	err = write_mft_record(ni, mrec, 1);
+	err = ntfs_redo_commit_mft_record(ni, mrec);
 out_unmap:
 	unmap_mft_record(ni);
 out_iput:
@@ -5306,7 +5322,7 @@ static int ntfs_log_replay_run_redo(struct ntfs_volume *vol,
 {
 	struct ntfs_redo_env env;
 	u64 redo_start_lsn = 0;
-	int err;
+	int err, ferr;
 
 	if (!vol || !rp || !ctx || !ctx->analysis_ready)
 		return -EINVAL;
@@ -5383,6 +5399,9 @@ static int ntfs_log_replay_run_redo(struct ntfs_volume *vol,
 	err = ntfs_redo_walk_log(vol, &env, redo_start_lsn,
 			ntfs_redo_apply_record);
 	NVolClearReplaying(vol);
+	ferr = ntfs_redo_flush_mft(vol);
+	if (!err)
+		err = ferr;
 
 	/*
 	 * Redo applied its writes through the block-device page cache
@@ -5423,7 +5442,7 @@ static int ntfs_log_replay_run_undo(struct ntfs_volume *vol,
 		struct rb_root *fn_sync)
 {
 	struct ntfs_redo_env env;
-	int err;
+	int err, ferr;
 
 	if (!vol || !rp || !ctx || !ctx->analysis_ready)
 		return -EINVAL;
@@ -5481,6 +5500,9 @@ static int ntfs_log_replay_run_undo(struct ntfs_volume *vol,
 	NVolSetReplaying(vol);
 	err = ntfs_redo_walk_undo_chains(vol, &env);
 	NVolClearReplaying(vol);
+	ferr = ntfs_redo_flush_mft(vol);
+	if (!err)
+		err = ferr;
 	/*
 	 * Undo also writes index blocks through the block-device cache.  Flush
 	 * those writes before filename recovery reads and updates the same
