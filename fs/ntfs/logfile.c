@@ -1940,199 +1940,6 @@ static int ntfs_redo_refresh_stream(struct ntfs_volume *vol,
 	return 0;
 }
 
-/* Open the base inode and the exact named stream referenced by an OPEN_ATTR entry. */
-static int ntfs_redo_seed_stream_runlist(
-		const struct ntfs_redo_open_attr *open_attr,
-		struct inode *stream_vi)
-{
-	struct ntfs_redo_dirty_page *dirty_page;
-	struct ntfs_inode *ni = NTFS_I(stream_vi);
-	struct runlist_element *rl = NULL;
-	struct xarray map;
-	unsigned long vcn, nr = 0;
-	void *val;
-	s64 next_vcn = 0;
-	u64 max_size = 0;
-	unsigned long flags;
-	int count = 0;
-	int err = 0;
-
-	if (!open_attr->env || !NInoNonResident(ni))
-		return 0;
-
-	/*
-	 * $MFT's data runlist is mapped in full at mount and is required to
-	 * locate every MFT record for the entire replay.  Never replace it
-	 * with the partial dirty-page seed (which also carries LCN_ENOENT
-	 * sentinels): a later map_mft_record() would try to extend the partial
-	 * runlist from the on-disk mapping pairs and trip "Run lists overlap.
-	 * Cannot merge!", and the sentinel would be used as a bogus LCN.
-	 */
-	if (ni->mft_no == FILE_MFT)
-		return 0;
-
-	/*
-	 * Dirty-page ranges are tracked per log record, so entries can overlap
-	 * and, after clusters were reallocated, map one VCN to different LCNs.
-	 * Feeding them one by one to ntfs_runlists_merge() then fails with
-	 * "Run lists overlap" and aborts the whole replay.  Collect a single
-	 * VCN -> LCN map instead, letting the later (newer) entry win.
-	 */
-	xa_init(&map);
-	list_for_each_entry(dirty_page, &open_attr->env->dirty_pages, list) {
-		u32 i;
-
-		if (dirty_page->target_attr != open_attr->offset)
-			continue;
-
-		for (i = 0; i < dirty_page->lcns_follow; i++) {
-			u64 page_vcn = dirty_page->vcn + i;
-			u64 lcn = dirty_page->page_lcns[i];
-
-			if (!lcn)
-				continue;
-			if (page_vcn > ULONG_MAX || lcn > LONG_MAX ||
-			    page_vcn >= (u64)S64_MAX >> ni->vol->cluster_size_bits) {
-				err = -EINVAL;
-				goto out_map;
-			}
-			if (!xa_load(&map, page_vcn))
-				nr++;
-			err = xa_err(xa_store(&map, page_vcn, xa_mk_value(lcn),
-					GFP_NOFS));
-			if (err)
-				goto out_map;
-		}
-	}
-
-	if (nr) {
-		/* One run per VCN at worst, plus gaps and the terminator. */
-		rl = kvcalloc(2 * nr + 1, sizeof(*rl), GFP_NOFS);
-		if (!rl) {
-			err = -ENOMEM;
-			goto out_map;
-		}
-		xa_for_each(&map, vcn, val) {
-			s64 lcn = xa_to_value(val);
-
-			if (count && rl[count - 1].lcn >= 0 &&
-			    rl[count - 1].vcn + rl[count - 1].length == vcn &&
-			    rl[count - 1].lcn + rl[count - 1].length == lcn) {
-				rl[count - 1].length++;
-				next_vcn++;
-				continue;
-			}
-			if (next_vcn < vcn) {
-				rl[count].vcn = next_vcn;
-				rl[count].lcn = LCN_RL_NOT_MAPPED;
-				rl[count].length = vcn - next_vcn;
-				count++;
-			}
-			rl[count].vcn = vcn;
-			rl[count].lcn = lcn;
-			rl[count].length = 1;
-			count++;
-			next_vcn = vcn + 1;
-		}
-		rl[count].vcn = next_vcn;
-		rl[count].lcn = LCN_ENOENT;
-		rl[count].length = 0;
-		count++;
-		max_size = (u64)next_vcn << ni->vol->cluster_size_bits;
-	}
-
-	down_write(&ni->runlist.lock);
-	kvfree(ni->runlist.rl);
-	ni->runlist.rl = rl;
-	ni->runlist.count = count;
-	ni->runlist.rl_hint = -1;
-	up_write(&ni->runlist.lock);
-	NInoClearFullyMapped(ni);
-
-	if (max_size) {
-		write_lock_irqsave(&ni->size_lock, flags);
-		if (ni->allocated_size < max_size)
-			ni->allocated_size = max_size;
-		if (ni->data_size < max_size)
-			ni->data_size = max_size;
-		if (ni->initialized_size < max_size)
-			ni->initialized_size = max_size;
-		write_unlock_irqrestore(&ni->size_lock, flags);
-		if (i_size_read(stream_vi) < max_size)
-			i_size_write(stream_vi, max_size);
-	}
-
-out_map:
-	xa_destroy(&map);
-	return err;
-}
-
-static int ntfs_redo_open_stream(struct ntfs_volume *vol,
-		const struct ntfs_redo_open_attr *entry,
-		struct inode **base_vi, struct inode **stream_vi)
-{
-	struct inode *base;
-	struct inode *stream;
-
-	if (!entry || !base_vi || !stream_vi) {
-		return -EINVAL;
-	}
-
-	base = ntfs_iget(vol->sb, MREF_LE(entry->mref));
-	if (IS_ERR(base)) {
-		return PTR_ERR(base);
-	}
-
-	if (entry->type == AT_INDEX_ALLOCATION)
-		stream = ntfs_index_iget(base, entry->name, entry->name_len);
-	else
-		stream = ntfs_attr_iget(base, entry->type,
-				entry->name, entry->name_len);
-
-	if (IS_ERR(stream)) {
-		int err = PTR_ERR(stream);
-
-		iput(base);
-		return err;
-	}
-
-	if (entry->env->dirty_pages_loaded) {
-		int err = ntfs_redo_seed_stream_runlist(entry, stream);
-
-		if (err) {
-			iput(stream);
-			iput(base);
-			return err;
-		}
-	}
-
-	*base_vi = base;
-	*stream_vi = stream;
-	return 0;
-}
-
-/*
- * Open the stream for a redo that reads and writes only through the log
- * record's LCN array.  The stream may legitimately be gone: a directory's
- * $INDEX_ALLOCATION can be removed (or be mid-rebuild) later in the log,
- * and the base inode can have been deleted.  The clusters named by the
- * record are still the ones to update, so continue without inodes instead
- * of aborting the whole replay.
- */
-static int ntfs_redo_open_lcn_stream(struct ntfs_volume *vol,
-				     const struct ntfs_redo_open_attr *entry,
-				     struct inode **base_vi,
-				     struct inode **stream_vi)
-{
-	int err = ntfs_redo_open_stream(vol, entry, base_vi, stream_vi);
-
-	if (err != -ENOENT)
-		return err;
-	*base_vi = NULL;
-	*stream_vi = NULL;
-	return 0;
-}
-
 /* Translate the log record's VCN + cluster offset pair into a byte address. */
 static inline u64 ntfs_redo_stream_base_pos(const struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh)
@@ -2221,7 +2028,6 @@ static inline u32 ntfs_redo_index_io_bytes(const struct ntfs_redo_open_attr *ent
 static int ntfs_redo_load_index_block(struct ntfs_volume *vol,
 		const struct ntfs_redo_open_attr *entry,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn,
-		struct inode **base_vi, struct inode **stream_vi,
 		u8 **buffer, u32 *bytes)
 {
 	u64 covered_bytes;
@@ -2230,7 +2036,7 @@ static int ntfs_redo_load_index_block(struct ntfs_volume *vol,
 	int err;
 
 	if (!entry || entry->type != AT_INDEX_ALLOCATION || !entry->bytes_per_index ||
-	    !base_vi || !stream_vi || !buffer || !bytes)
+	    !buffer || !bytes)
 		return -EINVAL;
 
 	record_off = le16_to_cpu(lrh->record_off);
@@ -2239,15 +2045,9 @@ static int ntfs_redo_load_index_block(struct ntfs_volume *vol,
 	if (!covered_bytes || io_bytes > covered_bytes)
 		return -EINVAL;
 
-	err = ntfs_redo_open_lcn_stream(vol, entry, base_vi, stream_vi);
-	if (err)
-		return err;
-
 	*buffer = kmalloc(io_bytes, GFP_NOFS);
-	if (!*buffer) {
-		err = -ENOMEM;
-		goto out_close;
-	}
+	if (!*buffer)
+		return -ENOMEM;
 
 	err = ntfs_redo_rw_lcns(vol, lrh, 0, *buffer, io_bytes, false);
 	if (err)
@@ -2279,11 +2079,6 @@ static int ntfs_redo_load_index_block(struct ntfs_volume *vol,
 out_free:
 	kfree(*buffer);
 	*buffer = NULL;
-out_close:
-	iput(*stream_vi);
-	iput(*base_vi);
-	*stream_vi = NULL;
-	*base_vi = NULL;
 	return err;
 }
 
@@ -2897,8 +2692,6 @@ static int ntfs_redo_apply_add_index_entry_allocation(struct ntfs_volume *vol,
 		u16 data_off, u16 data_len)
 {
 	const struct index_entry *new_ie;
-	struct inode *base_vi;
-	struct inode *stream_vi;
 	struct index_block *ib;
 	struct index_header *hdr;
 	u8 *buffer = NULL;
@@ -2923,7 +2716,6 @@ static int ntfs_redo_apply_add_index_entry_allocation(struct ntfs_volume *vol,
 	}
 
 	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
-			&base_vi, &stream_vi,
 			&buffer, &bytes);
 	if (err == -EALREADY)
 		return 0;
@@ -2950,8 +2742,6 @@ static int ntfs_redo_apply_add_index_entry_allocation(struct ntfs_volume *vol,
 	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
-	iput(stream_vi);
-	iput(base_vi);
 	return err;
 }
 
@@ -2961,8 +2751,6 @@ static int ntfs_redo_apply_delete_index_entry_allocation(struct ntfs_volume *vol
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
 {
-	struct inode *base_vi;
-	struct inode *stream_vi;
 	struct index_block *ib;
 	struct index_header *hdr;
 	struct index_entry *ie;
@@ -2980,7 +2768,6 @@ static int ntfs_redo_apply_delete_index_entry_allocation(struct ntfs_volume *vol
 		return -EINVAL;
 
 	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
-			&base_vi, &stream_vi,
 			&buffer, &bytes);
 	if (err == -EALREADY)
 		return 0;
@@ -3009,8 +2796,6 @@ static int ntfs_redo_apply_delete_index_entry_allocation(struct ntfs_volume *vol
 	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
-	iput(stream_vi);
-	iput(base_vi);
 	return err;
 }
 
@@ -3020,8 +2805,6 @@ static int ntfs_redo_apply_write_end_of_index_buffer(struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
 {
-	struct inode *base_vi;
-	struct inode *stream_vi;
 	struct index_block *ib;
 	struct index_header *hdr;
 	u8 *buffer = NULL;
@@ -3037,7 +2820,6 @@ static int ntfs_redo_apply_write_end_of_index_buffer(struct ntfs_volume *vol,
 		return -EINVAL;
 
 	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
-			&base_vi, &stream_vi,
 			&buffer, &bytes);
 	if (err == -EALREADY)
 		return 0;
@@ -3061,8 +2843,6 @@ static int ntfs_redo_apply_write_end_of_index_buffer(struct ntfs_volume *vol,
 	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
-	iput(stream_vi);
-	iput(base_vi);
 	return err;
 }
 
@@ -3073,8 +2853,6 @@ static int ntfs_redo_apply_bitmap_range(struct ntfs_volume *vol,
 		u16 data_off, u16 data_len, bool set_bits)
 {
 	const struct ntfs_bitmap_range *range;
-	struct inode *base_vi;
-	struct inode *stream_vi;
 	u8 *buffer;
 	u64 covered_bytes;
 	u32 bit_off;
@@ -3103,16 +2881,9 @@ static int ntfs_redo_apply_bitmap_range(struct ntfs_volume *vol,
 		return -EINVAL;
 	}
 
-	err = ntfs_redo_open_lcn_stream(vol, entry, &base_vi, &stream_vi);
-	if (err) {
-		return err;
-	}
-
 	buffer = kmalloc(byte_count, GFP_NOFS);
-	if (!buffer) {
-		err = -ENOMEM;
-		goto out_close;
-	}
+	if (!buffer)
+		return -ENOMEM;
 
 	/*
 	 * Read and write the bitmap bytes through the log record's LCN array
@@ -3137,9 +2908,6 @@ static int ntfs_redo_apply_bitmap_range(struct ntfs_volume *vol,
 	err = 0;
 out_free:
 	kfree(buffer);
-out_close:
-	iput(stream_vi);
-	iput(base_vi);
 	return err;
 }
 
@@ -3149,8 +2917,6 @@ static int ntfs_redo_apply_update_file_name_allocation(struct ntfs_volume *vol,
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
 {
-	struct inode *base_vi;
-	struct inode *stream_vi;
 	struct index_block *ib;
 	struct index_header *hdr;
 	struct index_entry *ie;
@@ -3165,7 +2931,6 @@ static int ntfs_redo_apply_update_file_name_allocation(struct ntfs_volume *vol,
 	}
 
 	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
-			&base_vi, &stream_vi,
 			&buffer, &bytes);
 	if (err == -EALREADY)
 		return 0;
@@ -3190,8 +2955,6 @@ static int ntfs_redo_apply_update_file_name_allocation(struct ntfs_volume *vol,
 	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
-	iput(stream_vi);
-	iput(base_vi);
 	return err;
 }
 
@@ -3201,8 +2964,6 @@ static int ntfs_redo_apply_set_index_entry_vcn_allocation(struct ntfs_volume *vo
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
 {
-	struct inode *base_vi;
-	struct inode *stream_vi;
 	struct index_block *ib;
 	struct index_header *hdr;
 	struct index_entry *ie;
@@ -3215,7 +2976,6 @@ static int ntfs_redo_apply_set_index_entry_vcn_allocation(struct ntfs_volume *vo
 		return -EINVAL;
 
 	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
-			&base_vi, &stream_vi,
 			&buffer, &bytes);
 	if (err == -EALREADY)
 		return 0;
@@ -3237,8 +2997,6 @@ static int ntfs_redo_apply_set_index_entry_vcn_allocation(struct ntfs_volume *vo
 	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
-	iput(stream_vi);
-	iput(base_vi);
 	return err;
 }
 
@@ -3248,8 +3006,6 @@ static int ntfs_redo_apply_update_record_data_allocation(struct ntfs_volume *vol
 		const struct ntfs_log_rec_hdr *lrh, u64 replay_lsn, u32 rec_len,
 		u16 data_off, u16 data_len)
 {
-	struct inode *base_vi;
-	struct inode *stream_vi;
 	struct index_block *ib;
 	struct index_header *hdr;
 	struct index_entry *ie;
@@ -3263,7 +3019,6 @@ static int ntfs_redo_apply_update_record_data_allocation(struct ntfs_volume *vol
 		return -EINVAL;
 
 	err = ntfs_redo_load_index_block(vol, entry, lrh, replay_lsn,
-			&base_vi, &stream_vi,
 			&buffer, &bytes);
 	if (err == -EALREADY)
 		return 0;
@@ -3285,8 +3040,6 @@ static int ntfs_redo_apply_update_record_data_allocation(struct ntfs_volume *vol
 	err = ntfs_redo_store_index_block(vol, entry, lrh, buffer, bytes);
 out:
 	kfree(buffer);
-	iput(stream_vi);
-	iput(base_vi);
 	return err;
 }
 
