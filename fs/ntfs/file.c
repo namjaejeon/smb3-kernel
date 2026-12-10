@@ -759,6 +759,8 @@ int ntfs_setattr(const struct mnt_idmap *idmap, struct dentry *dentry,
 
 	if (NVolShutdown(vol))
 		return -EIO;
+	if (NInoRetired(ni))
+		return -ESTALE;
 
 	err = setattr_prepare(idmap, dentry, attr);
 	if (err)

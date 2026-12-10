@@ -3787,7 +3787,9 @@ void ntfs_evict_big_inode(struct inode *vi)
 	truncate_inode_pages_final(&vi->i_data);
 
 	if (!vi->i_nlink) {
-		if (!NInoAttr(ni)) {
+		if (NInoRetired(ni)) {
+			xa_erase(&ni->vol->retired_mft_records, ni->mft_no);
+		} else if (!NInoAttr(ni)) {
 			/* Never called with extent inodes */
 			WARN_ON(ni->nr_extents == -1);
 			ntfs_delete_base_inode(ni);
@@ -5144,6 +5146,10 @@ static int ntfs_inode_journal_metadata(struct inode *vi,
 	 * Writeback transactions defer reclamation while this lock is held.
 	 */
 	mutex_lock(&ni->mrec_writeback_lock);
+	if (NInoRetired(ni)) {
+		err = 0;
+		goto out;
+	}
 	filename_dirty = (vi->i_sb->s_flags & SB_ACTIVE) &&
 			 NInoTestClearFileNameDirty(ni);
 	if (!filename_dirty) {
@@ -5361,6 +5367,10 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 		ntfs_debug("Done.");
 		return 0;
 	}
+	if (NInoRetired(ni)) {
+		NInoClearDirty(ni);
+		return 0;
+	}
 	err = ntfs_inode_journal_metadata(vi, &deferred_log);
 	if (err) {
 		if (!deferred_log)
@@ -5377,6 +5387,15 @@ int __ntfs_write_inode(struct inode *vi, int sync)
 		need_iput = true;
 
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
+	if (NInoRetired(ni)) {
+		NInoClearDirty(ni);
+		mutex_unlock(&ni->mrec_lock);
+		if (deferred_log)
+			ntfs_log_end_inode_writeback(deferred_log, false);
+		if (need_iput)
+			iput(vi);
+		return 0;
+	}
 	/* Map, pin, and lock the mft record belonging to the inode. */
 	m = map_mft_record(ni);
 	if (IS_ERR(m)) {

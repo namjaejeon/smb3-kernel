@@ -1763,6 +1763,41 @@ static int ntfs_delete_transaction_credits(struct ntfs_inode *ni,
 	return credits;
 }
 
+/* A resident, single-record directory has no clusters to retire later. */
+static int ntfs_dir_can_retire_with_unlink(struct ntfs_inode *ni)
+{
+	struct ntfs_attr_search_ctx *ctx;
+	int err;
+
+	if (!S_ISDIR(VFS_I(ni)->i_mode) || ni->nr_extents ||
+	    NInoAttrList(ni) || NInoIndexAllocPresent(ni) ||
+	    NInoRunlistDirty(ni) || ni->i_dealloc_clusters)
+		return 0;
+	ctx = ntfs_attr_get_search_ctx(ni, NULL);
+	if (!ctx)
+		return -ENOMEM;
+	while (!(err = ntfs_attrs_walk(ctx))) {
+		if (ctx->attr->non_resident)
+			break;
+		switch (ctx->attr->type) {
+		case AT_STANDARD_INFORMATION:
+		case AT_FILE_NAME:
+		case AT_SECURITY_DESCRIPTOR:
+		case AT_INDEX_ROOT:
+		case AT_EA_INFORMATION:
+		case AT_EA:
+			continue;
+		default:
+			break;
+		}
+		break;
+	}
+	ntfs_attr_put_search_ctx(ctx);
+	if (err == -ENOENT)
+		return 1;
+	return err < 0 ? err : 0;
+}
+
 /*
  * ntfs_delete - delete file or directory from ntfs volume
  * @log_handle: caller-owned transaction handle, or NULL
@@ -2053,6 +2088,10 @@ static int ntfs_delete_vfs(struct ntfs_inode *ni,
 	unsigned int snapshot_count = 0;
 	bool link_count_zero = false;
 	bool system_index_locked = false;
+	bool retire_now = false;
+	bool quarantined = false;
+	bool deletion_started = false;
+	bool writeback_locked = false;
 	bool retry = false;
 	bool had_reparse;
 	int abort_err;
@@ -2062,15 +2101,30 @@ static int ntfs_delete_vfs(struct ntfs_inode *ni,
 	if (!ni->vol->journal)
 		return ntfs_delete(NULL, ni, dir_ni, name, name_len, true, NULL);
 retry:
+	retire_now = false;
 	mutex_lock(&ni->mrec_lock);
 	err = ntfs_has_system_index_entry(ni);
+	system_index_locked = err > 0;
+	if (!err) {
+		err = ntfs_dir_can_retire_with_unlink(ni);
+		if (err > 0) {
+			retire_now = true;
+			err = 0;
+		}
+	}
 	mutex_unlock(&ni->mrec_lock);
 	if (err < 0)
 		return err;
-	system_index_locked = err > 0;
 	credits = ntfs_delete_transaction_credits(ni, dir_ni);
 	if (credits < 0)
 		return credits;
+	if (retire_now) {
+		int retire_credits = ntfs_mft_record_free_credits(ni->vol);
+
+		if (retire_credits < 0 ||
+		    check_add_overflow(credits, retire_credits, &credits))
+			return retire_credits < 0 ? retire_credits : -EOVERFLOW;
+	}
 	handle = ntfs_log_begin(ni->vol, credits);
 	if (IS_ERR(handle))
 		return PTR_ERR(handle);
@@ -2080,6 +2134,10 @@ retry:
 				&object_id);
 		if (err)
 			goto abort_unlocked;
+	}
+	if (retire_now) {
+		mutex_lock(&ni->mrec_writeback_lock);
+		writeback_locked = true;
 	}
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL);
 	mutex_lock_nested(&dir_ni->mrec_lock, NTFS_INODE_MUTEX_PARENT);
@@ -2092,15 +2150,41 @@ retry:
 		if (err)
 			goto rollback;
 	}
+	if (retire_now) {
+		err = ntfs_dir_can_retire_with_unlink(ni);
+		if (!err) {
+			retry = true;
+			err = -EAGAIN;
+		}
+		if (err < 0)
+			goto rollback;
+		err = 0;
+	}
 	had_reparse = ni->flags & FILE_ATTR_REPARSE_POINT;
 	err = ntfs_mft_snapshot_take(snapshots, &snapshot_count,
 			ARRAY_SIZE(snapshots), ni, false);
 	if (!err)
 		err = ntfs_mft_snapshot_take(snapshots, &snapshot_count,
 				ARRAY_SIZE(snapshots), dir_ni, true);
+	if (!err && retire_now) {
+		err = xa_insert(&ni->vol->retired_mft_records, ni->mft_no,
+				xa_mk_value(1), GFP_NOFS);
+		if (!err)
+			quarantined = true;
+	}
 	if (!err)
 		err = ntfs_delete(handle, ni, dir_ni, name, name_len, false,
 				&link_count_zero);
+	if (!err && retire_now && !link_count_zero) {
+		xa_erase(&ni->vol->retired_mft_records, ni->mft_no);
+		quarantined = false;
+		retire_now = false;
+	}
+	if (!err && retire_now) {
+		NInoSetBeingDeleted(ni);
+		deletion_started = true;
+		err = ntfs_mft_record_retire_transacted(handle, ni);
+	}
 	if (!err && link_count_zero && system_index_locked) {
 		err = ntfs_delete_reparse_index_transacted(handle, ni, &reparse);
 		if (!err)
@@ -2113,6 +2197,8 @@ retry:
 	handle = NULL;
 	if (err)
 		goto rollback;
+	if (retire_now)
+		NInoSetRetired(ni);
 	ntfs_mft_snapshots_release(snapshots, snapshot_count);
 	snapshot_count = 0;
 	if (link_count_zero) {
@@ -2125,16 +2211,24 @@ retry:
 	}
 	mutex_unlock(&dir_ni->mrec_lock);
 	mutex_unlock(&ni->mrec_lock);
+	if (writeback_locked)
+		mutex_unlock(&ni->mrec_writeback_lock);
 	if (system_index_locked)
 		mutex_unlock(&ni->vol->system_index_lock);
 	ntfs_system_index_ctx_put(&object_id);
 	ntfs_system_index_ctx_put(&reparse);
-	if (link_count_zero)
-		ntfs_delete_attr_inodes_post_commit(ni);
+	if (link_count_zero) {
+		if (retire_now)
+			ntfs_cleanup_deleted_inode(ni);
+		else
+			ntfs_delete_attr_inodes_post_commit(ni);
+	}
 	return 0;
 
 rollback:
-	if (snapshot_count)
+	if (deletion_started)
+		NInoClearBeingDeleted(ni);
+	if (snapshot_count && !deletion_started)
 		ntfs_mft_snapshots_restore(snapshots, snapshot_count);
 	if (handle) {
 		abort_err = ntfs_log_abort(handle);
@@ -2143,9 +2237,18 @@ rollback:
 			retry = false;
 		}
 	}
+	/* Retirement's home undo contains the already unlinked MFT image. */
+	if (snapshot_count && deletion_started)
+		ntfs_mft_snapshots_restore(snapshots, snapshot_count);
+	if (quarantined)
+		xa_erase(&ni->vol->retired_mft_records, ni->mft_no);
 	ntfs_mft_snapshots_release(snapshots, snapshot_count);
 	mutex_unlock(&dir_ni->mrec_lock);
 	mutex_unlock(&ni->mrec_lock);
+	if (writeback_locked) {
+		mutex_unlock(&ni->mrec_writeback_lock);
+		writeback_locked = false;
+	}
 	if (system_index_locked)
 		mutex_unlock(&ni->vol->system_index_lock);
 	ntfs_system_index_ctx_put(&object_id);

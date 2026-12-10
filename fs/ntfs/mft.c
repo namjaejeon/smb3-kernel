@@ -646,6 +646,8 @@ struct mft_record *map_mft_record(struct ntfs_inode *ni)
 
 	if (!ni)
 		return ERR_PTR(-EINVAL);
+	if (NInoRetired(ni))
+		return ERR_PTR(-ESTALE);
 
 	ntfs_debug("Entering for mft_no 0x%llx.", ni->mft_no);
 
@@ -1769,7 +1771,8 @@ free_m:
 	return false;
 }
 
-static s64 mft_reserve_end(const u8 *buf, s64 buf_start, s64 buf_end,
+static s64 mft_reserve_end(struct ntfs_volume *vol, const u8 *buf,
+			   s64 buf_start, s64 buf_end,
 			   s64 start, s64 pass_end, s64 initialized_mft_records)
 {
 	s64 end = start + 1;
@@ -1780,6 +1783,7 @@ static s64 mft_reserve_end(const u8 *buf, s64 buf_start, s64 buf_end,
 	if (limit > buf_end)
 		limit = buf_end;
 	while (end < limit &&
+	       !xa_load(&vol->retired_mft_records, end) &&
 	       !(buf[(end - buf_start) >> 3] &
 		 (1 << ((end - buf_start) & 7))))
 		end++;
@@ -1903,6 +1907,9 @@ static s64 mft_bitmap_alloc_free_rec(struct ntfs_volume *vol,
 					ll = data_pos + (bit & ~7ull) + b;
 					if (ll >= pass_end)
 						break;
+					if (xa_load(&vol->retired_mft_records,
+						    ll))
+						continue;
 					/* Keep the dynamic tail reserve for $MFT metadata. */
 					if ((!base_ni || base_ni->mft_no != FILE_MFT) &&
 					    ll >= vol->mft_record_reserve_pos &&
@@ -1950,7 +1957,7 @@ static s64 mft_bitmap_alloc_free_rec(struct ntfs_volume *vol,
 	return -ENOSPC;
 found:
 	if (new_reserve_end)
-		*new_reserve_end = mft_reserve_end(buf, data_pos,
+		*new_reserve_end = mft_reserve_end(vol, buf, data_pos,
 						   data_pos + size, ll, pass_end,
 						   initialized_mft_records);
 	folio_unlock(folio);

@@ -195,6 +195,7 @@ struct ntfs_inode {
  * NI_FullyMapped		Runlist is fully mapped.
  * NI_FileNameDirty		FILE_NAME attributes need to be updated.
  * NI_BeingDeleted		ntfs inode is being delated.
+ * NI_Retired			MFT record is free but this inode is still held.
  * NI_BeingCreated		ntfs inode is being created.
  * NI_HasEA			ntfs inode has EA attribute.
  * NI_RunlistDirty		runlist need to be updated.
@@ -221,6 +222,7 @@ enum {
 	NI_FullyMapped,
 	NI_FileNameDirty,
 	NI_BeingDeleted,
+	NI_Retired,
 	NI_BeingCreated,
 	NI_HasEA,
 	NI_RunlistDirty,
@@ -287,6 +289,7 @@ NINO_FNS(FullyMapped)
 NINO_FNS(FileNameDirty)
 TAS_NINO_FNS(FileNameDirty)
 NINO_FNS(BeingDeleted)
+NINO_FNS(Retired)
 NINO_FNS(HasEA)
 NINO_FNS(RunlistDirty)
 NINO_FNS(StreamUnlinked)

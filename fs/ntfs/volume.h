@@ -17,6 +17,7 @@
 #include <linux/workqueue.h>
 #include <linux/errseq.h>
 #include <linux/math64.h>
+#include <linux/xarray.h>
 
 #include "layout.h"
 
@@ -166,6 +167,8 @@ struct ntfs_volume {
 	struct inode *mft_ino;
 	struct inode *mftbmp_ino;
 	struct rw_semaphore mftbmp_lock;
+	/* Freed directory records still held by a VFS inode. */
+	struct xarray retired_mft_records;
 	struct inode *mftmirr_ino;
 	int mftmirr_size;
 	struct inode *logfile_ino;

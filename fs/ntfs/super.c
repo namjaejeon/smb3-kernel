@@ -2453,6 +2453,7 @@ static void ntfs_volume_free(struct ntfs_volume *vol)
 	}
 
 	unload_nls(vol->nls_map);
+	xa_destroy(&vol->retired_mft_records);
 
 	kvfree(vol->lcn_empty_bits_per_page);
 	kfree(vol->volume_label);
@@ -3491,6 +3492,7 @@ static int ntfs_init_fs_context(struct fs_context *fc)
 	NVolSetShowHiddenFiles(vol);
 	NVolSetCaseSensitive(vol);
 	init_rwsem(&vol->mftbmp_lock);
+	xa_init(&vol->retired_mft_records);
 	init_rwsem(&vol->lcnbmp_lock);
 	mutex_init(&vol->volume_label_lock);
 	init_rwsem(&vol->journal_lock);

@@ -761,6 +761,8 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 
 	ntfs_debug("Entering for inode 0x%llx, fpos 0x%llx.",
 			ndir->mft_no, actor->pos);
+	if (NInoRetired(ndir))
+		return -ESTALE;
 
 	if (file->private_data) {
 		private = file->private_data;
@@ -795,6 +797,11 @@ static int ntfs_readdir(struct file *file, struct dir_context *actor)
 		return -ENOMEM;
 
 	mutex_lock_nested(&ndir->mrec_lock, NTFS_INODE_MUTEX_PARENT);
+	if (NInoRetired(ndir)) {
+		mutex_unlock(&ndir->mrec_lock);
+		kfree(name);
+		return -ESTALE;
+	}
 	ictx = ntfs_index_ctx_get(ndir, I30, 4);
 	if (!ictx) {
 		kfree(name);
@@ -1095,6 +1102,8 @@ int ntfs_check_empty_dir(struct ntfs_inode *ni, struct mft_record *ni_mrec)
  */
 static int ntfs_dir_open(struct inode *vi, struct file *filp)
 {
+	if (NInoRetired(NTFS_I(vi)))
+		return -ESTALE;
 	if (sizeof(unsigned long) < 8) {
 		if (i_size_read(vi) > MAX_LFS_FILESIZE)
 			return -EFBIG;
@@ -1148,12 +1157,19 @@ static int ntfs_dir_fsync(struct file *filp, loff_t start, loff_t end,
 
 	if (NVolShutdown(vol))
 		return -EIO;
+	if (NInoRetired(ni))
+		return ntfs_log_fsync(vol);
 
 	ctx = ntfs_attr_get_search_ctx(ni, NULL);
 	if (!ctx)
 		return -ENOMEM;
 
 	mutex_lock_nested(&ni->mrec_lock, NTFS_INODE_MUTEX_NORMAL_CHILD);
+	if (NInoRetired(ni)) {
+		mutex_unlock(&ni->mrec_lock);
+		ntfs_attr_put_search_ctx(ctx);
+		return ntfs_log_fsync(vol);
+	}
 	while (!(err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, 0, 0, NULL, 0, ctx))) {
 		struct file_name_attr *fn = (struct file_name_attr *)((u8 *)ctx->attr +
 				le16_to_cpu(ctx->attr->data.resident.value_offset));
