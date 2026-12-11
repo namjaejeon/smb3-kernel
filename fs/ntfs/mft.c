@@ -2760,6 +2760,55 @@ out:
 	return err;
 }
 
+/*
+ * Clusters beyond $MFT::$DATA initialized_size can still hold records of an
+ * earlier volume.  Replay trusts the LSN of any FILE record whose LSN is not
+ * beyond the log end, and a fresh log reuses small LSNs, so a stale record can
+ * suppress the InitializeFileRecordSegment of a newly formatted record.  Zero
+ * the home sectors before the format records can become durable; the next log
+ * flush carries a preflush that persists the zeroes first.
+ */
+static int ntfs_mft_zero_home_range(struct ntfs_volume *vol, s64 start,
+				    s64 end)
+{
+	struct ntfs_inode *mft_ni = NTFS_I(vol->mft_ino);
+	struct block_device *bdev = vol->sb->s_bdev;
+	unsigned int mask = bdev_logical_block_size(bdev) - 1;
+	struct runlist_element *rl;
+	s64 pos = start;
+	int err = 0;
+
+	if ((start | end) & mask)
+		return 0;
+	down_read(&mft_ni->runlist.lock);
+	while (pos < end) {
+		s64 vcn = pos >> vol->cluster_size_bits;
+		s64 run_end, dev_pos, len;
+
+		rl = ntfs_attr_find_vcn_nolock(mft_ni, vcn, NULL);
+		if (IS_ERR(rl)) {
+			err = PTR_ERR(rl);
+			break;
+		}
+		if (rl->lcn < 0) {
+			err = -EIO;
+			break;
+		}
+		run_end = (rl->vcn + rl->length) << vol->cluster_size_bits;
+		len = min(end, run_end) - pos;
+		dev_pos = ((rl->lcn + vcn - rl->vcn) << vol->cluster_size_bits) +
+			(pos & vol->cluster_size_mask);
+		err = blkdev_issue_zeroout(bdev, dev_pos >> SECTOR_SHIFT,
+					   len >> SECTOR_SHIFT, GFP_NOFS,
+					   BLKDEV_ZERO_NOUNMAP);
+		if (err)
+			break;
+		pos += len;
+	}
+	up_read(&mft_ni->runlist.lock);
+	return err;
+}
+
 static int ntfs_mft_data_extend_initialized_transacted_nolock(
 		struct ntfs_log_handle *handle, struct ntfs_volume *vol,
 		s64 new_initialized_size)
@@ -2847,6 +2896,15 @@ static int ntfs_mft_data_extend_initialized_transacted_nolock(
 			   (long long)new_initialized_size,
 			   vol->mft_record_size_bits);
 		return -EOVERFLOW;
+	}
+	err = ntfs_mft_zero_home_range(vol, initialized_size,
+				       new_initialized_size);
+	if (err) {
+		ntfs_error(vol->sb,
+			   "Failed to zero MFT records 0x%llx-0x%llx before formatting them (error %d).",
+			   (unsigned long long)mft_no,
+			   (unsigned long long)last_mft_no, err);
+		return err;
 	}
 	err = ntfs_attr_size_register_home_undo(handle, mft_ni);
 	if (err) {
