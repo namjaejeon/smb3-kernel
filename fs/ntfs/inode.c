@@ -1011,6 +1011,28 @@ static void ntfs_reclaim_oversized_deleted_inode(struct inode *vi)
 		ntfs_reclaim_deleted_attribute(vi);
 }
 
+/**
+ * ntfs_drain_deferred_evictions - evict inodes a checkpoint kept cached
+ * @vol:	ntfs volume
+ *
+ * Must be called without the journal checkpoint lock held.
+ */
+void ntfs_drain_deferred_evictions(struct ntfs_volume *vol)
+{
+	struct ntfs_attr na = { .type = AT_UNUSED };
+	unsigned long mft_no;
+	struct inode *vi;
+	void *entry;
+
+	xa_for_each(&vol->deferred_evictions, mft_no, entry) {
+		xa_erase(&vol->deferred_evictions, mft_no);
+		na.mft_no = mft_no;
+		vi = ilookup5(vol->sb, mft_no, ntfs_test_inode, &na);
+		if (vi)
+			iput(vi);
+	}
+}
+
 int ntfs_drop_big_inode(struct inode *inode)
 {
 	struct ntfs_inode *ni = NTFS_I(inode);
@@ -1037,6 +1059,24 @@ int ntfs_drop_big_inode(struct inode *inode)
 		}
 		spin_lock(&inode->i_lock);
 		if (!atomic_dec_and_test(&inode->i_count))
+			return 0;
+	}
+
+	/*
+	 * Deleting an unlinked inode begins a transaction, which may need a
+	 * checkpoint to reclaim log space.  If the checkpoint's own writeback
+	 * dropped the last reference, that nested checkpoint would wait for
+	 * itself.  Keep the inode cached and let the checkpoint evict it after
+	 * releasing its lock.
+	 */
+	if (ni->vol->journal && !inode->i_nlink && !NInoAttr(ni) &&
+	    !NInoRetired(ni) && !NVolShutdown(ni->vol) &&
+	    READ_ONCE(ni->vol->checkpoint_owner) == current &&
+	    (inode->i_sb->s_flags & SB_ACTIVE)) {
+		int err = xa_insert(&ni->vol->deferred_evictions, ni->mft_no,
+				    xa_mk_value(1), GFP_ATOMIC);
+
+		if (!err || err == -EBUSY)
 			return 0;
 	}
 

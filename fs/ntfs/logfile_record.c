@@ -4084,6 +4084,7 @@ static int ntfs_log_checkpoint_reason(struct ntfs_volume *vol, bool clean,
 	}
 	mutex_unlock(&log->append_lock);
 	mutex_lock(&log->checkpoint_lock);
+	WRITE_ONCE(vol->checkpoint_owner, current);
 	up_read(&vol->journal_lock);
 	if (!clean && reason == NTFS_LOG_RECORDING_SPACE_CHECKPOINT) {
 		mutex_lock(&log->append_lock);
@@ -4105,6 +4106,7 @@ static int ntfs_log_checkpoint_reason(struct ntfs_volume *vol, bool clean,
 			*progress = true;
 		ntfs_log_recording_account(NTFS_LOG_RECORDING_CHECKPOINT_SKIP, 1);
 		ntfs_log_recording_account(reason, 1);
+		WRITE_ONCE(vol->checkpoint_owner, NULL);
 		mutex_unlock(&log->checkpoint_lock);
 		/* Completed data writes can still be in the device cache. */
 		if (reason == NTFS_LOG_RECORDING_EXPLICIT_CHECKPOINT)
@@ -4113,10 +4115,8 @@ static int ntfs_log_checkpoint_reason(struct ntfs_volume *vol, bool clean,
 	}
 	for (kind = 0; kind < NTFS_LOG_DEFERRED_KINDS; kind++) {
 		err = ntfs_log_drain_deferred_queue(log, kind);
-		if (err) {
-			mutex_unlock(&log->checkpoint_lock);
-			return err;
-		}
+		if (err)
+			goto out_unlock;
 	}
 	for (;;) {
 		err = __ntfs_log_checkpoint(log, clean, false, NULL);
@@ -4138,9 +4138,12 @@ static int ntfs_log_checkpoint_reason(struct ntfs_volume *vol, bool clean,
 			    log->reserved_pages < reserved_pages;
 		mutex_unlock(&log->append_lock);
 	}
-	mutex_unlock(&log->checkpoint_lock);
 	if (!err)
 		ntfs_log_recording_account(reason, 1);
+out_unlock:
+	WRITE_ONCE(vol->checkpoint_owner, NULL);
+	mutex_unlock(&log->checkpoint_lock);
+	ntfs_drain_deferred_evictions(vol);
 	return err;
 }
 

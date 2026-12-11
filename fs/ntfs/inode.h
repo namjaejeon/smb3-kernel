@@ -379,6 +379,7 @@ struct inode *ntfs_alloc_big_inode(struct super_block *sb);
 void ntfs_destroy_big_inode(struct inode *inode);
 void ntfs_free_big_inode(struct inode *inode);
 int ntfs_drop_big_inode(struct inode *inode);
+void ntfs_drain_deferred_evictions(struct ntfs_volume *vol);
 void ntfs_evict_big_inode(struct inode *vi);
 bool ntfs_deleted_attribute_reclaimable(__le32 type, u8 name_len, bool recovery);
 int ntfs_reclaim_deleted_attribute(struct inode *vi);

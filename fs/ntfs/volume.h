@@ -169,6 +169,10 @@ struct ntfs_volume {
 	struct rw_semaphore mftbmp_lock;
 	/* Freed directory records still held by a VFS inode. */
 	struct xarray retired_mft_records;
+	/* Unlinked inodes whose eviction a checkpoint deferred. */
+	struct xarray deferred_evictions;
+	/* Task running inode writeback on behalf of a journal checkpoint. */
+	struct task_struct *checkpoint_owner;
 	struct inode *mftmirr_ino;
 	int mftmirr_size;
 	struct inode *logfile_ino;
