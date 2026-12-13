@@ -1262,9 +1262,6 @@ static bool ntfs_redo_skip_action(u16 op)
 	case DirtyPageTableDump:
 	case TransactionTableDump:
 		return true;
-	case UpdateRelativeDataIndex:
-	case UpdateRelativeDataAllocation:
-		return true;
 	default:
 		return false;
 	}
