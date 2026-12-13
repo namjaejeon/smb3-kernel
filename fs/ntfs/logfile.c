@@ -1959,23 +1959,51 @@ static inline u64 ntfs_redo_stream_covered_bytes(const struct ntfs_volume *vol,
 }
 
 /*
- * Replay index-allocation records through the LCN array stored in the log
- * record.  Do not use the normal inode read/write helpers here: during replay
- * the cached runlist may be seeded from dirty-page table entries while the MFT
- * mapping-pairs attribute is being replayed, and merging those two views can
- * report false runlist overlaps.
+ * Use the final dirty-page mapping for nonresident replay I/O.  A later
+ * HotFix or DeleteDirtyClusters can replace or revoke the LCN recorded by an
+ * earlier operation.  Records without a dirty-page entry use their original
+ * mapping.  Do not use the inode runlist here: it may
+ * still reflect mapping pairs that are themselves being replayed.
  */
 static int ntfs_redo_rw_lcns(struct ntfs_volume *vol,
-		const struct ntfs_log_rec_hdr *lrh, u64 offset, u8 *buffer,
-		u32 bytes, bool write)
+		const struct ntfs_redo_open_attr *entry,
+		const struct ntfs_log_rec_hdr *lrh, u64 offset,
+		u8 *buffer, u32 bytes, bool write)
 {
+	const struct ntfs_redo_dirty_page *dirty_page = NULL;
 	u64 cluster_off = (u64)le16_to_cpu(lrh->cluster_off) << NTFS_BLOCK_SIZE_BITS;
 	u64 pos = cluster_off + offset;
+	u64 first_lcn = pos >> vol->cluster_size_bits;
+	u64 last_lcn;
+	u64 dpt_index = 0;
+	u64 index;
 	u32 done = 0;
 
 	if (!bytes || offset > ntfs_redo_stream_covered_bytes(vol, lrh) ||
 	    bytes > ntfs_redo_stream_covered_bytes(vol, lrh) - offset) {
 		return -EINVAL;
+	}
+	last_lcn = (pos + bytes - 1) >> vol->cluster_size_bits;
+	if (last_lcn >= le16_to_cpu(lrh->lcns_follow))
+		return -EINVAL;
+	if (entry && entry->env) {
+		dirty_page = ntfs_redo_find_dirty_page(entry->env,
+				le16_to_cpu(lrh->target_attr),
+				le64_to_cpu(lrh->target_vcn),
+				le16_to_cpu(lrh->lcns_follow));
+		if (dirty_page)
+			dpt_index = le64_to_cpu(lrh->target_vcn) - dirty_page->vcn;
+	}
+	/* Reject a revoked cluster before a write can partially change a page. */
+	for (index = first_lcn; index <= last_lcn; index++) {
+		u64 lcn = dirty_page ?
+			dirty_page->page_lcns[dpt_index + index] :
+			le64_to_cpu(lrh->page_lcns[index]);
+
+		if (dirty_page && !lcn)
+			return -EALREADY;
+		if (lcn > S64_MAX || lcn >= (u64)vol->nr_clusters)
+			return -EINVAL;
 	}
 
 	while (done < bytes) {
@@ -1986,14 +2014,8 @@ static int ntfs_redo_rw_lcns(struct ntfs_volume *vol,
 		loff_t dev_pos;
 		int err;
 
-		if (lcn_index >= le16_to_cpu(lrh->lcns_follow)) {
-			return -EINVAL;
-		}
-
-		lcn = le64_to_cpu(lrh->page_lcns[lcn_index]);
-		if (lcn < 0) {
-			return -EINVAL;
-		}
+		lcn = dirty_page ? dirty_page->page_lcns[dpt_index + lcn_index] :
+			le64_to_cpu(lrh->page_lcns[lcn_index]);
 
 		dev_pos = NTFS_CLU_TO_B(vol, lcn) + lcn_off;
 		if (write) {
@@ -2046,7 +2068,7 @@ static int ntfs_redo_load_index_block(struct ntfs_volume *vol,
 	if (!*buffer)
 		return -ENOMEM;
 
-	err = ntfs_redo_rw_lcns(vol, lrh, 0, *buffer, io_bytes, false);
+	err = ntfs_redo_rw_lcns(vol, entry, lrh, 0, *buffer, io_bytes, false);
 	if (err)
 		goto out_free;
 
@@ -2091,7 +2113,7 @@ static int ntfs_redo_store_index_block(struct ntfs_volume *vol,
 		    entry->bytes_per_index))
 		return -EINVAL;
 
-	return ntfs_redo_rw_lcns(vol, lrh, 0, buffer, bytes, true);
+	return ntfs_redo_rw_lcns(vol, entry, lrh, 0, buffer, bytes, true);
 }
 
 /* Locate and bounds-check the specific index entry referenced by attr_off. */
@@ -2921,21 +2943,27 @@ static int ntfs_redo_apply_bitmap_range(struct ntfs_volume *vol,
 		return -ENOMEM;
 
 	/*
-	 * Read and write the bitmap bytes through the log record's LCN array
-	 * rather than the inode I/O helpers.  During replay the cached runlist
+	 * Read and write the bitmap bytes through the reconstructed dirty-page
+	 * mapping rather than the inode I/O helpers.  During replay the cached runlist
 	 * may be seeded from the dirty-page table while the owning attribute's
 	 * mapping pairs are still being replayed. The normal inode path merges
 	 * those two views and can report a false runlist overlap (see
 	 * ntfs_redo_rw_lcns).  The record covers only part of the bitmap, so
 	 * seek to that exact byte range via @record_off.
 	 */
-	err = ntfs_redo_rw_lcns(vol, lrh, record_off, buffer, byte_count, false);
+	err = ntfs_redo_rw_lcns(vol, entry, lrh, record_off, buffer,
+			byte_count, false);
+	if (err == -EALREADY) {
+		err = 0;
+		goto out_free;
+	}
 	if (err) {
 		goto out_free;
 	}
 
 	ntfs_redo_set_bits_le(buffer, bit_off, bits, set_bits);
-	err = ntfs_redo_rw_lcns(vol, lrh, record_off, buffer, byte_count, true);
+	err = ntfs_redo_rw_lcns(vol, entry, lrh, record_off, buffer,
+			byte_count, true);
 	if (err) {
 		goto out_free;
 	}
@@ -3614,8 +3642,8 @@ static int ntfs_redo_apply_nonresident_value(struct ntfs_volume *vol,
 	data = (const u8 *)lrh + data_off;
 
 	/*
-	 * The write goes straight to the clusters named by the log record's LCN
-	 * array (ntfs_redo_rw_lcns), and bytes_per_index comes from the open
+	 * The write uses the reconstructed dirty-page LCNs through
+	 * ntfs_redo_rw_lcns(), and bytes_per_index comes from the open
 	 * attribute, so no stream inode is needed.  Do not open one: during
 	 * replay the target index can be mid-rebuild (its $INDEX_ROOT was just
 	 * deleted before the new one is created), which would make
@@ -3641,7 +3669,7 @@ static int ntfs_redo_apply_nonresident_value(struct ntfs_volume *vol,
 			goto out_close;
 		}
 
-		err = ntfs_redo_rw_lcns(vol, lrh, 0, buffer, bytes, false);
+		err = ntfs_redo_rw_lcns(vol, entry, lrh, 0, buffer, bytes, false);
 		if (err) {
 			kfree(buffer);
 			goto out_close;
@@ -3683,19 +3711,19 @@ static int ntfs_redo_apply_nonresident_value(struct ntfs_volume *vol,
 			goto out_close;
 		}
 
-		err = ntfs_redo_rw_lcns(vol, lrh, 0, buffer, bytes, true);
+		err = ntfs_redo_rw_lcns(vol, entry, lrh, 0, buffer, bytes, true);
 		kfree(buffer);
 		if (err) {
 			goto out_close;
 		}
 	} else {
 		/*
-		 * Write straight to the clusters named by the log record's LCN
-		 * array instead of going through the inode, which would merge
+		 * Write through the reconstructed dirty-page mapping instead of
+		 * going through the inode, which would merge
 		 * the dirty-page-seeded runlist with the attribute's mapping
 		 * pairs and can report a false overlap (see ntfs_redo_rw_lcns).
 		 */
-		err = ntfs_redo_rw_lcns(vol, lrh, record_off, (u8 *)data,
+		err = ntfs_redo_rw_lcns(vol, entry, lrh, record_off, (u8 *)data,
 				data_len, true);
 		if (err) {
 			goto out_close;
@@ -3704,7 +3732,7 @@ static int ntfs_redo_apply_nonresident_value(struct ntfs_volume *vol,
 
 	err = 0;
 out_close:
-	return err;
+	return err == -EALREADY ? 0 : err;
 }
 
 static int ntfs_redo_load_restart(struct ntfs_volume *vol,
@@ -4785,6 +4813,11 @@ static int ntfs_redo_apply_record(struct ntfs_volume *vol,
 			le64_to_cpu(lrh->target_vcn),
 			le16_to_cpu(lrh->lcns_follow));
 	if (!dirty_page) {
+		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
+				NTFS_LOG_REPLAY_SKIP_DIRTY_PAGE, 0);
+		return 0;
+	}
+	if (!ntfs_redo_dirty_page_is_live(dirty_page)) {
 		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
 				NTFS_LOG_REPLAY_SKIP_DIRTY_PAGE, 0);
 		return 0;
