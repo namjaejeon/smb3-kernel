@@ -2995,6 +2995,40 @@ static int ntfs_log_track_dirty_page(struct ntfs_log *log,
 	return 0;
 }
 
+/* append_lock must be held. A freed LCN must not remain in a checkpoint DPT. */
+static void ntfs_log_revoke_dirty_clusters(struct ntfs_log *log,
+		const struct ntfs_log_operation_desc *operation)
+{
+	const struct ntfs_lcn_range *ranges = operation->redo_data;
+	struct ntfs_log_dirty_page *entry, *next;
+	u32 nr_ranges = operation->redo_len / sizeof(*ranges);
+	u32 i;
+
+	list_for_each_entry_safe(entry, next, &log->dirty_pages, list) {
+		bool live = false;
+		u32 j;
+
+		for (j = 0; j < entry->lcns_follow; j++) {
+			u64 lcn = entry->page_lcns[j];
+
+			for (i = 0; lcn && i < nr_ranges; i++) {
+				u64 first = le64_to_cpu(ranges[i].lcn);
+				u64 len = le64_to_cpu(ranges[i].len);
+
+				if (lcn >= first && lcn - first < len)
+					lcn = 0;
+			}
+			entry->page_lcns[j] = lcn;
+			live |= !!lcn;
+		}
+		if (live)
+			continue;
+		list_del(&entry->list);
+		hash_del(&entry->hash_node);
+		kfree(entry);
+	}
+}
+
 struct ntfs_log_checkpoint_dumps {
 	struct ntfs_log_payload open_attrs;
 	struct ntfs_log_payload attr_names;
@@ -4343,6 +4377,7 @@ static void ntfs_log_free_undo_entry(struct ntfs_log_undo_entry *entry)
 static void ntfs_log_free_home_undo_entry(struct ntfs_log_home_undo *entry)
 {
 	list_del_init(&entry->list);
+	list_del_init(&entry->revoke_list);
 	entry->release(entry->data);
 	if (!entry->embedded)
 		kfree(entry);
@@ -5420,6 +5455,8 @@ static int __ntfs_log_write_operation(struct ntfs_log_handle *handle,
 		ntfs_log_abort_writer(log, err);
 		goto out_unlock;
 	}
+	if (operation->redo_op == DeleteDirtyClusters)
+		ntfs_log_revoke_dirty_clusters(log, operation);
 	if (operation->target_attr) {
 		struct ntfs_log_open_attr *attr;
 
@@ -5512,9 +5549,29 @@ int ntfs_log_write_operation(struct ntfs_log_handle *handle,
 			handle ? handle->undo_next_lsn : 0, true, false, lsn_out);
 }
 
+int ntfs_log_revoke_clusters(struct ntfs_log_handle *handle, s64 lcn,
+		s64 count)
+{
+	struct ntfs_lcn_range range;
+	struct ntfs_log_operation_desc operation = { };
+
+	if (!handle || !handle->log || lcn < 0 || count <= 0 ||
+	    count > handle->log->vol->nr_clusters ||
+	    lcn > handle->log->vol->nr_clusters - count)
+		return -EINVAL;
+	range.lcn = cpu_to_le64(lcn);
+	range.len = cpu_to_le64(count);
+	operation.redo_op = DeleteDirtyClusters;
+	operation.undo_op = Noop;
+	operation.redo_data = &range;
+	operation.redo_len = sizeof(range);
+	return ntfs_log_write_operation(handle, &operation, NULL);
+}
+
 static int ntfs_log_register_home_undo_with_callbacks(
 		struct ntfs_log_handle *handle, int (*restore)(void *data),
 		int (*commit)(void *data), int (*abort)(void *data),
+		int (*revoke)(struct ntfs_log_handle *handle, void *data),
 		void (*release)(void *data), void *data,
 		enum ntfs_log_deferred_kind kind, u64 units, size_t bytes)
 {
@@ -5535,10 +5592,12 @@ static int ntfs_log_register_home_undo_with_callbacks(
 		.restore = restore,
 		.commit = commit,
 		.abort = abort,
+		.revoke = revoke,
 		.release = release,
 		.data = data,
 	};
 	INIT_LIST_HEAD(&entry->list);
+	INIT_LIST_HEAD(&entry->revoke_list);
 
 	/* Registration and teardown must serialize ownership of this list. */
 	log = handle->log;
@@ -5574,6 +5633,8 @@ static int ntfs_log_register_home_undo_with_callbacks(
 		handle->force_durable_commit = true;
 	}
 	list_add_tail(&entry->list, &handle->home_undo_entries);
+	if (revoke)
+		list_add_tail(&entry->revoke_list, &handle->revoke_entries);
 	mutex_unlock(&log->append_lock);
 	return 0;
 }
@@ -5583,19 +5644,20 @@ int ntfs_log_register_home_undo_with_commit(struct ntfs_log_handle *handle,
 		void (*release)(void *data), void *data)
 {
 	return ntfs_log_register_home_undo_with_callbacks(handle, restore,
-			commit, NULL, release, data,
+			commit, NULL, NULL, release, data,
 			NTFS_LOG_DEFERRED_KINDS, 0, 0);
 }
 
 int ntfs_log_register_deferred_free(struct ntfs_log_handle *handle,
 		int (*restore)(void *data), int (*commit)(void *data),
+		int (*revoke)(struct ntfs_log_handle *handle, void *data),
 		void (*release)(void *data), void *data,
 		enum ntfs_log_deferred_kind kind, u64 units, size_t bytes)
 {
 	if (kind >= NTFS_LOG_DEFERRED_KINDS)
 		return -EINVAL;
 	return ntfs_log_register_home_undo_with_callbacks(handle, restore,
-			commit, NULL, release, data, kind, units, bytes);
+			commit, NULL, revoke, release, data, kind, units, bytes);
 }
 
 int ntfs_log_register_home_undo_with_abort(struct ntfs_log_handle *handle,
@@ -5603,7 +5665,7 @@ int ntfs_log_register_home_undo_with_abort(struct ntfs_log_handle *handle,
 		void (*release)(void *data), void *data)
 {
 	return ntfs_log_register_home_undo_with_callbacks(handle, restore,
-			NULL, abort, release, data,
+			NULL, abort, NULL, release, data,
 			NTFS_LOG_DEFERRED_KINDS, 0, 0);
 }
 
@@ -5612,7 +5674,7 @@ int ntfs_log_register_home_undo(struct ntfs_log_handle *handle,
 		void *data)
 {
 	return ntfs_log_register_home_undo_with_callbacks(handle, restore,
-			NULL, NULL, release, data,
+			NULL, NULL, NULL, release, data,
 			NTFS_LOG_DEFERRED_KINDS, 0, 0);
 }
 
@@ -5645,6 +5707,7 @@ int ntfs_log_register_home_undo_buffer(struct ntfs_log_handle *handle,
 		.embedded = true,
 	};
 	INIT_LIST_HEAD(&entry->list);
+	INIT_LIST_HEAD(&entry->revoke_list);
 	list_add_tail(&entry->list, &handle->home_undo_entries);
 	handle->home_undo_buffer_used = true;
 out:
@@ -5888,6 +5951,7 @@ static struct ntfs_log_handle *__ntfs_log_begin(struct ntfs_volume *vol,
 		return ERR_PTR(-ENOMEM);
 	INIT_LIST_HEAD(&handle->undo_entries);
 	INIT_LIST_HEAD(&handle->home_undo_entries);
+	INIT_LIST_HEAD(&handle->revoke_entries);
 	INIT_LIST_HEAD(&handle->aggregate_records);
 	INIT_LIST_HEAD(&handle->active_list);
 	handle->owner = current;
@@ -8134,6 +8198,11 @@ static int ntfs_log_finish_transaction(struct ntfs_log_handle *handle,
 	}
 	if (handle->committed)
 		ntfs_log_publish_mft_commit(handle);
+	while (!list_empty(&handle->revoke_entries)) {
+		home_entry = list_first_entry(&handle->revoke_entries,
+				struct ntfs_log_home_undo, revoke_list);
+		list_del_init(&home_entry->revoke_list);
+	}
 	has_home_undo = !list_empty(&handle->home_undo_entries);
 	list_for_each_entry(home_entry, &handle->home_undo_entries, list)
 		ntfs_log_unreserve_deferred(log, home_entry);
@@ -8154,6 +8223,8 @@ static int ntfs_log_finish_transaction(struct ntfs_log_handle *handle,
 
 static int __ntfs_log_commit(struct ntfs_log_handle *handle)
 {
+	struct ntfs_log_home_undo *entry;
+	bool has_revokes;
 	bool wait_durable;
 	int err;
 	int restore_err;
@@ -8178,13 +8249,32 @@ static int __ntfs_log_commit(struct ntfs_log_handle *handle)
 		!handle->log->async_commit ||
 		(handle->log->vol->sb->s_flags & (SB_SYNCHRONOUS | SB_DIRSYNC));
 	handle->queue_deferred_free = !wait_durable && handle->has_deferred_free;
+	has_revokes = !list_empty(&handle->revoke_entries);
 	/*
 	 * Forget only retires the transaction-table entry.  Redo of the
 	 * committed pages is still driven by the dirty page table, which keeps
 	 * their oldest LSN until a home checkpoint, so the ID can be reused once
 	 * the Forget record is durable.
 	 */
+	/* A batch cannot expose Commit without its cluster revocations. */
+	if (has_revokes)
+		mutex_lock(&handle->log->flush_lock);
 	err = ntfs_log_write_marker(handle, CommitTransaction, false);
+	if (!err)
+		list_for_each_entry(entry, &handle->revoke_entries, revoke_list) {
+			err = entry->revoke(handle, entry->data);
+			if (err)
+				break;
+		}
+	if (has_revokes) {
+		/* Deferred workers may release these entries after the flush. */
+		while (!list_empty(&handle->revoke_entries)) {
+			entry = list_first_entry(&handle->revoke_entries,
+					struct ntfs_log_home_undo, revoke_list);
+			list_del_init(&entry->revoke_list);
+		}
+		mutex_unlock(&handle->log->flush_lock);
+	}
 	if (!err)
 		err = ntfs_log_write_marker(handle, ForgetTransaction, wait_durable);
 	if (err) {

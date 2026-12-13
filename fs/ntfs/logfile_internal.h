@@ -599,6 +599,11 @@ struct ntfs_bitmap_range {
 	__le32 bits;
 } __packed;
 
+struct ntfs_lcn_range {
+	__le64 lcn;
+	__le64 len;
+} __packed;
+
 struct ntfs_log_payload {
 	void *data;
 	u32 len;
@@ -629,9 +634,11 @@ struct ntfs_log_open_attr {
 
 struct ntfs_log_home_undo {
 	struct list_head list;
+	struct list_head revoke_list;
 	int (*restore)(void *data);
 	int (*commit)(void *data);
 	int (*abort)(void *data);
+	int (*revoke)(struct ntfs_log_handle *handle, void *data);
 	void (*release)(void *data);
 	void *data;
 	u64 deferred_units;
@@ -754,6 +761,7 @@ struct ntfs_log_handle {
 	bool commit_recorded;
 	bool forget_recorded;
 	bool aborted;
+	struct list_head revoke_entries;
 	struct ntfs_log_home_undo buffered_home_undo;
 	u64 home_undo_buffer[NTFS_LOG_HOME_UNDO_BUFFER_BYTES / sizeof(u64)];
 	bool home_undo_buffer_used;

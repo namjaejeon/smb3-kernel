@@ -612,11 +612,6 @@ static_assert(sizeof(struct ntfs_dirty_page_entry32) == 0x24);
  * @name_bytes:           Length in bytes of the trailing UTF-16 name buffer.
  * @name:                 Flexible UTF-16 attribute name payload.
  */
-struct ntfs_lcn_range {
-	__le64 lcn;
-	__le64 len;
-} __packed;
-
 /*
  * struct ntfs_file_name_dup_info - Logged $FILE_NAME duplicate-info subset
  *
@@ -1513,6 +1508,9 @@ static int ntfs_redo_track_dirty_page(struct ntfs_volume *vol,
 		entry->oldest_lsn = lsn;
 		INIT_LIST_HEAD(&entry->list);
 		list_add_tail(&entry->list, &env->dirty_pages);
+	} else if (!ntfs_redo_dirty_page_is_live(entry)) {
+		/* A later allocation starts a new lifetime for this page. */
+		entry->oldest_lsn = lsn;
 	}
 
 	/* Retain initialization and the incremental changes that depend on it. */
@@ -1798,6 +1796,8 @@ static int ntfs_redo_apply_delete_dirty_clusters(struct ntfs_redo_env *env,
 
 		if (!len)
 			continue;
+		if (lcn > U64_MAX - len + 1)
+			return -EINVAL;
 		last_lcn = lcn + len - 1;
 		list_for_each_entry(entry, &env->dirty_pages, list) {
 			u32 index;

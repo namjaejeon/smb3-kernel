@@ -166,6 +166,24 @@ static int ntfs_cluster_free_home_restore(void *data)
 	return 0;
 }
 
+static int ntfs_cluster_free_log_revoke(struct ntfs_log_handle *handle,
+		void *data)
+{
+	struct ntfs_cluster_free_undo *undo = data;
+	unsigned int i;
+	int err;
+
+	if (undo->nr_logged != undo->nr_runs)
+		return -EIO;
+	for (i = 0; i < undo->nr_runs; i++) {
+		err = ntfs_log_revoke_clusters(handle, undo->rl[i].lcn,
+				undo->rl[i].length);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
 static int ntfs_cluster_free_home_commit(void *data)
 {
 	struct ntfs_cluster_free_undo *undo = data;
@@ -276,6 +294,7 @@ static int ntfs_cluster_register_free_undo(struct ntfs_log_handle *handle,
 	err = ntfs_log_register_deferred_free(handle,
 			ntfs_cluster_free_home_restore,
 			ntfs_cluster_free_home_commit,
+			ntfs_cluster_free_log_revoke,
 			ntfs_cluster_free_home_release, undo,
 			NTFS_LOG_DEFERRED_CLUSTERS, units, bytes);
 	if (err) {
@@ -1247,10 +1266,10 @@ int ntfs_cluster_free_log_credits(s64 count)
 		return -EINVAL;
 	if (!count)
 		return 0;
-	/* One open-attribute record and at most one bitmap record per cluster. */
-	if (count >= INT_MAX)
+	/* One open attribute, at most one bitmap and one revoke per cluster. */
+	if (count > (INT_MAX - 1) / 2)
 		return -E2BIG;
-	return count + 1;
+	return count * 2 + 1;
 }
 
 int ntfs_cluster_free_from_rl_log_credits(
@@ -1277,6 +1296,9 @@ int ntfs_cluster_free_from_rl_log_credits(
 			return -E2BIG;
 		nr_runs++;
 	}
+	if (credits > INT_MAX - nr_runs)
+		return -E2BIG;
+	credits += nr_runs;
 	return credits;
 }
 
@@ -1468,7 +1490,7 @@ static int ntfs_cluster_free_batch(const struct runlist_element *rl,
 	unsigned int nr = 0;
 	int credits = 1;
 
-	if (limit < 2)
+	if (limit < 3)
 		return -E2BIG;
 	while (nr < nr_runs && nr < NTFS_CLUSTER_FREE_MAX_RUNS) {
 		s64 length = rl[nr].length;
@@ -1479,7 +1501,7 @@ static int ntfs_cluster_free_batch(const struct runlist_element *rl,
 					length);
 			if (extra < 0 && extra != -E2BIG)
 				return extra;
-			if (extra >= 0 && extra - 1 <= limit - credits)
+			if (extra >= 0 && extra <= limit - credits)
 				break;
 			if (nr)
 				goto done;
@@ -1491,7 +1513,7 @@ static int ntfs_cluster_free_batch(const struct runlist_element *rl,
 		batch[nr].vcn = clusters;
 		batch[nr].length = length;
 		clusters += length;
-		credits += extra - 1;
+		credits += extra;
 		nr++;
 		if (length != rl[nr - 1].length)
 			break;
@@ -1620,8 +1642,8 @@ int ntfs_cluster_free_from_rl(struct ntfs_volume *vol,
 		handle = ntfs_log_begin_full_reservation(vol, credits);
 		if (IS_ERR(handle)) {
 			err = PTR_ERR(handle);
-			if (err == -ENOSPC && limit > 2) {
-				limit = max(2, limit / 2);
+			if (err == -ENOSPC && limit > 3) {
+				limit = max(3, limit / 2);
 				continue;
 			}
 			break;

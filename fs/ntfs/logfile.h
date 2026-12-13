@@ -368,8 +368,11 @@ enum ntfs_log_deferred_kind {
 };
 int ntfs_log_register_deferred_free(struct ntfs_log_handle *handle,
 		int (*restore)(void *data), int (*commit)(void *data),
+		int (*revoke)(struct ntfs_log_handle *handle, void *data),
 		void (*release)(void *data), void *data,
 		enum ntfs_log_deferred_kind kind, u64 units, size_t bytes);
+int ntfs_log_revoke_clusters(struct ntfs_log_handle *handle, s64 lcn,
+		s64 count);
 /*
  * Wait for durable deferred frees under allocation pressure.  The caller
  * must not hold the corresponding bitmap lock.

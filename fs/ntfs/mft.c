@@ -240,6 +240,7 @@ static int ntfs_mft_bitmap_register_free_home_undo(
 		err = ntfs_log_register_deferred_free(handle,
 				ntfs_mft_bitmap_home_restore,
 				ntfs_mft_bitmap_home_commit,
+				NULL,
 				ntfs_mft_bitmap_home_release, undo,
 				NTFS_LOG_DEFERRED_MFT, count, sizeof(*undo));
 	else
