@@ -11495,6 +11495,7 @@ static int ntfs_attr_stream_free_log_credits(struct ntfs_inode *ni,
 	s64 next;
 	size_t i;
 	int credits = 0;
+	int revokes = 0;
 	int extra;
 	int err;
 
@@ -11544,7 +11545,8 @@ static int ntfs_attr_stream_free_log_credits(struct ntfs_inode *ni,
 		}
 		if (!credits)
 			credits = 1;
-		if (check_add_overflow(credits, extra - 1, &credits)) {
+		if (check_add_overflow(credits, extra - 1, &credits) ||
+		    check_add_overflow(revokes, 1, &revokes)) {
 			err = -EOVERFLOW;
 			goto out;
 		}
@@ -11552,9 +11554,17 @@ static int ntfs_attr_stream_free_log_credits(struct ntfs_inode *ni,
 	err = -EIO;
 out:
 	up_read(&ni->runlist.lock);
-	if (!err && packed && credits)
-		return ntfs_log_bitmap_packed_credits(ni->vol, credits - 1);
-	return err ? err : credits;
+	if (err)
+		return err;
+	if (packed && credits) {
+		credits = ntfs_log_bitmap_packed_credits(ni->vol, credits - 1);
+		if (credits < 0)
+			return credits;
+	}
+	/* Commit appends one unpacked revoke record per freed run. */
+	if (check_add_overflow(credits, revokes, &credits))
+		return -EOVERFLOW;
+	return credits;
 }
 
 static int ntfs_attrlist_needed_after_stream_rm(struct ntfs_inode *base_ni,

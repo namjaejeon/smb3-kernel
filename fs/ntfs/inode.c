@@ -779,11 +779,8 @@ static int ntfs_deleted_inode_retire_credits(struct ntfs_inode *ni,
 		return err;
 	if (retire->normalized_rl) {
 		rl = retire->normalized_rl;
-		credits = ntfs_cluster_free_from_rl_log_credits(rl);
-		if (credits < 0)
-			return credits;
-		bitmap_credits = ntfs_log_bitmap_packed_credits(ni->vol,
-								credits - 1);
+		bitmap_credits = ntfs_cluster_free_from_rl_packed_log_credits(
+				ni->vol, rl);
 		if (bitmap_credits < 0)
 			return bitmap_credits;
 	}

@@ -31,6 +31,8 @@ int ntfs_cluster_alloc_log_credits(s64 count);
 int ntfs_cluster_free_log_credits(s64 count);
 int ntfs_cluster_free_from_rl_log_credits(
 		const struct runlist_element *rl);
+int ntfs_cluster_free_from_rl_packed_log_credits(struct ntfs_volume *vol,
+		const struct runlist_element *rl);
 int ntfs_cluster_free_from_rl_preflight(struct ntfs_volume *vol,
 		const struct runlist_element *rl);
 int ntfs_cluster_free_from_rl_preflight_with_mismatch(struct ntfs_volume *vol,

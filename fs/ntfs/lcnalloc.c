@@ -1302,6 +1302,34 @@ int ntfs_cluster_free_from_rl_log_credits(
 	return credits;
 }
 
+/*
+ * Only the bitmap records of a packed free share log pages.  Commit still
+ * appends one unpacked DeleteDirtyClusters revoke record per freed run.
+ */
+int ntfs_cluster_free_from_rl_packed_log_credits(struct ntfs_volume *vol,
+		const struct runlist_element *rl)
+{
+	unsigned int nr_runs = 0;
+	int bitmap_credits;
+	int credits;
+
+	credits = ntfs_cluster_free_from_rl_log_credits(rl);
+	if (credits <= 0)
+		return credits;
+	while (rl[nr_runs].length)
+		nr_runs++;
+	/* One open record, the bitmap page records, and one revoke per run. */
+	if (credits < 1 + nr_runs)
+		return -EIO;
+	bitmap_credits = ntfs_log_bitmap_packed_credits(vol,
+			credits - 1 - nr_runs);
+	if (bitmap_credits < 0)
+		return bitmap_credits;
+	if (check_add_overflow(bitmap_credits, (int)nr_runs, &credits))
+		return -E2BIG;
+	return credits;
+}
+
 int ntfs_cluster_free_from_rl_preflight_with_mismatch(struct ntfs_volume *vol,
 		const struct runlist_element *rl, s64 *first_mismatch)
 {
