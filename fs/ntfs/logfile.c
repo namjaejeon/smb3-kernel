@@ -1470,6 +1470,47 @@ static struct ntfs_redo_dirty_page *ntfs_redo_find_dirty_page(
 	return NULL;
 }
 
+/*
+ * Return the oldest LSN from which a record covering [@target_vcn,
+ * @target_vcn + @lcns_follow) may be missing at home.  Dirty-page entries
+ * are tracked per logged cluster range, so one cluster can be covered by
+ * several entries.  For example, a bitmap record that straddles a cluster
+ * boundary has its own entry next to the single-cluster entries.  Those
+ * entries can carry different oldest LSNs after a checkpoint: one is pinned
+ * while another is advanced.  Redoing the straddling record rewrites every
+ * cluster it covers, so the records after it on each of those clusters must
+ * be redone as well.  Use the oldest LSN of every live entry that overlaps
+ * the record on a live cluster.
+ */
+static u64 ntfs_redo_dirty_range_oldest_lsn(const struct ntfs_redo_env *env,
+		const struct ntfs_redo_dirty_page *dirty_page, u32 target_attr,
+		u64 target_vcn, u32 lcns_follow)
+{
+	const struct ntfs_redo_dirty_page *entry;
+	u64 oldest_lsn = dirty_page->oldest_lsn;
+	u64 end_vcn = target_vcn + lcns_follow;
+
+	list_for_each_entry(entry, &env->dirty_pages, list) {
+		u64 vcn, last;
+
+		if (entry == dirty_page || entry->target_attr != target_attr ||
+		    entry->oldest_lsn >= oldest_lsn ||
+		    entry->vcn >= end_vcn ||
+		    entry->vcn + entry->lcns_follow <= target_vcn)
+			continue;
+		vcn = max(entry->vcn, target_vcn);
+		last = min(entry->vcn + entry->lcns_follow, end_vcn);
+		for (; vcn < last; vcn++) {
+			if (entry->page_lcns[vcn - entry->vcn]) {
+				oldest_lsn = entry->oldest_lsn;
+				break;
+			}
+		}
+	}
+
+	return oldest_lsn;
+}
+
 static int ntfs_redo_track_dirty_page(struct ntfs_volume *vol,
 		struct ntfs_redo_env *env,
 		const struct ntfs_lfs_record_hdr *hdr,
@@ -4988,8 +5029,11 @@ static int ntfs_redo_apply_record(struct ntfs_volume *vol,
 	 * replay the initialize and rely on the per-record on-disk LSN check in
 	 * ntfs_redo_apply_mft_record() to avoid clobbering newer data.
 	 */
-	if (lsn < dirty_page->oldest_lsn &&
-	    op != InitializeFileRecordSegment) {
+	if (op != InitializeFileRecordSegment &&
+	    lsn < ntfs_redo_dirty_range_oldest_lsn(env, dirty_page,
+			le16_to_cpu(lrh->target_attr),
+			le64_to_cpu(lrh->target_vcn),
+			le16_to_cpu(lrh->lcns_follow))) {
 		ntfs_log_replay_account(vol, hdr, NTFS_LOG_REPLAY_REDO, op,
 				NTFS_LOG_REPLAY_SKIP_OLD_LSN, 0);
 		return 0;
