@@ -2697,6 +2697,49 @@ static void ntfs_shutdown(struct super_block *sb)
 
 }
 
+/*
+ * Journal FILE_NAME updates that inode writeback has not consumed yet.
+ *
+ * A checkpoint retries writeback only a bounded number of times, so an inode
+ * may remain dirty after sync.  Once umount clears SB_ACTIVE, writing that
+ * inode cannot look up its parent directory anymore and would drop the
+ * pending update, leaving stale sizes in the parent index.
+ */
+static bool ntfs_sync_pending_filenames(struct super_block *sb, int *err)
+{
+	struct inode *vi, *toput = NULL;
+	bool found = false;
+	int ret;
+
+	spin_lock(&sb->s_inode_list_lock);
+	list_for_each_entry(vi, &sb->s_inodes, i_sb_list) {
+		struct ntfs_inode *ni = NTFS_I(vi);
+
+		spin_lock(&vi->i_lock);
+		if ((inode_state_read(vi) & (I_FREEING | I_WILL_FREE | I_NEW)) ||
+		    !vi->i_nlink || NInoAttr(ni) || !NInoFileNameDirty(ni)) {
+			spin_unlock(&vi->i_lock);
+			continue;
+		}
+		__iget(vi);
+		spin_unlock(&vi->i_lock);
+		spin_unlock(&sb->s_inode_list_lock);
+
+		found = true;
+		ret = __ntfs_write_inode(vi, 1);
+		if (ret && ret != -EAGAIN && ret != -ENOMEM && !*err)
+			*err = ret;
+		iput(toput);
+		toput = vi;
+
+		cond_resched();
+		spin_lock(&sb->s_inode_list_lock);
+	}
+	spin_unlock(&sb->s_inode_list_lock);
+	iput(toput);
+	return found;
+}
+
 static int ntfs_sync_fs(struct super_block *sb, int wait)
 {
 	struct ntfs_volume *vol = NTFS_SB(sb);
@@ -2725,7 +2768,12 @@ static int ntfs_sync_fs(struct super_block *sb, int wait)
 		err = -EIO;
 	}
 	if (vol->journal) {
+		ntfs_sync_pending_filenames(sb, &err);
 		ret = ntfs_log_checkpoint(vol, false);
+		/* Checkpoint writeback can defer a FILE_NAME update again. */
+		if (ntfs_sync_pending_filenames(sb, &err) &&
+		    (!ret || ret == -EAGAIN || ret == -ENOSPC))
+			ret = ntfs_log_checkpoint(vol, false);
 		/* Deferred writeback and insufficient checkpoint space are retryable. */
 		if (!err && (ret == -EAGAIN || ret == -ENOSPC))
 			return ret;
