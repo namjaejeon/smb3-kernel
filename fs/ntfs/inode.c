@@ -3819,7 +3819,32 @@ int ntfs_recover_unlinked_inodes(struct ntfs_volume *vol)
 void ntfs_evict_big_inode(struct inode *vi)
 {
 	struct ntfs_inode *ni = NTFS_I(vi);
+	struct ntfs_inode *base_ni = NInoAttr(ni) ? ni->ext.base_ntfs_ino : ni;
 	int err;
+
+	/*
+	 * Umount's sync may give up while checkpoint writeback is still
+	 * journaling metadata, e.g. a FILE_NAME update dirtying the parent's
+	 * INDX block.  Write such pages back here instead of dropping them,
+	 * or the journal is later stopped clean without them.
+	 */
+	if (ni->vol->journal && !NVolShutdown(ni->vol) && vi->i_nlink &&
+	    mapping_tagged(&vi->i_data, PAGECACHE_TAG_DIRTY) &&
+	    base_ni && VFS_I(base_ni)->i_nlink) {
+		if (READ_ONCE(ni->vol->checkpoint_owner) == current)
+			err = -EDEADLK;
+		else
+			err = ntfs_log_wait_inode(vi);
+		if (!err)
+			err = ntfs_write_and_wait_range(vi, 0, LLONG_MAX);
+		if (err) {
+			NVolSetErrors(ni->vol);
+			ntfs_error(vi->i_sb,
+				   "Failed to write back dirty pages of inode 0x%llx (type 0x%x, error %d).",
+				   (unsigned long long)ni->mft_no,
+				   le32_to_cpu(ni->type), err);
+		}
+	}
 
 	truncate_inode_pages_final(&vi->i_data);
 
