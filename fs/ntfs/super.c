@@ -2092,6 +2092,8 @@ static void ntfs_put_super(struct super_block *sb)
 
 	pr_info("Entering %s, dev %s\n", __func__, sb->s_id);
 
+	/* A free cluster scan of a large $Bitmap must not delay unmount. */
+	NVolSetUnmounting(vol);
 	cancel_work_sync(&vol->precalc_work);
 
 	/*
@@ -2358,6 +2360,21 @@ s64 get_nr_free_clusters(struct ntfs_volume *vol)
 			max_index, PAGE_SIZE / 4);
 	for (index = 0; index < max_index; index++) {
 		unsigned long *kaddr;
+
+		/*
+		 * Stop the background scan once the volume is shutting down or
+		 * unmounting.  Count the unscanned pages as used, but let the
+		 * allocator still search them.
+		 */
+		if (NVolShutdown(vol) || NVolUnmounting(vol)) {
+			ntfs_debug("Aborting $Bitmap scan at index 0x%lx.", index);
+			for (; index < max_index; index++) {
+				nr_free -= PAGE_SIZE * 8;
+				vol->lcn_empty_bits_per_page[index] =
+					PAGE_SIZE * BITS_PER_BYTE;
+			}
+			break;
+		}
 
 		/*
 		 * Get folio from page cache, getting it from backing store
