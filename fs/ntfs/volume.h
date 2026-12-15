@@ -247,6 +247,7 @@ static inline bool ntfs_can_speculate_allocation(const struct ntfs_volume *vol)
  *				may be momentarily inconsistent.
  * NV_RecoveryNeeded		An unclean volume has not completed writable recovery.
  * NV_NoRecovery		Do not perform recovery on a read-only mount.
+ * NV_Unmounting		Unmount has started; stop background scans.
  */
 enum {
 	NV_Errors,
@@ -272,6 +273,7 @@ enum {
 	NV_Replaying,
 	NV_RecoveryNeeded,
 	NV_NoRecovery,
+	NV_Unmounting,
 };
 
 /*
@@ -316,6 +318,7 @@ DEFINE_NVOL_BIT_OPS(StreamsWindows)
 DEFINE_NVOL_BIT_OPS(Replaying)
 DEFINE_NVOL_BIT_OPS(RecoveryNeeded)
 DEFINE_NVOL_BIT_OPS(NoRecovery)
+DEFINE_NVOL_BIT_OPS(Unmounting)
 
 static inline s64 ntfs_available_clusters(struct ntfs_volume *vol)
 {
