@@ -7038,19 +7038,29 @@ update_size:
 	return 0;
 }
 
-/* Caller holds the runlist lock. */
+/*
+ * Writeback converts delayed data in bounded transactions.  Publishing the EOF
+ * while part of the file is still delayed would let a crash expose that part
+ * as a hole, so wait until the last delayed run below EOF is allocated.
+ *
+ * Caller holds the runlist lock.
+ */
 static bool ntfs_attr_pending_eof_mapped(struct ntfs_inode *ni)
 {
 	struct runlist_element *rl;
+	bool mapped = false;
 	s64 last_vcn;
 
 	if (!ni->data_size)
 		return true;
 	last_vcn = ntfs_bytes_to_cluster(ni->vol, ni->data_size - 1);
-	for (rl = ni->runlist.rl; rl && rl->length && rl->vcn <= last_vcn; rl++)
+	for (rl = ni->runlist.rl; rl && rl->length && rl->vcn <= last_vcn; rl++) {
 		if (rl->lcn >= 0)
-			return true;
-	return false;
+			mapped = true;
+		else if (rl->lcn != LCN_HOLE)
+			return false;
+	}
+	return mapped;
 }
 
 int ntfs_attr_update_mapping_pairs_transacted(struct ntfs_log_handle *handle,
