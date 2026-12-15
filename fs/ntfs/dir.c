@@ -1170,7 +1170,13 @@ static int ntfs_dir_fsync(struct file *filp, loff_t start, loff_t end,
 		ntfs_attr_put_search_ctx(ctx);
 		return ntfs_log_fsync(vol);
 	}
-	while (!(err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, 0, 0, NULL, 0, ctx))) {
+	/*
+	 * Journaled parent updates are made durable by ntfs_log_fsync() below.
+	 * Writing the parent back here would begin a transaction under
+	 * mrec_lock and deadlock against a queued checkpoint.
+	 */
+	while (!vol->journal &&
+	       !(err = ntfs_attr_lookup(AT_FILE_NAME, NULL, 0, 0, 0, NULL, 0, ctx))) {
 		struct file_name_attr *fn = (struct file_name_attr *)((u8 *)ctx->attr +
 				le16_to_cpu(ctx->attr->data.resident.value_offset));
 
