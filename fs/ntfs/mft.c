@@ -3123,18 +3123,6 @@ static int ntfs_map_mft_io_locked(struct ntfs_inode *ni, u64 folio_byte,
 	return 0;
 }
 
-static int ntfs_map_mft_io_for_folio(struct ntfs_inode *ni, u64 folio_byte,
-				     struct ntfs_mft_io_unit *unit)
-{
-	int err;
-
-	if (!down_read_trylock(&ni->runlist.lock))
-		return -EAGAIN;
-	err = ntfs_map_mft_io_locked(ni, folio_byte, unit);
-	up_read(&ni->runlist.lock);
-	return err;
-}
-
 static int ntfs_prepare_mft_folio_units(struct ntfs_inode *ni, u64 folio_byte,
 					u64 file_limit,
 					const unsigned long *record_selected,
@@ -3145,7 +3133,19 @@ static int ntfs_prepare_mft_folio_units(struct ntfs_inode *ni, u64 folio_byte,
 	struct ntfs_volume *vol = ni->vol;
 	u64 folio_end = folio_byte + PAGE_SIZE;
 	u64 unit_byte = folio_byte;
+	int err = 0;
 
+	/*
+	 * Map every unit under one runlist lock and defer the whole folio when
+	 * any unit cannot be mapped.  Deferring a single unit would write only
+	 * part of a record that spans several clusters.  All copies of a mapped
+	 * record carry the same update sequence number, so the torn on-disk
+	 * record would still pass the multi sector transfer check.
+	 */
+	if (!down_read_trylock(&ni->runlist.lock)) {
+		*defer = true;
+		return 0;
+	}
 	while (unit_byte < folio_end && unit_byte < file_limit) {
 		struct ntfs_mft_io_unit unit;
 		u64 record_byte;
@@ -3153,7 +3153,6 @@ static int ntfs_prepare_mft_folio_units(struct ntfs_inode *ni, u64 folio_byte,
 		u64 io_unit_end;
 		u64 cluster_end;
 		bool selected = false;
-		int err;
 
 		io_unit_end =
 			round_down(unit_byte, (u64)vol->mft_io_unit_size) +
@@ -3186,20 +3185,25 @@ static int ntfs_prepare_mft_folio_units(struct ntfs_inode *ni, u64 folio_byte,
 			.folio_ofs = unit_byte - folio_byte,
 			.len = unit_end - unit_byte,
 		};
-		err = ntfs_map_mft_io_for_folio(ni, folio_byte, &unit);
+		err = ntfs_map_mft_io_locked(ni, folio_byte, &unit);
 		if (err == -EAGAIN) {
+			*nr_units = 0;
 			*defer = true;
-			goto next;
+			err = 0;
+			break;
 		}
 		if (err)
-			return err;
-		if (*nr_units >= max_units)
-			return -EOVERFLOW;
+			break;
+		if (*nr_units >= max_units) {
+			err = -EOVERFLOW;
+			break;
+		}
 		units[(*nr_units)++] = unit;
 next:
 		unit_byte = unit_end;
 	}
-	return 0;
+	up_read(&ni->runlist.lock);
+	return err;
 }
 
 static void ntfs_mft_write_error(struct ntfs_volume *vol,
