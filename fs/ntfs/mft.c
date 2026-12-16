@@ -663,6 +663,31 @@ static int ntfs_prepare_mft_record_io_units(struct ntfs_inode *ni,
 	return 2;
 }
 
+static int ntfs_mft_copy_protected_record(const struct ntfs_inode *ni,
+					  struct mft_record *m,
+					  void *folio_data)
+{
+	struct ntfs_record *dest = folio_data + ni->folio_ofs;
+	u32 size = ni->vol->mft_record_size;
+	u16 usa_ofs;
+	int err;
+
+	memcpy(dest, m, size);
+	err = pre_write_mst_fixup(dest, size);
+	if (err)
+		return err;
+	/*
+	 * Carry the new update sequence number back to the mapped record so
+	 * the next write uses a different one.  Otherwise every image of the
+	 * record carries the same number, and a record whose sectors reach
+	 * the disk from different writes passes the multi sector transfer
+	 * check.
+	 */
+	usa_ofs = le16_to_cpu(dest->usa_ofs);
+	memcpy((u8 *)m + usa_ofs, (u8 *)dest + usa_ofs, sizeof(__le16));
+	return 0;
+}
+
 /*
  * write_mft_record_nolock - write out a mapped (extent) mft record
  * @ni:		ntfs inode describing the mapped (extent) mft record
@@ -694,7 +719,6 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 	unsigned int nr_units;
 	int err = 0;
 	u8 *kaddr;
-	struct mft_record *fixup_m;
 
 	ntfs_debug("Entering for inode 0x%llx.", ni->mft_no);
 
@@ -719,11 +743,7 @@ int write_mft_record_nolock(struct ntfs_inode *ni, struct mft_record *m, int syn
 	nr_units = err;
 
 	kaddr = kmap_local_folio(folio, 0);
-	fixup_m = (struct mft_record *)(kaddr + ni->folio_ofs);
-	memcpy(fixup_m, m, vol->mft_record_size);
-
-	/* Apply the mst protection fixups. */
-	err = pre_write_mst_fixup((struct ntfs_record *)fixup_m, vol->mft_record_size);
+	err = ntfs_mft_copy_protected_record(ni, m, kaddr);
 	if (err) {
 		ntfs_error(vol->sb, "Failed to apply mst fixups!");
 		goto unmap_err_out;
