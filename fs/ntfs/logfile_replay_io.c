@@ -281,6 +281,31 @@ static void ntfs_log_record_end(const struct ntfs_logfile_layout *layout,
 	*end_off = page_off + off + remaining;
 }
 
+static bool ntfs_log_next_on_page(const struct ntfs_logfile_layout *layout,
+				  const struct ntfs_record_page_hdr *page,
+				  u32 off, u64 next_lsn)
+{
+	const struct ntfs_lfs_record_hdr *next;
+	u16 end = le16_to_cpu(page->record_hdr.next_record_off);
+
+	if (off > layout->page_size - layout->record_header_len)
+		return false;
+	if (!(page->rflags & LOG_PAGE_LOG_RECORD_END) || off < end)
+		return true;
+	if (off > end)
+		return false;
+
+	/*
+	 * Windows can start a multi-page record at next_record_off, just
+	 * after the last record that ends on this page.  Older fs/ntfs
+	 * writers also set the page LSN to this slot when it was empty.
+	 */
+	next = (const void *)page + off;
+	return next->this_lsn == page->rhdr.lsn &&
+	       le64_to_cpu(next->this_lsn) == next_lsn &&
+	       (next->flags & LOG_RECORD_MULTI_PAGE);
+}
+
 int ntfs_log_next_lsn(struct inode *log_vi,
 		const struct ntfs_logfile_layout *layout, u64 lsn,
 		const struct ntfs_lfs_record_hdr *hdr, u64 *next_lsn)
@@ -314,22 +339,15 @@ int ntfs_log_next_lsn(struct inode *log_vi,
 	seq = lsn >> layout->file_data_bits;
 	if (end_off <= byte_off)
 		seq++;
-	next_off = ALIGN(end_off, 8) - end_page;
-	/*
-	 * A sealed page keeps the LSN of its next free slot in the page LSN.
-	 * No record starts at or after next_record_off on such a page, so the
-	 * next record is on the following page.
-	 */
+	next_off = ALIGN(end_off, 8);
+	off = next_off - end_page;
 	if (lsn == le64_to_cpu(page->rhdr.lsn) ||
-	    layout->page_size - next_off < layout->record_header_len ||
-	    ((page->rflags & LOG_PAGE_LOG_RECORD_END) &&
-	     next_off >= le16_to_cpu(page->record_hdr.next_record_off))) {
+	    !ntfs_log_next_on_page(layout, page, off,
+				   ntfs_byte_off_to_lsn(layout, next_off, seq))) {
 		next_off = ntfs_next_page_off(layout, end_page);
 		if (next_off == layout->first_page)
 			seq++;
 		next_off += layout->data_off;
-	} else {
-		next_off = ALIGN(end_off, 8);
 	}
 	if (seq > (U64_MAX >> layout->file_data_bits)) {
 		err = -EINVAL;
