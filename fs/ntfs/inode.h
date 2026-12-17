@@ -101,6 +101,8 @@ enum ntfs_inode_mutex_lock_class {
  *   record. For fake inodes, the real (base) inode to which the attribute
  *   belongs.
  * @i_dealloc_clusters: delayed allocated clusters.
+ * @delalloc_runs: Journaled DELALLOC runs, protected by runlist.lock.
+ * @delalloc_metadata: Clusters charged for those runs, under the same lock.
  * @target: symlink buffer.
  * @linuxflags: Linux-specific file attributes loaded from the $LINUXFLAGS EA.
  */
@@ -161,6 +163,8 @@ struct ntfs_inode {
 		struct ntfs_inode *base_ntfs_ino;
 	} ext;
 	unsigned int i_dealloc_clusters;
+	unsigned int delalloc_runs;
+	s64 delalloc_metadata;
 	__le32 reparse_tag;
 	__le32 reparse_flags;
 	char *target;

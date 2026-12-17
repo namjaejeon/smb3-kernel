@@ -1132,7 +1132,20 @@ static bool parse_ntfs_boot_sector(struct ntfs_volume *vol,
  */
 static void ntfs_setup_allocators(struct ntfs_volume *vol)
 {
+	u32 entry = ALIGN(sizeof(struct attr_list_entry) + NTFS_MAX_NAME_LEN * sizeof(__le16), 8);
+	u32 cluster = vol->cluster_size;
+	u64 record = vol->mft_record_size;
 	s64 mft_zone_size, mft_lcn;
+
+	/* New reservations should leave room for a burst of MFT and list growth. */
+	vol->delalloc_watermark = DIV_ROUND_UP_ULL(record * MFT_RECORD_INIT_LARGE_BATCH, cluster) +
+				  1 + DIV_ROUND_UP_ULL(NTFS_MAX_ATTR_LIST_SIZE, cluster);
+	/*
+	 * While mappings are pending, leave at least a normal MFT batch,
+	 * a bitmap cluster, a resident list conversion and one new entry.
+	 */
+	vol->delalloc_min = DIV_ROUND_UP_ULL(record * MFT_RECORD_INIT_BATCH, cluster) +
+			    1 + DIV_ROUND_UP_ULL(record, cluster) + DIV_ROUND_UP(entry, cluster);
 
 	ntfs_debug("vol->mft_zone_multiplier = 0x%x",
 			vol->mft_zone_multiplier);
@@ -2917,11 +2930,12 @@ s64 get_nr_free_clusters(struct ntfs_volume *vol)
 
 /*
  * @nr_clusters is the number of clusters requested for allocation.
+ * @metadata is the extra space to protect for mapping updates.
  *
  * Reserve up to @nr_clusters for delayed allocation and return the charge.
  * Return zero when the caller must allocate immediately instead.
  */
-s64 ntfs_reserve_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters)
+s64 ntfs_reserve_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters, s64 metadata)
 {
 	s64 free_clusters, dirty_clusters, reserved;
 	int err;
@@ -2942,11 +2956,16 @@ s64 ntfs_reserve_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters)
 	}
 
 	down_read(&vol->lcnbmp_lock);
+	/* Include concurrent reservations before testing the data limit. */
+	if (metadata)
+		atomic64_add(metadata, &vol->delalloc_metadata);
 	do {
 		dirty_clusters = atomic64_read(&vol->dirty_clusters);
 		free_clusters = atomic64_read(&vol->free_clusters);
 		reserved = ntfs_delalloc_limit(vol, free_clusters) - dirty_clusters;
 		if (reserved <= 0) {
+			if (metadata)
+				atomic64_sub(metadata, &vol->delalloc_metadata);
 			up_read(&vol->lcnbmp_lock);
 			return 0;
 		}

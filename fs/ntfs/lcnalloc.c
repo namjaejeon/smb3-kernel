@@ -66,6 +66,8 @@ static int ntfs_cluster_alloc_home_restore(void *data)
 	if (undo->delayed_clusters) {
 		down_write(&undo->vol->lcnbmp_lock);
 		ntfs_hold_dirty_clusters(undo->vol, undo->delayed_clusters);
+		atomic64_sub(undo->delayed_clusters,
+			     &undo->vol->converting_clusters);
 		undo->delayed_clusters = 0;
 		up_write(&undo->vol->lcnbmp_lock);
 	}
@@ -113,7 +115,12 @@ out_unlock:
 
 static void ntfs_cluster_alloc_home_release(void *data)
 {
-	kfree(data);
+	struct ntfs_cluster_alloc_undo *undo = data;
+
+	if (undo->delayed_clusters)
+		atomic64_sub(undo->delayed_clusters,
+			     &undo->vol->converting_clusters);
+	kfree(undo);
 }
 
 static int ntfs_cluster_register_alloc_undo(struct ntfs_log_handle *handle,
@@ -140,9 +147,11 @@ static int ntfs_cluster_register_alloc_undo(struct ntfs_log_handle *handle,
 			   "Insufficient delayed allocation charge for %lld allocated clusters.",
 			   (long long)delayed_clusters);
 		NVolSetErrors(vol);
-		ntfs_cluster_alloc_home_release(undo);
+		kfree(undo);
 		return -EIO;
 	}
+	if (delayed_clusters)
+		atomic64_add(delayed_clusters, &vol->converting_clusters);
 	err = ntfs_log_register_home_undo_with_abort(handle,
 			ntfs_cluster_alloc_home_restore,
 			ntfs_cluster_alloc_home_abort,
@@ -409,6 +418,21 @@ static s64 max_empty_bit_range(const unsigned char *buf, int start, int end)
 	return start_pos;
 }
 
+enum ntfs_alloc_type {
+	NTFS_ALLOC_NORMAL,
+	NTFS_ALLOC_USER_DATA,
+	NTFS_ALLOC_DELALLOC,
+};
+
+static s64 ntfs_allocatable_clusters(struct ntfs_volume *vol, enum ntfs_alloc_type type)
+{
+	if (type == NTFS_ALLOC_DELALLOC)
+		return atomic64_read(&vol->free_clusters);
+	if (type == NTFS_ALLOC_USER_DATA)
+		return ntfs_available_data_clusters(vol);
+	return ntfs_available_clusters(vol);
+}
+
 /*
  * ntfs_cluster_alloc_core - allocate clusters on an ntfs volume
  *
@@ -421,7 +445,7 @@ static s64 max_empty_bit_range(const unsigned char *buf, int start, int end)
  * @zone:		zone from which to allocate (MFT_ZONE or DATA_ZONE)
  * @is_extension:	if true, the caller is extending an attribute
  * @is_contig:		if true, require contiguous allocation
- * @is_dealloc:		if true, the allocation is for deallocation purposes
+ * @type:		selects the reservations this allocation can consume
  * @max_runs:		maximum runs for partial allocation, or zero for no limit
  * @max_bitmap_updates:	maximum logged bitmap ranges, or zero for no limit
  *
@@ -489,7 +513,7 @@ static struct runlist_element *ntfs_cluster_alloc_core(
 		const int zone,
 		const bool is_extension,
 		const bool is_contig,
-		const bool is_dealloc,
+		enum ntfs_alloc_type type,
 		const unsigned int max_runs,
 		const unsigned int max_bitmap_updates)
 {
@@ -531,10 +555,8 @@ static struct runlist_element *ntfs_cluster_alloc_core(
 	if (!NVolFreeClusterKnown(vol))
 		wait_event(vol->free_waitq, NVolFreeClusterKnown(vol));
 	if (READ_ONCE(vol->journal)) {
-		s64 available = atomic64_read(&vol->free_clusters);
+		s64 available = ntfs_allocatable_clusters(vol, type);
 
-		if (!is_dealloc)
-			available = ntfs_available_clusters(vol);
 		/*
 		 * A one-cluster minimum can use any free run.  Wait for
 		 * pending frees when space is short or when a multi-cluster
@@ -549,9 +571,7 @@ static struct runlist_element *ntfs_cluster_alloc_core(
 
 	/* Take the lcnbmp lock for writing. */
 	down_write(&vol->lcnbmp_lock);
-	free_clusters = atomic64_read(&vol->free_clusters);
-	if (!is_dealloc)
-		free_clusters -= atomic64_read(&vol->dirty_clusters);
+	free_clusters = ntfs_allocatable_clusters(vol, type);
 
 	if (free_clusters < min_count) {
 		err = -ENOSPC;
@@ -1187,12 +1207,12 @@ out:
 		}
 		if (log_handle) {
 			err = ntfs_cluster_register_alloc_undo(log_handle, vol, rl,
-					rlpos, is_dealloc ?
+					rlpos, type == NTFS_ALLOC_DELALLOC ?
 					allocation_count - clusters : 0);
 			if (err)
 				goto rollback_alloc;
 		}
-		if (is_dealloc && !log_handle)
+		if (type == NTFS_ALLOC_DELALLOC && !log_handle)
 			ntfs_release_dirty_clusters(vol, rl->length);
 		ntfs_debug("Done.");
 		goto out_restore;
@@ -1216,7 +1236,7 @@ rollback_alloc:
 			 * this handle's CLR can be replayed.
 			 */
 			err2 = ntfs_cluster_register_alloc_undo(log_handle, vol,
-					rl, rlpos, is_dealloc ?
+					rl, rlpos, type == NTFS_ALLOC_DELALLOC ?
 					allocation_count - clusters : 0);
 			if (err2) {
 				ntfs_error(vol->sb,
@@ -1386,15 +1406,16 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol,
 		const bool is_dealloc)
 {
 	return ntfs_cluster_alloc_core(NULL, vol, start_vcn, count, count,
-			start_lcn, zone, is_extension, is_contig, is_dealloc,
-			0, 0);
+			start_lcn, zone, is_extension, is_contig,
+			is_dealloc ? NTFS_ALLOC_DELALLOC : NTFS_ALLOC_NORMAL, 0, 0);
 }
 
 struct runlist_element *ntfs_cluster_alloc_data_partial(struct ntfs_volume *vol,
 		s64 start_vcn, s64 count, s64 start_lcn, bool is_dealloc)
 {
 	return ntfs_cluster_alloc_core(NULL, vol, start_vcn, count, 1,
-			start_lcn, DATA_ZONE, false, true, is_dealloc, 0, 0);
+			start_lcn, DATA_ZONE, false, true,
+			is_dealloc ? NTFS_ALLOC_DELALLOC : NTFS_ALLOC_NORMAL, 0, 0);
 }
 
 struct runlist_element *ntfs_cluster_alloc_transacted(
@@ -1406,22 +1427,28 @@ struct runlist_element *ntfs_cluster_alloc_transacted(
 	if (!handle || is_dealloc)
 		return ERR_PTR(!handle ? -EINVAL : -EOPNOTSUPP);
 	return ntfs_cluster_alloc_core(handle, vol, start_vcn, count,
-			count, start_lcn, zone, is_extension, is_contig, false,
-			0, 0);
+			count, start_lcn, zone, is_extension, is_contig,
+			NTFS_ALLOC_NORMAL, 0, 0);
 }
 
 struct runlist_element *ntfs_cluster_alloc_transacted_partial(
-		struct ntfs_log_handle *handle, struct ntfs_volume *vol,
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
 		const s64 start_vcn, const s64 count, const s64 min_count,
 		const s64 start_lcn, const int zone, const bool is_extension,
 		const bool is_contig, const bool is_dealloc,
 		const unsigned int max_runs, const unsigned int max_bitmap_updates)
 {
-	if (!handle)
+	enum ntfs_alloc_type type = NTFS_ALLOC_NORMAL;
+
+	if (!handle || !ni)
 		return ERR_PTR(-EINVAL);
-	return ntfs_cluster_alloc_core(handle, vol, start_vcn, count,
+	if (is_dealloc)
+		type = NTFS_ALLOC_DELALLOC;
+	else if (ni->type == AT_DATA && ni->mft_no >= FILE_first_user)
+		type = NTFS_ALLOC_USER_DATA;
+	return ntfs_cluster_alloc_core(handle, ni->vol, start_vcn, count,
 			min_count, start_lcn, zone, is_extension, is_contig,
-			is_dealloc, max_runs, max_bitmap_updates);
+			type, max_runs, max_bitmap_updates);
 }
 
 static int ntfs_cluster_free_from_rl_transaction(

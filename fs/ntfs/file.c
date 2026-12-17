@@ -1226,7 +1226,7 @@ static ssize_t ntfs_buffered_append(struct kiocb *iocb, struct iov_iter *from,
 			if (prealloc_size == SZ_1M &&
 			    grow_clusters > required_clusters &&
 			    NVolFreeClusterKnown(ni->vol)) {
-				s64 available = ntfs_available_clusters(ni->vol);
+				s64 available = ntfs_available_data_clusters(ni->vol);
 
 				/* A stale count only affects this optional tail. */
 				if (available < 0 || (u64)available < grow_clusters)
@@ -2196,7 +2196,7 @@ static int ntfs_allocate_range(struct ntfs_inode *ni, int mode, loff_t offset,
 		need_space = end_vcn - need_space;
 	else
 		need_space = end_vcn - start_vcn;
-	if (need_space > 0 && need_space > ntfs_available_clusters(vol)) {
+	if (need_space > 0 && need_space > ntfs_available_data_clusters(vol)) {
 		err = -ENOSPC;
 		goto out;
 	}
@@ -2513,6 +2513,14 @@ out:
 		 FALLOC_FL_INSERT_RANGE | FALLOC_FL_PUNCH_HOLE |	\
 		 FALLOC_FL_COLLAPSE_RANGE)
 
+static bool ntfs_fallocate_needs_writeback(struct ntfs_volume *vol, s64 needed)
+{
+	s64 available = ntfs_available_clusters(vol);
+
+	return atomic64_read(&vol->dirty_clusters) && needed <= available &&
+	       needed > available - ntfs_delalloc_headroom(vol);
+}
+
 long ntfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 {
 	struct inode *vi = file_inode(file);
@@ -2531,6 +2539,26 @@ long ntfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
 
 	if (!NVolFreeClusterKnown(vol))
 		wait_event(vol->free_waitq, NVolFreeClusterKnown(vol));
+
+	/*
+	 * A preallocation can cross the limit in a single request. Give
+	 * outstanding writes a chance to publish their mappings before
+	 * taking inode locks. The range is an upper bound on demand.
+	 */
+	if (!(mode & FALLOC_FL_MODE_MASK) && READ_ONCE(vol->journal)) {
+		u64 bytes = (u64)len + ntfs_bytes_to_cluster_off(vol, offset);
+		s64 needed = DIV_ROUND_UP_ULL(bytes, vol->cluster_size);
+
+		if (ntfs_fallocate_needs_writeback(vol, needed)) {
+			try_to_writeback_inodes_sb(vol->sb, WB_REASON_FS_FREE_SPACE);
+			/* Writeback can defer mappings for lack of log credits. */
+			if (ntfs_fallocate_needs_writeback(vol, needed)) {
+				err = ntfs_log_reclaim(vol);
+				if (err)
+					return err;
+			}
+		}
+	}
 
 	if (NInoNonResident(ni) && !NInoFullyMapped(ni)) {
 		down_write(&ni->runlist.lock);

@@ -1375,8 +1375,9 @@ static int ntfs_write_compressed_unit_journaled(struct ntfs_inode *ni,
 			old_clusters += old_rl[i].length;
 
 	if (new_length) {
-		allocated = ntfs_cluster_alloc_transacted(handle, vol, new_vcn,
-				new_length, -1, DATA_ZONE, false, true, false);
+		allocated = ntfs_cluster_alloc_transacted_partial(handle, ni,
+				new_vcn, new_length, new_length, -1, DATA_ZONE,
+				false, true, false, 0, 0);
 		if (IS_ERR(allocated)) {
 			err = PTR_ERR(allocated);
 			allocated = NULL;

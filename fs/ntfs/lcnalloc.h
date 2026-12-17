@@ -46,6 +46,8 @@ struct runlist_element *ntfs_cluster_alloc(struct ntfs_volume *vol,
 struct runlist_element *ntfs_cluster_alloc_data_partial(struct ntfs_volume *vol,
 		s64 start_vcn, s64 count, s64 start_lcn, bool is_dealloc);
 /*
+ * Allocate metadata, including attribute lists and bitmaps in DATA_ZONE.
+ * File data must use the inode-aware allocator below even for exact requests.
  * A caller-owned transaction must be aborted after an allocation error.
  * Partially allocated bits remain reserved until its abort is durable.
  */
@@ -64,7 +66,7 @@ struct runlist_element *ntfs_cluster_alloc_transacted(
  * allocation is registered for undo; abort restores the charge.
  */
 struct runlist_element *ntfs_cluster_alloc_transacted_partial(
-		struct ntfs_log_handle *handle, struct ntfs_volume *vol,
+		struct ntfs_log_handle *handle, struct ntfs_inode *ni,
 		const s64 start_vcn, const s64 count, const s64 min_count,
 		const s64 start_lcn, const int zone, const bool is_extension,
 		const bool is_contig, const bool is_dealloc,

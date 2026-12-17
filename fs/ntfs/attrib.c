@@ -4485,6 +4485,8 @@ struct ntfs_attr_allocation_home_undo {
 	__le32 sparse_flag;
 	unsigned int delayed_clusters;
 	unsigned int truncated_delayed_clusters;
+	unsigned int delalloc_runs;
+	s64 metadata_delta;
 	loff_t i_size;
 	blkcnt_t vi_i_blocks;
 	blkcnt_t base_i_blocks;
@@ -4999,6 +5001,22 @@ int ntfs_attr_size_register_home_undo(
 	return err;
 }
 
+/*
+ * Keep the old metadata charge until commit. Conversely, a conversion
+ * in the middle of a run can leave two runs requiring more space.
+ */
+static void ntfs_adjust_delalloc(struct ntfs_inode *ni, unsigned int runs,
+		struct ntfs_attr_allocation_home_undo *undo)
+{
+	s64 metadata = ntfs_delalloc_metadata_clusters(ni, runs, ni->i_dealloc_clusters);
+
+	undo->metadata_delta = metadata - ni->delalloc_metadata;
+	if (undo->metadata_delta > 0)
+		atomic64_add(undo->metadata_delta, &ni->vol->delalloc_metadata);
+	ni->delalloc_runs = runs;
+	ni->delalloc_metadata = metadata;
+}
+
 static int ntfs_attr_allocation_home_restore(void *data)
 {
 	struct ntfs_attr_allocation_home_undo *undo = data;
@@ -5054,6 +5072,11 @@ static int ntfs_attr_allocation_home_restore(void *data)
 		NInoClearSparse(ni);
 	ni->flags = (ni->flags & ~FILE_ATTR_SPARSE_FILE) | undo->sparse_flag;
 	ni->i_dealloc_clusters = undo->delayed_clusters;
+	ni->delalloc_runs = undo->delalloc_runs;
+	ni->delalloc_metadata -= undo->metadata_delta;
+	if (undo->metadata_delta > 0)
+		atomic64_sub(undo->metadata_delta, &ni->vol->delalloc_metadata);
+	undo->metadata_delta = 0;
 	undo->truncated_delayed_clusters = 0;
 	i_size_write(undo->vi, undo->i_size);
 	undo->vi->i_blocks = undo->vi_i_blocks;
@@ -5082,6 +5105,8 @@ static void ntfs_attr_allocation_home_release(void *data)
 	if (undo->truncated_delayed_clusters)
 		ntfs_release_dirty_clusters(NTFS_I(undo->vi)->vol,
 				undo->truncated_delayed_clusters);
+	if (undo->metadata_delta < 0)
+		atomic64_add(undo->metadata_delta, &NTFS_I(undo->vi)->vol->delalloc_metadata);
 	kvfree(undo->runlist);
 	ntfs_home_undo_iput(undo->base_vi, undo->base_vi_held);
 	ntfs_home_undo_iput(undo->vi, undo->vi_held);
@@ -5154,6 +5179,7 @@ static int ntfs_attr_allocation_register_undo(
 	undo->compression_block_clusters = ni->itype.compressed.block_clusters;
 	undo->sparse_flag = ni->flags & FILE_ATTR_SPARSE_FILE;
 	undo->delayed_clusters = ni->i_dealloc_clusters;
+	undo->delalloc_runs = ni->delalloc_runs;
 	undo->i_size = i_size_read(vi);
 	undo->vi_i_blocks = vi->i_blocks;
 	undo->base_i_blocks = base_vi->i_blocks;
@@ -8220,7 +8246,7 @@ static int __ntfs_attr_physical_grow_transacted(
 	err = ntfs_attr_allocation_register_home_undo(handle, ni);
 	if (err)
 		goto out;
-	allocated_rl = ntfs_cluster_alloc_transacted_partial(handle, ni->vol,
+	allocated_rl = ntfs_cluster_alloc_transacted_partial(handle, ni,
 			old_clusters, grow_clusters, max_runs ? 1 : grow_clusters,
 			-1, DATA_ZONE, true, false, false, max_runs, max_bitmap_updates);
 	if (IS_ERR(allocated_rl)) {
@@ -8382,7 +8408,7 @@ int ntfs_attr_preallocate_chunks(struct ntfs_inode *ni, s64 new_size)
 			return abort_err;
 		if (err != -ENOSPC && err != -E2BIG)
 			return err;
-		if (err == -ENOSPC && ntfs_available_clusters(vol) <= 0)
+		if (err == -ENOSPC && ntfs_available_data_clusters(vol) <= 0)
 			return err;
 		/* Extent or attribute-list growth may need more of the ring. */
 		if (bitmap_updates > 1)
@@ -8718,8 +8744,8 @@ int ntfs_attr_make_nonresident_transacted(struct ntfs_log_handle *handle,
 	err = ntfs_attr_allocation_register_home_undo(handle, ni);
 	if (err)
 		goto out_unlock;
-	allocated_rl = ntfs_cluster_alloc_transacted(handle, ni->vol, 0,
-			clusters, -1, DATA_ZONE, true, false, false);
+	allocated_rl = ntfs_cluster_alloc_transacted_partial(handle, ni, 0,
+			clusters, clusters, -1, DATA_ZONE, true, false, false, 0, 0);
 	if (IS_ERR(allocated_rl)) {
 		err = PTR_ERR(allocated_rl);
 		allocated_rl = NULL;
@@ -9071,7 +9097,8 @@ static int ntfs_attr_shrink_tail_vcn(struct ntfs_inode *ni, s64 start_vcn,
 
 static int ntfs_attr_tail_runlist(struct ntfs_inode *ni, s64 start_vcn,
 		s64 end_vcn, struct runlist_element **tail_out,
-		u64 *allocated_clusters_out, u64 *delayed_clusters_out)
+		u64 *allocated_clusters_out, u64 *delayed_clusters_out,
+		unsigned int *delayed_runs)
 {
 	struct runlist_element *rl;
 	struct runlist_element *tail;
@@ -9125,6 +9152,8 @@ static int ntfs_attr_tail_runlist(struct ntfs_inode *ni, s64 start_vcn,
 			continue;
 		if (rl[i].lcn == LCN_DELALLOC) {
 			delayed_clusters += length;
+			if (from == rl[i].vcn)
+				(*delayed_runs)++;
 			continue;
 		}
 		if (rl[i].lcn < 0 ||
@@ -9161,6 +9190,7 @@ int ntfs_attr_shrink_transacted(struct ntfs_log_handle *handle,
 	struct runlist_element *tail = NULL;
 	u64 allocated_tail_clusters;
 	u64 delayed_tail_clusters;
+	unsigned int delayed_runs = 0;
 	u64 old_clusters;
 	u64 required_clusters;
 	u64 target_clusters;
@@ -9248,10 +9278,10 @@ int ntfs_attr_shrink_transacted(struct ntfs_log_handle *handle,
 	if (err)
 		goto out_unlock;
 	err = ntfs_attr_tail_runlist(ni, target_clusters, old_clusters,
-			&tail, &allocated_tail_clusters, &delayed_tail_clusters);
+			&tail, &allocated_tail_clusters, &delayed_tail_clusters, &delayed_runs);
 	if (err)
 		goto out_unlock;
-	if (delayed_tail_clusters > ni->i_dealloc_clusters) {
+	if (delayed_tail_clusters > ni->i_dealloc_clusters || delayed_runs > ni->delalloc_runs) {
 		err = -EIO;
 		goto out_unlock;
 	}
@@ -9268,6 +9298,8 @@ int ntfs_attr_shrink_transacted(struct ntfs_log_handle *handle,
 		goto out_unlock;
 	ni->runlist.rl_hint = -1;
 	ni->i_dealloc_clusters -= delayed_tail_clusters;
+	if (delayed_tail_clusters)
+		ntfs_adjust_delalloc(ni, ni->delalloc_runs - delayed_runs, undo);
 	undo->truncated_delayed_clusters = delayed_tail_clusters;
 	ni->allocated_size = ntfs_cluster_to_bytes(ni->vol,
 			target_clusters);
@@ -11078,6 +11110,7 @@ int ntfs_attr_map_cluster_transacted(struct ntfs_log_handle *handle,
 		s64 *lcn_count, s64 max_clu_count, bool *balloc,
 		bool skip_holes, bool *was_delalloc, s64 zero_clusters)
 {
+	struct ntfs_attr_allocation_home_undo *undo;
 	struct ntfs_volume *vol;
 	struct runlist_element *allocated = NULL;
 	struct runlist_element *new_rl;
@@ -11087,6 +11120,7 @@ int ntfs_attr_map_cluster_transacted(struct ntfs_log_handle *handle,
 	s64 clu_count;
 	s64 lcn;
 	s64 vcn = vcn_start;
+	unsigned int runs;
 	size_t new_rl_count;
 	const char *mapping_stage = "extent mapping update";
 	int bitmap_updates;
@@ -11117,7 +11151,7 @@ int ntfs_attr_map_cluster_transacted(struct ntfs_log_handle *handle,
 	} else {
 		return lcn == LCN_ENOENT ? -ENOENT : -EIO;
 	}
-	if (*was_delalloc && clu_count > ni->i_dealloc_clusters) {
+	if (*was_delalloc && (!ni->delalloc_runs || clu_count > ni->i_dealloc_clusters)) {
 		ntfs_error(vol->sb,
 			   "Insufficient delayed allocation charge for inode %llu (vcn %lld, clusters %lld, reserved %u).",
 			   (unsigned long long)ni->mft_no, vcn, clu_count,
@@ -11149,10 +11183,10 @@ int ntfs_attr_map_cluster_transacted(struct ntfs_log_handle *handle,
 	bitmap_updates = ntfs_attr_alloc_bitmap_updates(clu_count, 1);
 	if (bitmap_updates < 0)
 		return bitmap_updates;
-	err = ntfs_attr_allocation_register_tail_undo(handle, ni, vcn);
+	err = ntfs_attr_allocation_register_undo(handle, ni, vcn, &undo);
 	if (err)
 		return err;
-	allocated = ntfs_cluster_alloc_transacted_partial(handle, vol, vcn,
+	allocated = ntfs_cluster_alloc_transacted_partial(handle, ni, vcn,
 			clu_count, 1, lcn_seek_from, DATA_ZONE, false, true,
 			*was_delalloc, 0, bitmap_updates);
 	if (IS_ERR(allocated))
@@ -11169,6 +11203,15 @@ int ntfs_attr_map_cluster_transacted(struct ntfs_log_handle *handle,
 	}
 	lcn = allocated->lcn;
 	clu_count = allocated->length;
+	runs = ni->delalloc_runs;
+	if (*was_delalloc) {
+		/* Replace one run with its unconverted prefix and suffix. */
+		runs--;
+		if (vcn > rl->vcn)
+			runs++;
+		if (vcn + clu_count < rl->vcn + rl->length)
+			runs++;
+	}
 	if (zero_clusters) {
 		/* Readers must not see the new mapping until zeroing succeeds. */
 		err = ntfs_dio_zero_range(VFS_I(ni),
@@ -11192,8 +11235,10 @@ int ntfs_attr_map_cluster_transacted(struct ntfs_log_handle *handle,
 	ni->runlist.count = new_rl_count;
 	ni->runlist.rl_hint = -1;
 	/* Undo and the mapping locks must cover the delayed-cluster charge too. */
-	if (*was_delalloc)
+	if (*was_delalloc) {
 		ni->i_dealloc_clusters -= clu_count;
+		ntfs_adjust_delalloc(ni, runs, undo);
+	}
 	if (NInoSparse(ni) || NInoCompressed(ni))
 		ni->itype.compressed.size += ntfs_cluster_to_bytes(vol,
 				clu_count);

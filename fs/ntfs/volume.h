@@ -109,7 +109,11 @@ enum {
  * @free_clusters: Track the number of free clusters.
  * @bad_clusters: Number of clusters recorded in $BadClus:$Bad.
  * @free_mft_records: Track the free mft records.
- * @dirty_clusters: Number of clusters that are dirty.
+ * @dirty_clusters: Number of clusters reserved for delayed allocation.
+ * @converting_clusters: Clusters allocated but still publishing their mappings.
+ * @delalloc_watermark: Clusters to leave free when admitting delayed writes.
+ * @delalloc_min: Minimum cluster allowance while conversions are pending.
+ * @delalloc_metadata: Estimated clusters for pending mapping extent splits.
  * @sparse_compression_unit: Size of compression/sparse unit in clusters.
  * @lcn_empty_bits_per_page: Number of empty bits per page in the LCN bitmap.
  * @precalc_work: Work structure for background pre-calculation tasks.
@@ -202,6 +206,10 @@ struct ntfs_volume {
 	atomic64_t free_clusters;
 	atomic64_t free_mft_records;
 	atomic64_t dirty_clusters;
+	atomic64_t converting_clusters;
+	s64 delalloc_watermark;
+	s64 delalloc_min;
+	atomic64_t delalloc_metadata;
 	u8 sparse_compression_unit;
 	unsigned int *lcn_empty_bits_per_page;
 	struct work_struct precalc_work;
@@ -326,19 +334,46 @@ static inline s64 ntfs_available_clusters(struct ntfs_volume *vol)
 		atomic64_read(&vol->dirty_clusters);
 }
 
+static inline s64 ntfs_delalloc_headroom(struct ntfs_volume *vol)
+{
+	return vol->delalloc_min + atomic64_read(&vol->delalloc_metadata);
+}
+
 /*
- * Stop creating DELALLOC reservations when 5% of the volume remains
- * unreserved, or when dirty reservations exceed two thirds of free space.
- * The remaining space is still available for immediate allocations.
+ * Ordinary data must leave room to publish outstanding mappings. Metadata
+ * allocations can use this space, including those outside the MFT zone.
+ * Once the last conversion commits the entire remainder is available.
+ */
+static inline s64 ntfs_available_data_clusters(struct ntfs_volume *vol)
+{
+	s64 dirty = atomic64_read(&vol->dirty_clusters);
+	s64 available = atomic64_read(&vol->free_clusters) - dirty;
+
+	if (READ_ONCE(vol->journal) &&
+	    (dirty || atomic64_read(&vol->converting_clusters)))
+		available -= ntfs_delalloc_headroom(vol);
+	return max_t(s64, available, 0);
+}
+
+/*
+ * Leave room for a metadata burst. With D delayed clusters and I
+ * conversions in progress, leave at least ceil((D + I) / 2) clusters
+ * after the data reservations, i.e. 3D + I <= 2F.
  */
 static inline s64 ntfs_delalloc_limit(struct ntfs_volume *vol, s64 free)
 {
-	s64 watermark = max_t(s64, div_u64(vol->nr_clusters, 20), 1);
-	s64 relative_limit;
+	s64 converting = atomic64_read(&vol->converting_clusters);
+	s64 allowance;
+	s64 limit;
 
+	if (READ_ONCE(vol->journal))
+		allowance = max(vol->delalloc_watermark, ntfs_delalloc_headroom(vol));
+	else
+		/* Unjournaled mapping updates can outlive data writeback. */
+		allowance = max_t(s64, div_u64(vol->nr_clusters, 20), 1);
 	free = max_t(s64, free, 0);
-	relative_limit = free - DIV_ROUND_UP_ULL((u64)free, 3);
-	return max_t(s64, min(free - watermark, relative_limit), 0);
+	limit = div_s64(2 * free - converting, 3);
+	return max_t(s64, min(free - allowance, limit), 0);
 }
 
 static inline void ntfs_inc_free_clusters(struct ntfs_volume *vol, s64 nr)
@@ -404,6 +439,6 @@ static __always_inline void ntfs_release_dirty_clusters(struct ntfs_volume *vol,
 	} while (!atomic64_try_cmpxchg(&vol->dirty_clusters, &dirty, remaining));
 }
 
-s64 ntfs_reserve_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters);
+s64 ntfs_reserve_dirty_clusters(struct ntfs_volume *vol, s64 nr_clusters, s64 metadata);
 s64 get_nr_free_clusters(struct ntfs_volume *vol);
 #endif /* _LINUX_NTFS_VOLUME_H */

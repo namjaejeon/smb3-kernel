@@ -405,6 +405,125 @@ void ntfs_maybe_writeback_delalloc(struct ntfs_volume *vol)
 		try_to_writeback_inodes_sb(vol->sb, WB_REASON_FS_FREE_SPACE);
 }
 
+/*
+ * Estimate the mapping space for the pending runs without walking the
+ * runlist or reading additional MFT records. A mapped run needs a header,
+ * length and LCN delta, and can leave a hole with a header and length.
+ * A long run can also be broken up at each writeback batch boundary.
+ */
+s64 ntfs_delalloc_metadata_clusters(struct ntfs_inode *ni, unsigned int runs, s64 clusters)
+{
+	struct ntfs_inode *base = ntfs_base_inode(ni);
+	const struct ntfs_volume *vol = ni->vol;
+	const struct mft_record *mrec = base->mrec;
+	u32 name = ni->name_len * sizeof(__le16);
+	u32 entry = ALIGN(sizeof(struct attr_list_entry) + name, 8);
+	u32 overhead, available = 0;
+	u64 bytes, records;
+
+	if (!clusters)
+		return 0;
+	records = runs + div_s64(clusters - runs, NTFS_ATTR_GROW_MAX_CLUSTERS);
+	bytes = records * (2 + 3 * sizeof(s64));
+
+	/* An attribute list can put the affected extent in another record. */
+	if (mrec && !NInoAttrList(base)) {
+		u32 used = le32_to_cpu(mrec->bytes_in_use);
+
+		if (used < vol->mft_record_size)
+			available = vol->mft_record_size - used;
+	}
+	if (bytes <= available)
+		return 0;
+
+	/*
+	 * Account for the FILE header, end marker, named attribute and
+	 * mapping terminator. A non-tail split leaves a half-full record.
+	 * Fall back to one record per mapping if the capacity is unknown.
+	 */
+	if (mrec) {
+		overhead = le16_to_cpu(mrec->attrs_offset) + 8 +
+			sizeof(struct attr_record) + ALIGN(name, 8) + 1;
+		if (vol->mft_record_size > overhead + 1)
+			records = DIV_ROUND_UP_ULL(bytes - available,
+					(vol->mft_record_size - overhead) / 2);
+	}
+	return DIV_ROUND_UP_ULL(records * vol->mft_record_size, vol->cluster_size) +
+		DIV_ROUND_UP_ULL(records * entry, vol->cluster_size);
+}
+
+/* Called with the base MFT record locked and the runlist write locked. */
+static s64 ntfs_insert_delalloc(struct ntfs_inode *ni, struct runlist_element *hole,
+		s64 vcn, s64 count)
+{
+	struct ntfs_volume *vol = ni->vol;
+	struct runlist_element *rl, *new;
+	unsigned int runs = ni->delalloc_runs;
+	bool journaled = !!READ_ONCE(vol->journal);
+	s64 extra = 0, metadata = 0, reserved;
+	size_t nr;
+	int err;
+
+	/* A partial reservation may fall short of the right neighbour. */
+	if (journaled) {
+		if (vcn != hole->vcn || hole == ni->runlist.rl ||
+		    hole[-1].lcn != LCN_DELALLOC)
+			runs++;
+		count = min(count, vol->nr_clusters);
+		metadata = ntfs_delalloc_metadata_clusters(ni, runs,
+							   ni->i_dealloc_clusters + count);
+		extra = max_t(s64, 0, metadata - ni->delalloc_metadata);
+	}
+	reserved = ntfs_reserve_dirty_clusters(vol, count, extra);
+	if (reserved <= 0)
+		return reserved;
+	new = kmalloc_array(2, sizeof(*new), GFP_NOFS);
+	if (!new) {
+		err = -ENOMEM;
+		goto release;
+	}
+	if (journaled) {
+		bool right = vcn + reserved == hole->vcn + hole->length &&
+				hole[1].lcn == LCN_DELALLOC;
+
+		if (right)
+			runs--;
+		if (right || reserved != count)
+			metadata = ntfs_delalloc_metadata_clusters(ni, runs,
+					ni->i_dealloc_clusters + reserved);
+	}
+	new[0] = (struct runlist_element) {
+		.vcn = vcn, .lcn = LCN_DELALLOC, .length = reserved,
+	};
+	new[1] = (struct runlist_element) {
+		.vcn = vcn + reserved, .lcn = LCN_RL_NOT_MAPPED,
+	};
+	rl = ntfs_runlists_merge(&ni->runlist, new, 0, &nr);
+	if (IS_ERR(rl)) {
+		ntfs_error(vol->sb, "Failed to merge runlists");
+		err = PTR_ERR(rl);
+		kfree(new);
+		goto release;
+	}
+	ni->runlist.rl = rl;
+	ni->runlist.count = nr;
+	ni->i_dealloc_clusters += reserved;
+	if (journaled) {
+		/* Return any surplus after a partial grant or a merge. */
+		extra += ni->delalloc_metadata - metadata;
+		if (extra)
+			atomic64_sub(extra, &vol->delalloc_metadata);
+		ni->delalloc_runs = runs;
+		ni->delalloc_metadata = metadata;
+	}
+	return reserved;
+release:
+	ntfs_release_dirty_clusters(vol, reserved);
+	if (extra)
+		atomic64_sub(extra, &vol->delalloc_metadata);
+	return err;
+}
+
 static int ntfs_write_simple_iomap_begin_non_resident(struct inode *inode, loff_t offset,
 						      loff_t length, struct iomap *iomap)
 {
@@ -413,7 +532,7 @@ static int ntfs_write_simple_iomap_begin_non_resident(struct inode *inode, loff_
 			ntfs_base_inode(ni) : ni;
 	struct ntfs_volume *vol = ni->vol;
 	loff_t vcn_ofs, rl_length;
-	struct runlist_element *rl, *rlc;
+	struct runlist_element *rl;
 	bool is_retry = false;
 	int err = 0, map_err = 0;
 	s64 vcn, lcn;
@@ -483,8 +602,7 @@ remap_rl:
 
 	if (lcn <= LCN_DELALLOC) {
 		if (lcn < LCN_DELALLOC) {
-			max_clu_count =
-				ntfs_reserve_dirty_clusters(vol, max_clu_count);
+			max_clu_count = ntfs_insert_delalloc(ni, rl, vcn, max_clu_count);
 			if (max_clu_count < 0) {
 				err = max_clu_count;
 				ntfs_report_write_enospc(inode,
@@ -504,41 +622,6 @@ remap_rl:
 		iomap->type = IOMAP_DELALLOC;
 		iomap->addr = IOMAP_NULL_ADDR;
 
-		if (lcn <= LCN_HOLE) {
-			size_t new_rl_count;
-
-			rlc = kmalloc(sizeof(struct runlist_element) * 2,
-					GFP_NOFS);
-			if (!rlc) {
-				ntfs_release_dirty_clusters(vol, max_clu_count);
-				up_write(&ni->runlist.lock);
-				mutex_unlock(&mrec_ni->mrec_lock);
-				return -ENOMEM;
-			}
-
-			rlc->vcn = vcn;
-			rlc->lcn = LCN_DELALLOC;
-			rlc->length = max_clu_count;
-
-			rlc[1].vcn = vcn + max_clu_count;
-			rlc[1].lcn = LCN_RL_NOT_MAPPED;
-			rlc[1].length = 0;
-
-			rl = ntfs_runlists_merge(&ni->runlist, rlc, 0,
-					&new_rl_count);
-			if (IS_ERR(rl)) {
-				ntfs_error(vol->sb, "Failed to merge runlists");
-				ntfs_release_dirty_clusters(vol, max_clu_count);
-				up_write(&ni->runlist.lock);
-				mutex_unlock(&mrec_ni->mrec_lock);
-				kfree(rlc);
-				return PTR_ERR(rl);
-			}
-
-			ni->runlist.rl = rl;
-			ni->runlist.count = new_rl_count;
-			ni->i_dealloc_clusters += max_clu_count;
-		}
 		up_write(&ni->runlist.lock);
 		mutex_unlock(&mrec_ni->mrec_lock);
 

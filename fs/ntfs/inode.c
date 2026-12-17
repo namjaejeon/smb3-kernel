@@ -1294,6 +1294,8 @@ void __ntfs_init_inode(struct super_block *sb, struct ntfs_inode *ni)
 	ni->target = NULL;
 	ni->linuxflags = 0;
 	ni->i_dealloc_clusters = 0;
+	ni->delalloc_runs = 0;
+	ni->delalloc_metadata = 0;
 }
 
 /*
@@ -3886,6 +3888,8 @@ void ntfs_evict_big_inode(struct inode *vi)
 
 clear_extents:
 	/* No need to lock at this stage as no one else has a reference. */
+	if (ni->delalloc_metadata)
+		atomic64_sub(ni->delalloc_metadata, &ni->vol->delalloc_metadata);
 	if (ni->nr_extents > 0) {
 		int i;
 

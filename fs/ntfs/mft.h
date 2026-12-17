@@ -15,6 +15,10 @@
 
 struct ntfs_log_handle;
 
+#define MFT_RECORD_INIT_BATCH		16
+#define MFT_RECORD_INIT_MEDIUM_BATCH	64
+#define MFT_RECORD_INIT_LARGE_BATCH	256
+
 struct ntfs_mft_retire_record {
 	struct ntfs_inode *ni;
 	u64 mft_no;

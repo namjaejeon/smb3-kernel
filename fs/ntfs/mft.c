@@ -1637,9 +1637,6 @@ static const char *es = "  Leaving inconsistent metadata.  Unmount and run chkds
 
 #define FIRST_NORMAL_MFT_RECORD	24
 #define MFT_RECORD_RESERVE	4
-#define MFT_RECORD_INIT_BATCH	16
-#define MFT_RECORD_INIT_MEDIUM_BATCH	64
-#define MFT_RECORD_INIT_LARGE_BATCH	256
 #define MFT_BITMAP_INIT_MIN_BYTES	8
 #define MFT_GROWTH_MAX_RUNS	16
 
@@ -3178,7 +3175,7 @@ static int ntfs_mft_data_extend_allocation_transacted_nolock(
 	up_read(&mft_ni->runlist.lock);
 	if (err)
 		return err;
-	allocated_rl = ntfs_cluster_alloc_transacted_partial(handle, vol,
+	allocated_rl = ntfs_cluster_alloc_transacted_partial(handle, mft_ni,
 			old_clusters, nr, min_nr, lcn_hint, MFT_ZONE, true,
 			false, false, max_runs, 0);
 	if (IS_ERR(allocated_rl)) {
