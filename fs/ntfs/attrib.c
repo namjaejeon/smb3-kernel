@@ -6626,8 +6626,20 @@ restart:
 		stop_vcn = highest_vcn + 1;
 		stop_rl = NULL;
 		stage = "non-tail mapping-pair encoding";
+		/*
+		 * Converting a DELALLOC run grows its mapping pair. Packing
+		 * this extent full again can split off a tiny suffix on each
+		 * subsequent conversion. Split it roughly in half while more
+		 * conversions are pending. Leave the attribute size unchanged
+		 * and allow room for at least one maximum pair and the end byte.
+		 */
+		if (split && ni->i_dealloc_clusters &&
+		    mapping_len / 2 > 1 + 2 * sizeof(s64))
+			mapping_size = mapping_len / 2;
+		else
+			mapping_size = mapping_len;
 		err = ntfs_mapping_pairs_build(ni->vol, (s8 *)new_pairs,
-				mapping_len,
+				mapping_size,
 				ntfs_rl_seek(&ni->runlist, lowest_vcn),
 				lowest_vcn, highest_vcn, &stop_vcn, &stop_rl,
 				NULL);
