@@ -1437,6 +1437,11 @@ static int ntfs_write_cb(struct ntfs_inode *ni, loff_t pos, struct page **pages,
 		err = PTR_ERR(rlc);
 		goto out;
 	}
+	/* The compressed block is written with one bio, so it needs one run. */
+	if (rlc->length < new_length) {
+		err = -ENOSPC;
+		goto free_rlc;
+	}
 
 	bio_lcn = rlc->lcn;
 	bio_pos = ntfs_cluster_to_bytes(vol, bio_lcn);
